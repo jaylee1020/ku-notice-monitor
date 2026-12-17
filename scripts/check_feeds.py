@@ -19,15 +19,18 @@ import feedparser
 import yaml
 from bs4 import BeautifulSoup
 
+from ku_notice_monitor.constants import EMPTY_FEED_SENTINEL
 from ku_notice_monitor.feeds import base_url_of, page_structure_hint, parse_article_page
+from ku_notice_monitor.net import DEFAULT_HEADERS
 
 ROOT = Path(__file__).resolve().parent.parent
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-KONKUK_TEMPLATE = "https://www.konkuk.ac.kr/bbs/konkuk/{board_id}/rssList.do"
 
 
-def configured_feeds() -> list[tuple[str, str, bool]]:
-    config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+def _load_raw_config() -> dict:
+    return yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+
+
+def configured_feeds(config: dict) -> list[tuple[str, str, bool]]:
     template = config["settings"]["rss_url_template"]
     return [
         (
@@ -40,12 +43,12 @@ def configured_feeds() -> list[tuple[str, str, bool]]:
 
 
 def fetch(url: str) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, headers=HEADERS)
+    request = urllib.request.Request(url, headers=DEFAULT_HEADERS)
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.status, response.read(5 * 1024 * 1024)
 
 
-def probe_article(link: str, rss_summary: str) -> str:
+def probe_article(link: str, rss_summary: str, allowed_hosts: set[str]) -> str:
     """상세 페이지에서 모니터가 본문·첨부를 찾는지 확인한다."""
     try:
         _, body = fetch(link)
@@ -57,7 +60,7 @@ def probe_article(link: str, rss_summary: str) -> str:
     page = parse_article_page(
         html,
         base_url=base_url_of(link),
-        allowed_hosts={"konkuk.ac.kr"},
+        allowed_hosts=allowed_hosts,
         rss_summary=rss_summary,
     )
     if page is None:
@@ -70,7 +73,12 @@ def probe_article(link: str, rss_summary: str) -> str:
     )
 
 
-def probe(url: str, *, check_article: bool = True) -> str:
+def probe(
+    url: str,
+    *,
+    allowed_hosts: set[str],
+    check_article: bool = True,
+) -> str:
     try:
         status, body = fetch(url)
     except urllib.error.HTTPError as exc:
@@ -80,7 +88,7 @@ def probe(url: str, *, check_article: bool = True) -> str:
     if b"<rss" not in body.lower():
         return f"HTTP {status}, RSS 아님 ({len(body)} bytes)"
     feed = feedparser.parse(body)
-    entries = [e for e in feed.entries if "no exist data" not in e.get("title", "").lower()]
+    entries = [e for e in feed.entries if EMPTY_FEED_SENTINEL not in e.get("title", "").lower()]
     title = feed.feed.get("title", "(제목 없음)")
     lines = [f"HTTP {status}, 채널 '{title}', 글 {len(entries)}건"]
     for entry in entries[:3]:
@@ -91,7 +99,7 @@ def probe(url: str, *, check_article: bool = True) -> str:
         latest = entries[0]
         link = urllib.parse.urljoin(url, latest.get("link", ""))
         summary = BeautifulSoup(latest.get("description", ""), "lxml").get_text(" ", strip=True)
-        lines.append(f"    {probe_article(link, summary)}")
+        lines.append(f"    {probe_article(link, summary, allowed_hosts)}")
     return "\n".join(lines)
 
 
@@ -105,21 +113,29 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    config = _load_raw_config()
+    allowed_hosts = set(config["settings"].get("allowed_download_hosts", ["konkuk.ac.kr"]))
+    rss_template = config["settings"]["rss_url_template"]
+
     print("== 설정된 피드 ==")
-    for name, url, enabled in configured_feeds():
+    for name, url, enabled in configured_feeds(config):
         state = "" if enabled else " (비활성)"
-        print(f"[{name}{state}] {url}\n  {probe(url)}")
+        print(f"[{name}{state}] {url}\n  {probe(url, allowed_hosts=allowed_hosts)}")
 
     if args.urls:
         print("\n== 후보 URL ==")
         for url in args.urls:
-            print(f"{url}\n  {probe(url)}")
+            print(f"{url}\n  {probe(url, allowed_hosts=allowed_hosts)}")
 
     if args.scan_konkuk:
         start, _, end = args.scan_konkuk.partition("-")
         print(f"\n== www.konkuk.ac.kr 게시판 {start}~{end} ==")
         for board_id in range(int(start), int(end or start) + 1):
-            result = probe(KONKUK_TEMPLATE.format(board_id=board_id), check_article=False)
+            result = probe(
+                rss_template.format(board_id=board_id),
+                allowed_hosts=allowed_hosts,
+                check_article=False,
+            )
             if result.startswith("HTTP 200, 채널"):
                 print(f"[{board_id}] {result}")
     return 0

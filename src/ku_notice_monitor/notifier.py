@@ -12,7 +12,7 @@ import aiohttp
 
 from .constants import MAX_TELEGRAM_MESSAGE_LENGTH
 from .models import ClassifiedNotice
-from .util import normalize_for_match, now_kst
+from .util import normalize_for_match, now_kst, parse_iso_date, parse_kst_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -90,26 +90,6 @@ def _relative_day(value: date, today: date) -> str:
     return "지남"
 
 
-def _parse_date(value: object) -> date | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return date.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def _deadline_label(deadline: str | None) -> str | None:
-    """마감일을 '10월 20일(화) · D-26'처럼 요일과 남은 날짜로 표시한다."""
-    if not deadline:
-        return None
-    parsed = _parse_date(deadline)
-    if parsed is None:
-        return deadline
-    today = now_kst().date()
-    return f"{_date_text(parsed, today)} · {_relative_day(parsed, today)}"
-
-
 def _schedule_line(match: ClassifiedNotice) -> str | None:
     """학생이 가장 먼저 알아야 할 날짜 하나를 한 줄로 만든다.
 
@@ -118,7 +98,7 @@ def _schedule_line(match: ClassifiedNotice) -> str | None:
     날짜를 한눈에 볼 수 있게 하기 위함이다.
     """
     today = now_kst().date()
-    deadline = _parse_date(match.deadline)
+    deadline = parse_iso_date(match.deadline)
     if match.deadline and deadline is None:
         return f"마감 {_html(match.deadline, 40)}"
 
@@ -126,7 +106,7 @@ def _schedule_line(match: ClassifiedNotice) -> str | None:
     for item in match.dates:
         if not isinstance(item, dict):
             continue
-        parsed = _parse_date(item.get("date"))
+        parsed = parse_iso_date(item.get("date"))
         if parsed is not None:
             dated.append((str(item.get("kind", "other")), parsed))
 
@@ -155,7 +135,7 @@ def _schedule_line(match: ClassifiedNotice) -> str | None:
 def _calendar_target(match: ClassifiedNotice) -> tuple[str, date] | None:
     """캘린더에 넣을 날짜 하나를 고른다: 지나지 않은 행동 마감, 없으면 가장 가까운 일정."""
     today = now_kst().date()
-    deadline = _parse_date(match.deadline)
+    deadline = parse_iso_date(match.deadline)
     if deadline is not None:
         return ("마감", deadline) if deadline >= today else None
     upcoming = sorted(
@@ -163,7 +143,7 @@ def _calendar_target(match: ClassifiedNotice) -> tuple[str, date] | None:
         for item in match.dates
         if isinstance(item, dict)
         and str(item.get("kind", "other")) in {"event_start", "other"}
-        and (value := _parse_date(item.get("date"))) is not None
+        and (value := parse_iso_date(item.get("date"))) is not None
         and value >= today
     )
     return ("일정", upcoming[0]) if upcoming else None
@@ -193,9 +173,9 @@ def calendar_url(match: ClassifiedNotice) -> str | None:
 def _sort_key(match: ClassifiedNotice) -> tuple[int, date, str]:
     """마감·일정이 가까운 공지를 먼저 보여 준다. 지난 마감과 날짜 없는 공지는 뒤로."""
     today = now_kst().date()
-    candidates = [_parse_date(match.deadline)]
+    candidates = [parse_iso_date(match.deadline)]
     candidates.extend(
-        _parse_date(item.get("date")) for item in match.dates if isinstance(item, dict)
+        parse_iso_date(item.get("date")) for item in match.dates if isinstance(item, dict)
     )
     upcoming = [value for value in candidates if value is not None and value >= today]
     if upcoming:
@@ -461,7 +441,7 @@ def build_weekly_report(summary: dict[str, Any]) -> str:
     if upcoming:
         lines.extend(["", "<b>다가오는 마감</b>"])
         for match in upcoming:
-            deadline = _parse_date(match.deadline)
+            deadline = parse_iso_date(match.deadline)
             title = clean_title(match.article.title, match.article.board_name)
             when = f"{_date_text(deadline, today)} {_relative_day(deadline, today)} · " if deadline else ""
             link = escape(match.article.link, quote=True)
@@ -534,11 +514,12 @@ def build_source_outage_message(
     detail: str,
 ) -> str:
     """학교 홈페이지 장애가 이어질 때 한 번만 보내는 안내."""
-    try:
-        started = datetime.fromisoformat(since).astimezone(now_kst().tzinfo)
-        since_text = f"{_date_text(started.date(), now_kst().date())} {started:%H:%M}"
-    except (TypeError, ValueError):
-        since_text = "이전 실행"
+    started = parse_kst_datetime(since)
+    since_text = (
+        f"{_date_text(started.date(), now_kst().date())} {started:%H:%M}"
+        if started is not None
+        else "이전 실행"
+    )
     return "\n".join(
         [
             "<b>[안내] 학교 홈페이지에 접속할 수 없습니다</b>",
@@ -615,7 +596,8 @@ def split_message(text: str) -> list[str]:
     return _split_text(text, MAX_TELEGRAM_MESSAGE_LENGTH)
 
 
-def _telegram_credentials() -> tuple[str, str]:
+def telegram_credentials() -> tuple[str, str]:
+    """(봇 토큰, 채팅 ID). 설정되지 않았으면 TelegramNotConfiguredError."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
@@ -704,11 +686,6 @@ def telegram_session() -> aiohttp.ClientSession:
     return aiohttp.ClientSession(timeout=timeout, trust_env=True)
 
 
-def telegram_credentials() -> tuple[str, str]:
-    """(봇 토큰, 채팅 ID). 설정되지 않았으면 TelegramNotConfiguredError."""
-    return _telegram_credentials()
-
-
 async def send_telegram_part(text: str, reply_markup: dict | None = None) -> None:
     """이미 분할된 텔레그램 메시지 한 조각을 전송한다.
 
@@ -719,7 +696,7 @@ async def send_telegram_part(text: str, reply_markup: dict | None = None) -> Non
             "텔레그램 메시지 한 조각이 길이 제한을 초과했습니다.",
             permanent=True,
         )
-    token, chat_id = _telegram_credentials()
+    token, chat_id = telegram_credentials()
     extra: dict[str, Any] = {"reply_markup": reply_markup} if reply_markup else {}
     async with telegram_session() as session:
         try:

@@ -155,7 +155,7 @@ def validate_config(config: dict[str, Any]) -> AppConfig:
 def _warn_runtime_environment(config: AppConfig) -> None:
     """구조 오류는 아니지만 운영상 주의가 필요한 항목을 경고 로그로 남긴다."""
     for env_var, message in (
-        ("OPENAI_API_KEY", "OPENAI_API_KEY가 설정되지 않았습니다. 키워드 매칭으로 대체됩니다."),
+        ("OPENAI_API_KEY", "OPENAI_API_KEY가 설정되지 않았습니다. 규칙 기반 분류로 대체됩니다."),
         ("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN이 설정되지 않았습니다. 알림은 outbox에 보존됩니다."),
         ("TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID가 설정되지 않았습니다. 알림은 outbox에 보존됩니다."),
     ):

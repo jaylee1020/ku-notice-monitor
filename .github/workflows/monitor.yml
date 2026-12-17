@@ -106,6 +106,7 @@ jobs:
     needs: monitor
     if: always() && needs.monitor.outputs.state_uploaded == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .constants import STATE_RETENTION_DAYS
 from .models import Article, ClassifiedNotice
+from .util import normalize_for_match, now_kst
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,14 @@ class StateCorruptionError(RuntimeError):
 
 class StateCapacityError(RuntimeError):
     """대기열이 안전 한도를 초과했을 때 발생한다."""
+
+
+def _str_dict(mapping: dict) -> dict[str, str]:
+    return {str(k): v for k, v in mapping.items() if isinstance(v, str)}
+
+
+def _prune_str_dict(mapping: dict, cutoff: str) -> dict[str, str]:
+    return {str(k): v for k, v in mapping.items() if isinstance(v, str) and v > cutoff}
 
 
 def _initial_state() -> dict:
@@ -79,20 +88,8 @@ def load_state(state_path: str) -> dict:
             f"(필요: {STATE_SCHEMA_VERSION})"
         )
 
-    state.setdefault("seen_ids", {})
-    state.setdefault("article_fingerprints", {})
-    state.setdefault("enriched_fingerprints", {})
-    state.setdefault("pending_digest", [])
-    state.setdefault("pending_deliveries", [])
-    state.setdefault("delivery_history", {})
-    state.setdefault("urgent_notice_history", {})
-    state.setdefault("classification_retries", {})
-    state.setdefault("tracked_notices", {})
-    state.setdefault("last_digest_enqueued_date", None)
-    state.setdefault("last_digest_sent_date", None)
-    state.setdefault("last_detail_refresh_at", None)
-    state.setdefault("profile_document_hash", None)
-    state.setdefault("last_run", None)
+    for key, default in _initial_state().items():
+        state.setdefault(key, default)
     # 보조 기록이 손상되어도 공지 확인은 계속되어야 하므로 새로 시작한다.
     if not isinstance(state.get("weekly_report"), dict):
         state["weekly_report"] = None
@@ -122,19 +119,9 @@ def load_state(state_path: str) -> dict:
                 f"state.{field}의 형식이 잘못되었습니다: {expected_type.__name__} 필요"
             )
 
-    state["seen_ids"] = {
-        str(k): v for k, v in state["seen_ids"].items() if isinstance(v, str)
-    }
-    state["article_fingerprints"] = {
-        str(k): str(v)
-        for k, v in state["article_fingerprints"].items()
-        if isinstance(v, str)
-    }
-    state["enriched_fingerprints"] = {
-        str(k): str(v)
-        for k, v in state["enriched_fingerprints"].items()
-        if isinstance(v, str)
-    }
+    state["seen_ids"] = _str_dict(state["seen_ids"])
+    state["article_fingerprints"] = _str_dict(state["article_fingerprints"])
+    state["enriched_fingerprints"] = _str_dict(state["enriched_fingerprints"])
     state["pending_digest"] = [
         item for item in state["pending_digest"]
         if isinstance(item, dict) and isinstance(item.get("article"), dict)
@@ -154,16 +141,8 @@ def load_state(state_path: str) -> dict:
         item.setdefault("next_attempt_at", None)
         item.setdefault("last_error", None)
         item.setdefault("metadata", {})
-    state["delivery_history"] = {
-        str(k): str(v)
-        for k, v in state["delivery_history"].items()
-        if isinstance(v, str)
-    }
-    state["urgent_notice_history"] = {
-        str(k): str(v)
-        for k, v in state["urgent_notice_history"].items()
-        if isinstance(v, str)
-    }
+    state["delivery_history"] = _str_dict(state["delivery_history"])
+    state["urgent_notice_history"] = _str_dict(state["urgent_notice_history"])
     state["classification_retries"] = {
         str(k): value
         for k, value in state["classification_retries"].items()
@@ -181,40 +160,31 @@ def load_state(state_path: str) -> dict:
 def save_state(state: dict, state_path: str) -> None:
     """state.json 저장 + 90일 지난 ID 자동 정리 (원자적 쓰기)"""
     cutoff = (datetime.now() - timedelta(days=STATE_RETENTION_DAYS)).isoformat()
-    state["seen_ids"] = {
-        str(k): v for k, v in state["seen_ids"].items()
-        if isinstance(v, str) and v > cutoff
-    }
+    state["seen_ids"] = _prune_str_dict(state["seen_ids"], cutoff)
+    seen_ids = state["seen_ids"]
     state["article_fingerprints"] = {
-        str(k): str(v)
-        for k, v in state.get("article_fingerprints", {}).items()
-        if k in state["seen_ids"] and isinstance(v, str)
+        k: v
+        for k, v in _str_dict(state.get("article_fingerprints", {})).items()
+        if k in seen_ids
     }
     state["enriched_fingerprints"] = {
-        str(k): str(v)
-        for k, v in state.get("enriched_fingerprints", {}).items()
-        if k in state["seen_ids"] and isinstance(v, str)
+        k: v
+        for k, v in _str_dict(state.get("enriched_fingerprints", {})).items()
+        if k in seen_ids
     }
-    state["delivery_history"] = {
-        str(k): v
-        for k, v in state.get("delivery_history", {}).items()
-        if isinstance(v, str) and v > cutoff
-    }
-    state["urgent_notice_history"] = {
-        str(k): v
-        for k, v in state.get("urgent_notice_history", {}).items()
-        if isinstance(v, str) and v > cutoff
-    }
+    state["delivery_history"] = _prune_str_dict(state.get("delivery_history", {}), cutoff)
+    state["urgent_notice_history"] = _prune_str_dict(state.get("urgent_notice_history", {}), cutoff)
     retry_cutoff = (datetime.now() - timedelta(days=14)).isoformat()
     state["classification_retries"] = {
         str(k): v
         for k, v in state.get("classification_retries", {}).items()
         if isinstance(v, dict) and str(v.get("created_at", "")) > retry_cutoff
     }
+    today_kst = now_kst().date().isoformat()
     state["tracked_notices"] = {
         str(k): v
         for k, v in state.get("tracked_notices", {}).items()
-        if isinstance(v, dict) and str(v.get("keep_until", "9999")) > datetime.now().date().isoformat()
+        if isinstance(v, dict) and str(v.get("keep_until", "9999")) > today_kst
     }
     state["last_run"] = datetime.now().isoformat()
 
@@ -338,7 +308,7 @@ _LEADING_TAGS = re.compile(r"^(?:\s*[\[【(<][^\]】)>]{1,30}[\]】)>])+")
 def _title_key(article: Article) -> str:
     """앞쪽 말머리([학사], [대학일자리+] 등)·공백·구두점 차이를 무시한 제목 해시."""
     title = _LEADING_TAGS.sub("", article.title) or article.title
-    normalized = re.sub(r"[^0-9a-z가-힣]+", "", title.lower())
+    normalized = normalize_for_match(title)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
 
 
@@ -355,9 +325,10 @@ def drop_cross_board_duplicates(
     수정 공지는 원래 게시판에서 계속 추적해야 하므로 제외하지 않는다.
     """
     cutoff = (datetime.now() - timedelta(days=TITLE_RETENTION_DAYS)).isoformat()
+    raw_recent = state.get("recent_titles")
     recent = {
         key: value
-        for key, value in state.get("recent_titles", {}).items()
+        for key, value in (raw_recent.items() if isinstance(raw_recent, dict) else ())
         if isinstance(value, dict) and str(value.get("at", "")) > cutoff
     }
     now = datetime.now().isoformat()

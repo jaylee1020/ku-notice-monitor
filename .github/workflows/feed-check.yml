@@ -40,6 +40,8 @@ jobs:
           SCAN: ${{ inputs.scan_konkuk }}
         run: |
           args=()
-          [ -n "$SCAN" ] && args+=(--scan-konkuk "$SCAN")
+          if [ -n "$SCAN" ]; then
+            args+=(--scan-konkuk "$SCAN")
+          fi
           # shellcheck disable=SC2086
           uv run --no-sync python scripts/check_feeds.py "${args[@]}" $URLS

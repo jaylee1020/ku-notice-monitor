@@ -56,7 +56,7 @@
 대학일자리플러스 · 일시 9월 30일(수) · D-8
 컨설턴트 세일즈 직무를 소개하는 채용설명회가 공학관에서 열립니다.
 할 일: 채용설명회 참석 · 사전 신청
-공지 보기
+공지 보기 · 캘린더에 추가
 ```
 
 - 마감이 있으면 `마감 10월 20일(화) · D-26`, 신청 시작일도 있으면
@@ -220,32 +220,38 @@ uv run ku-notice-monitor
 OPENAI_API_KEY=...
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=...
+PROFILE_TEXT=...
 ```
 
 ## 프로젝트 구조
 
 ```text
 src/ku_notice_monitor/
-  analysis_models.py   OpenAI Structured Outputs 스키마
-  classification.py    전달 결정을 내리는 정책 엔진
-  config.py            config.yaml·환경변수 로딩과 엄격한 스키마 검증
-  eligibility.py       자격 경로와 프로필의 3값 논리 비교
-  llm.py               OpenAI 클라이언트·재시도·사용량 집계 공통 계층
-  openai_classifier.py Responses API·선택적 첨부 분석
-  document_extract.py  HWP/HWPX·PDF 격리 변환
+  analysis_models.py     OpenAI Structured Outputs 스키마
+  classification.py      전달 결정을 내리는 정책 엔진
+  config.py              config.yaml·환경변수 로딩과 엄격한 스키마 검증
+  constants.py           전역 제한·타임아웃·확장자 상수
+  document_extract.py    HWP/HWPX·PDF 격리 변환
+  eligibility.py         자격 경로와 프로필의 3값 논리 비교
+  feeds.py               RSS·본문·이미지·첨부 수집
+  followups.py           마감 리마인더·버튼 피드백·주간 리포트 집계
+  llm.py                 OpenAI 클라이언트·재시도·사용량 집계 공통 계층
+  main.py                실행 파이프라인
+  matcher.py             AI/규칙 폴백·근거 검증·정책 조율
+  models.py              공지·첨부·분류 결과 데이터 모델
+  net.py                 SSRF 방어와 제한 다운로드
+  notifier.py            텔레그램 메시지·버튼·캘린더 링크 구성과 Bot API 호출
+  openai_classifier.py   Responses API·선택적 첨부 분석
   pdf_extract_worker.py  텍스트 PDF 판별·Markdown 추출 워커
-  prompts.py           근거 중심 사실 추출 프롬프트
-  matcher.py           AI/규칙 폴백·근거 검증·정책 조율
-  feeds.py             RSS·본문·이미지·첨부 수집
-  net.py               SSRF 방어와 제한 다운로드
-  notifier.py          텔레그램 메시지·버튼·캘린더 링크 구성과 Bot API 호출
-  followups.py         마감 리마인더·버튼 피드백·주간 리포트 집계
-  profile.py           자연어 프로필 구조화와 근거 검증
-  state.py             상태·outbox·재시도·수정 감지
-  util.py              KST 시각·원문 대조 공통 도우미
-  main.py              실행 파이프라인
-evals/                 정책·근거 검증 회귀 사례
-tests/                 단위·장애·종단간 테스트
+  profile.py             자연어 프로필 구조화와 근거 검증
+  profile_models.py      구조화 프로필 스키마
+  prompts.py             근거 중심 사실 추출 프롬프트
+  state.py               상태·outbox·재시도·수정 감지
+  util.py                KST 시각·원문 대조 공통 도우미
+scripts/
+  check_feeds.py         게시판 RSS·상세 본문/첨부 파싱 점검 도구
+evals/                   정책·근거 검증 회귀 사례
+tests/                   단위·장애·종단간 테스트
 ```
 
 ## 검증

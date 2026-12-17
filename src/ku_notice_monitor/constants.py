@@ -30,7 +30,6 @@ OPENAI_FILE_EXTENSIONS = {
     ".pdf", ".txt", ".md", ".csv", ".tsv", ".html", ".htm", ".xml", ".rtf", ".json",
     ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx",
 }
-OPENAI_NATIVE_EXTENSIONS = OPENAI_IMAGE_EXTENSIONS | OPENAI_FILE_EXTENSIONS
 
 # 확장자별 기본 MIME (mimetypes DB가 환경마다 달라서 고정값 테이블 유지)
 OPENAI_EXTENSION_MIME_OVERRIDES = {

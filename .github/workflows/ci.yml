@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         python-version: ['3.12', '3.13']
@@ -33,7 +37,7 @@ jobs:
         run: uv run --no-sync ruff check .
 
       - name: Type check
-        run: uv run --no-sync mypy src
+        run: uv run --no-sync mypy src scripts
 
       - name: Run tests
         run: uv run --no-sync pytest --cov=ku_notice_monitor --cov-branch --cov-report=term-missing

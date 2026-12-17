@@ -83,7 +83,7 @@ def test_resolve_natural_profile_uses_structured_output(monkeypatch):
     )
     response = SimpleNamespace(
         output_parsed=parsed,
-        usage=SimpleNamespace(total_tokens=123),
+        usage=SimpleNamespace(input_tokens=80, output_tokens=43, total_tokens=123),
         _request_id="req_profile",
     )
     client = AsyncMock()
@@ -96,6 +96,8 @@ def test_resolve_natural_profile_uses_structured_output(monkeypatch):
         )
     assert snapshot.facts[0].key.value == "current_residence"
     assert metrics["source"] == "natural_language"
+    assert metrics["input_tokens"] == 80
+    assert metrics["output_tokens"] == 43
     assert metrics["total_tokens"] == 123
     assert client.responses.parse.await_args.kwargs["text_format"] is ProfileSnapshot
     client.close.assert_awaited_once()

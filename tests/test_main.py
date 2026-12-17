@@ -48,7 +48,7 @@ def test_flush_digest_moves_to_outbox_and_clears(make_classified):
     state = {"pending_digest": []}
     enqueue_digest([make_classified()], state)
     now = datetime(2026, 8, 1, 21, 15, tzinfo=ZoneInfo("Asia/Seoul"))
-    count = asyncio.run(_flush_digest_if_due(state, _config(), now=now))
+    count = _flush_digest_if_due(state, _config(), now=now)
     assert count == 1
     assert state["pending_digest"] == []
     assert state["last_digest_enqueued_date"] == "2026-08-01"
@@ -410,7 +410,7 @@ def test_long_digest_is_queued_as_self_contained_parts(make_article, make_classi
         state,
     )
     now = datetime(2026, 8, 1, 21, 15, tzinfo=ZoneInfo("Asia/Seoul"))
-    asyncio.run(_flush_digest_if_due(state, _config(), now=now))
+    _flush_digest_if_due(state, _config(), now=now)
 
     parts = [item["text"] for item in state["pending_deliveries"]]
     assert len(parts) > 1

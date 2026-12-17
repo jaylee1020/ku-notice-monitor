@@ -371,6 +371,26 @@ def _is_valid_content_image(url: str) -> bool:
     return not _TRACKING_IMAGE_PATTERNS.search(lower)
 
 
+def _resolve_allowed_https_url(
+    base_url: str,
+    url: str,
+    allowed_hosts: set[str] | None,
+    *,
+    kind: str,
+) -> str | None:
+    """상대 URL을 절대 HTTPS URL로 해석하고 허용 호스트를 검사한다."""
+    if not url:
+        return None
+    resolved = urljoin(base_url.rstrip("/") + "/", url)
+    parsed = urlsplit(resolved)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    if allowed_hosts and not is_allowed_hostname(parsed.hostname, allowed_hosts):
+        logger.debug("허용되지 않은 %s 호스트를 건너뜁니다: %s", kind, parsed.hostname)
+        return None
+    return resolved
+
+
 def _extract_image_urls(
     content_div,
     base_url: str,
@@ -383,16 +403,8 @@ def _extract_image_urls(
 
     def add(url: str) -> bool:
         """이미지를 등록하고, 최대치에 도달하면 True를 반환한다."""
-        if not url:
-            return False
-        resolved = urljoin(base_url.rstrip("/") + "/", url)
-        parsed = urlsplit(resolved)
-        if parsed.scheme != "https" or not parsed.hostname:
-            return False
-        if allowed_hosts and not is_allowed_hostname(parsed.hostname, allowed_hosts):
-            logger.debug("허용되지 않은 이미지 호스트를 건너뜁니다: %s", parsed.hostname)
-            return False
-        if not _is_valid_content_image(resolved):
+        resolved = _resolve_allowed_https_url(base_url, url, allowed_hosts, kind="이미지")
+        if resolved is None or not _is_valid_content_image(resolved):
             return False
         if resolved not in seen:
             seen.add(resolved)
@@ -449,14 +461,8 @@ def _extract_attachments(
         filename = _attachment_filename(a_tag)
         if not filename:
             continue
-        url = urljoin(base_url.rstrip("/") + "/", href)
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            continue
-        if allowed_hosts and not is_allowed_hostname(parsed.hostname, allowed_hosts):
-            logger.debug("허용되지 않은 첨부 호스트를 건너뜁니다: %s", parsed.hostname)
-            continue
-        if url in seen_urls:
+        url = _resolve_allowed_https_url(base_url, href, allowed_hosts, kind="첨부")
+        if url is None or url in seen_urls:
             continue
         seen_urls.add(url)
         attachments.append(Attachment(filename=filename, url=url))

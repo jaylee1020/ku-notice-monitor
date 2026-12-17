@@ -2,12 +2,12 @@ __pycache__/
 *.pyc
 .env
 .env.local
-.tools/
 .venv/
 venv/
-logs/
 .claude/
-search_state.json
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 *.egg-info/
