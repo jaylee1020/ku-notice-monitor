@@ -1,6 +1,6 @@
 """공통 HTTP/SSL 유틸리티
 
-feeds.py와 matcher.py가 공유하는 네트워킹 코드를 한곳에 모아 모듈 간
+feeds.py와 openai_classifier.py가 공유하는 네트워킹 코드를 한곳에 모아 모듈 간
 결합(서로의 private 심볼을 가져다 쓰는 문제)과 다운로드 로직 중복을 제거한다.
 """
 

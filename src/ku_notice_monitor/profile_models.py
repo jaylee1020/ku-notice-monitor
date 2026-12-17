@@ -5,8 +5,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-PROFILE_SCHEMA_VERSION = 1
-
 
 class ProfileFactKey(StrEnum):
     MAJOR = "major"

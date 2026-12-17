@@ -20,7 +20,7 @@ from .notifier import (
     telegram_credentials,
     telegram_session,
 )
-from .util import KST
+from .util import KST, parse_iso_date, parse_kst_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -38,25 +38,6 @@ def notice_ref(article_key: str) -> str:
     return hashlib.sha256(article_key.encode("utf-8")).hexdigest()[:16]
 
 
-def _parse_date(value: object) -> date | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return date.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def _as_kst(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=KST) if parsed.tzinfo is None else parsed.astimezone(KST)
-
-
 def _stored_notice(notice: ClassifiedNotice) -> dict:
     """리마인더를 다시 만들 수 있을 만큼만 저장한다. 긴 본문과 근거는 뺀다."""
     data = notice.to_dict()
@@ -66,8 +47,8 @@ def _stored_notice(notice: ClassifiedNotice) -> dict:
 
 
 def _keep_until(notice: ClassifiedNotice, today: date) -> str:
-    dates = [today, _parse_date(notice.deadline)]
-    dates.extend(_parse_date(item.get("date")) for item in notice.dates if isinstance(item, dict))
+    dates = [today, parse_iso_date(notice.deadline)]
+    dates.extend(parse_iso_date(item.get("date")) for item in notice.dates if isinstance(item, dict))
     latest = max(value for value in dates if value is not None)
     return (latest + timedelta(days=TRACK_RETENTION_DAYS)).isoformat()
 
@@ -116,7 +97,7 @@ def keyboard_for(ref: str, record: dict) -> dict:
     notice = load_tracked_notice(record)
     return notice_keyboard(
         ref,
-        with_done=notice is not None and _parse_date(notice.deadline) is not None,
+        with_done=notice is not None and parse_iso_date(notice.deadline) is not None,
         done=bool(record.get("done_at")),
         feedback=record.get("feedback"),
     )
@@ -161,7 +142,7 @@ def due_reminders(
         if record.get("done_at"):
             continue
         notice = load_tracked_notice(record)
-        deadline = _parse_date(notice.deadline) if notice else None
+        deadline = parse_iso_date(notice.deadline) if notice else None
         if notice is None or deadline is None:
             continue
         days_left = (deadline - today).days
@@ -169,7 +150,7 @@ def due_reminders(
         if days_left < 0 or not stages:
             continue
         stage = min(stages)
-        tracked_at = _as_kst(record.get("tracked_at"))
+        tracked_at = parse_kst_datetime(record.get("tracked_at"))
         if tracked_at is None or tracked_at.date() >= deadline - timedelta(days=stage):
             continue
         reminder = DueReminder(ref, notice, deadline, days_left, stage)
@@ -323,7 +304,7 @@ def _new_weekly(now: datetime, last_run_at: str | None = None) -> dict:
 
 def _weekly(state: dict, now: datetime) -> dict:
     weekly = state.get("weekly_report")
-    if not isinstance(weekly, dict) or _as_kst(weekly.get("period_start")) is None:
+    if not isinstance(weekly, dict) or parse_kst_datetime(weekly.get("period_start")) is None:
         weekly = _new_weekly(now)
         state["weekly_report"] = weekly
     for name, default in _new_weekly(now).items():
@@ -345,7 +326,7 @@ def record_run(state: dict, stats: dict, now: datetime) -> None:
     weekly["runs"] = int(weekly.get("runs", 0)) + 1
     if stats.get("method") == "source_outage":
         weekly["outage_runs"] = int(weekly.get("outage_runs", 0)) + 1
-    if previous := _as_kst(weekly.get("last_run_at")):
+    if previous := parse_kst_datetime(weekly.get("last_run_at")):
         gap = int((now - previous).total_seconds() // 60)
         weekly["max_gap_minutes"] = max(int(weekly.get("max_gap_minutes", 0)), gap)
     weekly["last_run_at"] = now.isoformat()
@@ -394,27 +375,27 @@ def weekly_report_due(state: dict, hour: int, now: datetime) -> bool:
     weekly = state.get("weekly_report")
     if not isinstance(weekly, dict):
         return False
-    start = _as_kst(weekly.get("period_start"))
+    start = parse_kst_datetime(weekly.get("period_start"))
     return start is not None and now >= report_time_after(start, hour)
 
 
 def weekly_summary(state: dict, now: datetime) -> dict[str, Any]:
     """리포트 메시지에 넣을 값. 피드백과 다가오는 마감은 공지 기록에서 계산한다."""
     weekly = _weekly(state, now)
-    start = _as_kst(weekly["period_start"]) or now
+    start = parse_kst_datetime(weekly["period_start"]) or now
     today = now.astimezone(KST).date()
     useful = 0
     not_relevant: list[str] = []
     upcoming: list[ClassifiedNotice] = []
     for record in state.get("tracked_notices", {}).values():
         notice = load_tracked_notice(record)
-        feedback_at = _as_kst(record.get("feedback_at"))
+        feedback_at = parse_kst_datetime(record.get("feedback_at"))
         if feedback_at and feedback_at >= start and notice is not None:
             if record.get("feedback") == "useful":
                 useful += 1
             elif record.get("feedback") == "not_relevant":
                 not_relevant.append(notice.article.title)
-        deadline = _parse_date(notice.deadline) if notice else None
+        deadline = parse_iso_date(notice.deadline) if notice else None
         if notice is not None and deadline is not None and deadline >= today and not record.get("done_at"):
             upcoming.append(notice)
     upcoming.sort(key=lambda item: (item.deadline or "", item.article.key))

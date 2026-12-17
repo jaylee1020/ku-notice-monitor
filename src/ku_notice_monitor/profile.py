@@ -97,6 +97,8 @@ async def resolve_profile_snapshot(
                     "prompt_version": None,
                     "fact_count": 0,
                     "preference_count": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
                     "total_tokens": 0,
                 }
             )
@@ -139,6 +141,8 @@ async def resolve_profile_snapshot(
                 "prompt_version": PROFILE_PROMPT_VERSION,
                 "fact_count": len(grounded.facts),
                 "preference_count": len(grounded.preferences),
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
                 "total_tokens": usage.get("total_tokens", 0),
             }
         )

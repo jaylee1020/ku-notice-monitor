@@ -90,7 +90,7 @@ from .state import (
     schedule_classification_retry,
     seed_new_boards,
 )
-from .util import KST, now_kst
+from .util import KST, now_kst, parse_kst_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -232,15 +232,9 @@ def _detail_refresh_is_due(
 ) -> bool:
     current = now or now_kst()
     interval = config["settings"].get("detail_refresh_interval_hours", 6)
-    last_raw = state.get("last_detail_refresh_at")
-    if not last_raw:
+    last = parse_kst_datetime(state.get("last_detail_refresh_at"))
+    if last is None:
         return True
-    try:
-        last = datetime.fromisoformat(last_raw)
-    except (TypeError, ValueError):
-        return True
-    if last.tzinfo is None:
-        last = last.replace(tzinfo=KST)
     return current - last >= timedelta(hours=interval)
 
 
@@ -534,7 +528,7 @@ def _digest_is_due(
     return not state or state.get("last_digest_sent_date") != current.date().isoformat()
 
 
-async def _flush_digest_if_due(
+def _flush_digest_if_due(
     state: dict,
     config: dict,
     now: datetime | None = None,
@@ -720,6 +714,22 @@ def _clear_source_outage(state: dict) -> int:
     )
 
 
+async def _finalize_and_flush(
+    state: dict,
+    state_path: str,
+    config: dict,
+    stats: dict,
+) -> None:
+    """후속 알림을 큐에 넣고 상태를 저장한 뒤 outbox를 전송한다."""
+    _queue_followups(state, config, stats)
+    state["last_run_stats"] = stats
+    save_state(state, state_path)
+    _add_delivery_stats(stats, await _flush_pending_deliveries(state, state_path))
+    state["last_run_stats"] = stats
+    save_state(state, state_path)
+    _log_run_summary(stats)
+
+
 async def _handle_source_outage(
     state: dict,
     state_path: str,
@@ -738,13 +748,7 @@ async def _handle_source_outage(
         "전송" if alerted else ("이미 보냄" if outage.get("alerted") else "보류"),
         exc,
     )
-    _queue_followups(state, config, stats)
-    state["last_run_stats"] = stats
-    save_state(state, state_path)
-    _add_delivery_stats(stats, await _flush_pending_deliveries(state, state_path))
-    state["last_run_stats"] = stats
-    save_state(state, state_path)
-    _log_run_summary(stats)
+    await _finalize_and_flush(state, state_path, config, stats)
 
 
 def _queue_followups(state: dict, config: dict, stats: dict) -> None:
@@ -825,13 +829,7 @@ async def _finish(
         fingerprints=source_fingerprints,
         enriched_fingerprints=enriched_fingerprints,
     )
-    _queue_followups(state, config, stats)
-    state["last_run_stats"] = stats
-    save_state(state, state_path)
-    _add_delivery_stats(stats, await _flush_pending_deliveries(state, state_path))
-    state["last_run_stats"] = stats
-    save_state(state, state_path)
-    _log_run_summary(stats)
+    await _finalize_and_flush(state, state_path, config, stats)
 
 
 async def run() -> None:
@@ -970,7 +968,9 @@ async def run() -> None:
             dedup_key=f"no-new:{now_kst().date().isoformat()}",
         )
 
-    stats["digest_queued"] += await _flush_digest_if_due(state, config)
+    before_outbox = len(state.get("pending_deliveries", []))
+    _flush_digest_if_due(state, config)
+    stats["outbox_queued_parts"] += len(state.get("pending_deliveries", [])) - before_outbox
     state["profile_document_hash"] = current_profile_hash
     await _finish(
         state,
