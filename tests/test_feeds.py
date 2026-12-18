@@ -132,7 +132,6 @@ def test_is_retryable_feed_error_4xx_not_retried():
 
 def test_is_retryable_feed_error_timeout_only():
     assert _is_retryable_feed_error(TimeoutError()) is True
-    assert _is_retryable_feed_error(asyncio.TimeoutError()) is True
     assert _is_retryable_feed_error(FeedParseError("bad xml")) is False
     assert _is_retryable_feed_error(RobotsDisallowedError("https://www.konkuk.ac.kr/x")) is False
     assert _is_retryable_feed_error(ConnectionError()) is False

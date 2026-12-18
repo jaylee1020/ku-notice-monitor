@@ -457,10 +457,10 @@ def test_host_rate_limiter_rejects_invalid_params():
 def test_robots_checker_blocks_disallowed_paths_and_caches_per_origin():
     now = [1000.0]
     robots_body = (
-        "User-agent: ku-notice-monitor\n"
-        "Disallow: /private/\n"
-        "Allow: /bbs/\n"
-    ).encode("utf-8")
+        b"User-agent: ku-notice-monitor\n"
+        b"Disallow: /private/\n"
+        b"Allow: /bbs/\n"
+    )
 
     def handler(url, _kwargs):
         if url.endswith("/robots.txt"):
@@ -593,7 +593,6 @@ def test_retry_policy_only_retries_5xx_and_timeouts():
     assert is_retryable_http_error(DownloadError("500", status=500)) is True
     assert is_retryable_http_error(DownloadError("503", status=503)) is True
     assert is_retryable_http_error(TimeoutError()) is True
-    assert is_retryable_http_error(asyncio.TimeoutError()) is True
 
     assert is_retryable_http_error(DownloadError("400", status=400)) is False
     assert is_retryable_http_error(DownloadError("403", status=403)) is False
