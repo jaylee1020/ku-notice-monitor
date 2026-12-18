@@ -67,9 +67,18 @@ class Bot:
                 return None
             user = self.db.user(cid)
             data = callback.get("data", "")
-            text = "" if callback else message.get("text", "").strip()
-            command, _, arg = text.partition(" ")
-            command = command.split("@")[0].lower()
+            raw = message.get("text")
+            text = raw.strip() if not callback and isinstance(raw, str) else ""
+            if (not callback and not text) or (
+                callback and (not message.get("message_id") or not isinstance(data, str))
+            ):
+                self.db.put("offset", uid + 1)
+                return None
+            parts = text.split(None, 1)
+            command = parts[0].split("@", 1)[0].lower() if parts else ""
+            arg = parts[1] if len(parts) > 1 else ""
+            if user and command.startswith("/") and command != "/profile":
+                user.awaiting_profile = False
             if data == "consent" and not user:
                 user = User(chat_id=cid, boards=set(self.boards))
             if command == "/stop":
@@ -112,8 +121,8 @@ class Bot:
                     ]
                 )
             )
-        if not arg or len(arg) > 3500:
-            return reply("/broadcast 안내 문구 (1~3500자)")
+        if not arg or len(arg.encode("utf-16-le")) // 2 > 3500:
+            return reply("/broadcast 안내 문구 (최대 UTF-16 3500단위)")
         ids = self.db.active_ids()
         for recipient in ids:
             self.db.enqueue(recipient, f"broadcast:{uid}", "broadcast", reply("[운영 공지]\n" + arg))
@@ -146,6 +155,15 @@ class Bot:
             if not value or len(value) > 2000:
                 return reply("학과·학년·재학/휴학·관심사를 2천 자 이내로 적어주세요. 이름과 학번은 제외하세요.")
             if value != user.profile_text:
+                now = now_kst()
+                today = now.date().isoformat()
+                quota = user.followups.get("profile_quota", {})
+                if now.timestamp() - quota.get("last", 0) < 60:
+                    return reply("프로필은 1분에 한 번 변경할 수 있습니다. 잠시 뒤 다시 입력해 주세요.")
+                count = quota.get("count", 0) if quota.get("day") == today else 0
+                if count >= 10:
+                    return reply("오늘의 프로필 분석 한도 10회에 도달했습니다. 한국 시각 자정 이후 다시 시도하세요.")
+                user.followups["profile_quota"] = {"day": today, "count": count + 1, "last": now.timestamp()}
                 try:
                     profile = await resolve_profile_snapshot({"ai": self.config["ai"], "profile_text": value})
                 except ProfileResolutionError:

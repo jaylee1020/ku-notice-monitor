@@ -79,6 +79,7 @@ def test_storage_version_restart_lock_and_rollback(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             migrate(db.db)
     assert path.stat().st_mode & 0o077 == 0
+    assert path.with_name(path.name + ".lockfile").stat().st_mode & 0o777 == 0o600
 
 
 def test_consent_commands_and_stop(db, config, caplog):
@@ -172,6 +173,7 @@ def test_limits_and_budget(db, monkeypatch):
         sent.append((payload["chat_id"], clock[0]))
 
     monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(asyncio, "sleep", sleep)
     for cid in (1, 2):
         add(db, cid)
@@ -193,20 +195,20 @@ def test_429_retry_after_and_403(db):
     limited = _error_from_response(429, {"parameters": {"retry_after": 90}})
     api = AsyncMock(side_effect=limited)
     start = time.time()
-    asyncio.run(Transport(db, api, start + 1).drain())
+    asyncio.run(Transport(db, api, time.monotonic() + 1).drain())
     assert db.get("retry_after") >= start + 90 and db.stats()["failed"] == 1
-    asyncio.run(Transport(db, api, start + 5).drain())
+    asyncio.run(Transport(db, api, time.monotonic() + 5).drain())
     api.assert_awaited_once()
     db.put("retry_after", 0)
     api.side_effect = _error_from_response(403, {})
-    asyncio.run(Transport(db, api, start + 2).drain())
+    asyncio.run(Transport(db, api, time.monotonic() + 2).drain())
     assert db.user(2).status == "blocked" and db.user(1).status == "active"
     assert db.stats()["pending"] == 1
 
 
 def test_transient_failure_and_poll(db, config):
     api = AsyncMock(side_effect=[[update(1, "/start"), update(2, callback="consent")], None, None])
-    pump = Transport(db, api, time.time() + 5)
+    pump = Transport(db, api, time.monotonic() + 5)
     asyncio.run(pump.poll(Bot(db, config, set())))
     assert [c.args[0] for c in api.await_args_list] == ["getUpdates", "sendMessage", "answerCallbackQuery"]
     assert db.get("offset") == 3
@@ -385,7 +387,7 @@ def test_poll_rate_limit_persists(db, config, stage):
         "intro": [[update(1, "/start")], limited],
     }
     api = AsyncMock(side_effect=responses[stage])
-    pump = Transport(db, api, time.time() + 2)
+    pump = Transport(db, api, time.monotonic() + 2)
     bot = Bot(db, config, set())
     start = time.time()
     if stage == "poll":
@@ -408,7 +410,7 @@ def test_telegram_edit_and_api_configuration_error(db):
             _error_from_response(401, {}),
         ]
     )
-    pump = Transport(db, api, time.time() + 4)
+    pump = Transport(db, api, time.monotonic() + 4)
     asyncio.run(pump.drain())
     assert [call.args[0] for call in api.await_args_list] == ["editMessageReplyMarkup", "editMessageText"]
     assert db.stats()["failed"] == 1 and db.user(1).status == "active"
@@ -449,3 +451,214 @@ def test_feed_outage_does_not_block_existing_outbox(tmp_path, monkeypatch, confi
         assert api.await_args.args[2] == "sendMessage"
     with open_storage() as store:
         assert not store.next_message()
+
+
+@pytest.mark.parametrize("reason", ["chat not found", "user is deactivated", "bot was blocked by the user"])
+def test_bad_recipient_does_not_stop_drain(db, reason):
+    for cid in (1, 2):
+        add(db, cid)
+        db.enqueue(cid, "item", "notice", {"text": "ok"})
+    api = AsyncMock(side_effect=[_error_from_response(400, {"description": reason}), None])
+    asyncio.run(Transport(db, api, time.monotonic() + 3).drain())
+    assert db.user(1).status == "blocked"
+    assert api.await_args.args[1]["chat_id"] == 2
+    assert db.stats()["pending"] == 0
+
+
+@pytest.mark.parametrize("code", [401, 404])
+def test_token_error_stops_drain(db, code):
+    for cid in (1, 2):
+        add(db, cid)
+        db.enqueue(cid, "item", "notice", {"text": "ok"})
+    api = AsyncMock(side_effect=_error_from_response(code, {}))
+    asyncio.run(Transport(db, api, time.monotonic() + 3).drain())
+    api.assert_awaited_once()
+    assert db.stats()["pending"] == 2 and len(db.active_ids()) == 2
+
+
+@pytest.mark.parametrize("reason", ["message to edit not found", "message is too long"])
+def test_permanent_failure_leaves_only_receipt(db, reason):
+    add(db)
+    db.enqueue(1, "a", "notice", {"text": "ok"})
+    api = AsyncMock(side_effect=_error_from_response(400, {"description": reason}))
+    asyncio.run(Transport(db, api, time.monotonic() + 3).drain())
+    assert not db.next_message()
+    assert tuple(db.db.execute("SELECT status,sent_at FROM deliveries").fetchone()) == ("failed", None)
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+def test_exhausted_delivery_is_terminal(db, remaining):
+    from ku_notice_monitor.state import MAX_DELIVERY_ATTEMPTS
+
+    add(db)
+    db.enqueue(1, "a", "notice", {})
+    db.db.execute("UPDATE outbox SET attempts=?", (MAX_DELIVERY_ATTEMPTS - remaining,))
+    api = AsyncMock(side_effect=TelegramDeliveryError("network"))
+    asyncio.run(Transport(db, api, time.monotonic() + 3).drain())
+    assert api.await_count == remaining
+    assert not db.next_message()
+    assert db.db.execute("SELECT status FROM deliveries").fetchone()[0] == "failed"
+
+
+@pytest.mark.parametrize("again", [True, False])
+def test_parse_fallback_survives_restart_and_only_runs_once(db, again):
+    add(db)
+    db.enqueue(1, "a", "notice", service.html_payload("<b>A &amp; B</b>"))
+    err = _error_from_response(400, {"description": "can't parse entities"})
+    api = AsyncMock(side_effect=[err, err if again else None])
+    asyncio.run(Transport(db, api, time.monotonic() + 0.5).drain())
+    assert db.next_message().payload["text"] == "A & B"
+    assert "parse_mode" not in db.next_message().payload
+    asyncio.run(Transport(db, api, time.monotonic() + 3).drain())
+    assert not db.next_message() and api.await_count == 2
+    assert db.db.execute("SELECT status FROM deliveries").fetchone()[0] == ("failed" if again else "sent")
+
+
+def test_evicted_updated_refs_do_not_wedge_batch(db, config, make_article, make_classified):
+    from datetime import timedelta
+
+    user = add(db, keywords=["창업"])
+    existing = [make_classified(article=make_article(id=str(i))) for i in range(300)]
+    track_notices(user.followups, existing, now_kst() - timedelta(days=1))
+    db.save(user)
+    articles = [make_article(id=str(i), title="창업" if i == 0 else "필수 등록금 납부") for i in (0, 1, 300, 301)]
+    config["notifications"]["digest_hour_kst"] = 0
+    db.put("batch", {"at": time.time(), "articles": [a.to_dict() for a in articles]})
+    with patch.object(service, "build_urgent_messages", return_value=["first", "second"]):
+        asyncio.run(service.distribute(db, config))
+    assert not db.get("batch")
+    assert len(db.user(1).followups["tracked_notices"]) == 300
+    payloads = [json.loads(r[0]) for r in db.db.execute("SELECT payload FROM outbox ORDER BY delivery_id")]
+    assert len(payloads) == 7
+    assert [i for i, p in enumerate(payloads) if "reply_markup" in p] == [3, 5]
+    assert "창업" in payloads[-1]["text"]
+
+
+def test_multiline_commands_utf16_and_incomplete_updates(db, config):
+    bot = Bot(db, config, {2})
+    add(db)
+    asyncio.run(bot.handle(update(1, "/PROFILE@KuBot")))
+    missing = update(2)
+    del missing["message"]["text"]
+    asyncio.run(bot.handle(missing))
+    missing = update(3, callback="board:234")
+    del missing["callback_query"]["message"]["message_id"]
+    asyncio.run(bot.handle(missing))
+    assert db.get("offset") == 4 and db.user(1).boards == {234}
+    asyncio.run(bot.handle(update(4, "/KEYWORDS@KuBot\n +AI")))
+    assert not db.user(1).awaiting_profile and db.user(1).keywords == ["ai"]
+    for uid, n in [(5, 1750), (6, 1751)]:
+        asyncio.run(bot.handle(update(uid, "/BroadCast@KuBot\n" + "🙂" * n, 2)))
+    assert db.db.execute("SELECT count(*) FROM deliveries WHERE kind='broadcast'").fetchone()[0] == 1
+
+
+def test_profile_quota_per_user_and_kst_midnight(db, config):
+    from datetime import timedelta
+
+    add(db)
+    add(db, 2)
+    bot = Bot(db, config, set())
+    start = now_kst().replace(hour=12, minute=0, second=0, microsecond=0)
+    with (
+        patch("ku_notice_monitor.bot.now_kst") as clock,
+        patch("ku_notice_monitor.bot.resolve_profile_snapshot", return_value=ProfileSnapshot(summary="test")) as parse,
+    ):
+        clock.return_value = start
+        asyncio.run(bot.handle(update(1, "/profile\nfirst")))
+        clock.return_value = start + timedelta(seconds=59)
+        asyncio.run(bot.handle(update(2, "/profile changed")))
+        assert parse.await_count == 1 and db.user(1).profile_text == "first"
+        for i in range(1, 11):
+            clock.return_value = start + timedelta(minutes=i)
+            asyncio.run(bot.handle(update(2 + i, f"/profile test{i}")))
+        assert parse.await_count == 10 and db.user(1).profile_text == "test9"
+        asyncio.run(bot.handle(update(13, "/profile first", 2)))
+        clock.return_value = start + timedelta(hours=12)
+        parse.side_effect = ProfileResolutionError()
+        asyncio.run(bot.handle(update(14, "/profile changed")))
+        assert parse.await_count == 12 and db.user(1).followups["profile_quota"]["count"] == 1
+
+
+def test_outage_backoff_recovery_and_crawl_expiry(db, config, make_article):
+    from datetime import datetime, timedelta
+
+    from ku_notice_monitor.main import SourceOutageError
+
+    outage = FeedBatch([], [FeedStatus("학사", 234, False, 0, 0, server_unavailable=True)])
+    old = (datetime.now() - timedelta(days=91)).isoformat()
+    db.put(
+        "crawl",
+        {
+            "seen_ids": {"234:old": old},
+            "article_fingerprints": {"234:old": "a"},
+            "enriched_fingerprints": {"234:old": "b"},
+            "known_boards": [234],
+        },
+    )
+    with (
+        patch("ku_notice_monitor.main.fetch_all_feeds_detailed", return_value=outage) as fetch,
+        patch("ku_notice_monitor.main.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        for i, delay in enumerate([300, 600, 900, 900], 1):
+            before = time.time()
+            with pytest.raises(SourceOutageError):
+                asyncio.run(service.collect(db, config, 3600))
+            assert fetch.await_count == i
+            assert before + delay <= db.get("next_feed") <= time.time() + delay
+        sleep.assert_not_awaited()
+        fetch.return_value = batch(make_article())
+        with patch.object(service, "enrich_articles_with_body", return_value=set()):
+            asyncio.run(service.collect(db, config, 3600))
+    assert db.get("feed_backoff") == 0
+    for k in ("seen_ids", "article_fingerprints", "enriched_fingerprints"):
+        assert "234:old" not in db.get("crawl")[k]
+
+
+def test_expire_runs_and_reject_negative_version(db):
+    db.db.executemany("INSERT INTO runs VALUES(?,?)", [(time.time() - d * 86400, "{}") for d in (29, 31)])
+    db.record_run({"sent": 1})
+    assert db.db.execute("SELECT count(*) FROM runs").fetchone()[0] == 2
+    db.db.execute("PRAGMA user_version=-1")
+    with pytest.raises(ValueError):
+        migrate(db.db)
+
+
+def test_blank_interests_ignored(db, config, make_article):
+    article = make_article(title="창업 정보")
+    for kind in ("priority", "exclude"):
+        user = add(
+            db,
+            profile=ProfileSnapshot.model_validate(
+                {"summary": "test", "preferences": [{"kind": kind, "statement": " ", "source_quote": "test"}]}
+            ),
+            keywords=["창업"] if kind == "exclude" else [],
+        )
+        result = service.personalize(article, None, user, config)
+        assert result.interest_fit == ("high" if kind == "exclude" else "low")
+
+
+def test_migrate_reminder_utc_and_done(db, config, make_classified, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from scripts.migrate_state import migrate_state
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    state = _initial_state()
+    item = make_classified(deadline="2030-01-01")
+    ref = notice_ref(item.article.key)
+    track_notices(state, [item], now_kst())
+    key = f"reminder:{ref}:2030-01-01:3"
+    ids = enqueue_delivery(["test"], state, kind="reminder", dedup_key=key)
+    state["pending_deliveries"][0]["next_attempt_at"] = "2029-12-29T00:00:00"
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(state))
+    asyncio.run(migrate_state(path, db, config))
+    assert db.next_message().ready == datetime(2029, 12, 29, tzinfo=UTC).timestamp()
+    assert tuple(db.db.execute("SELECT notice,kind,board FROM deliveries").fetchone()) == (
+        ref,
+        "reminder:" + ids[0],
+        234,
+    )
+    asyncio.run(Bot(db, config, set()).handle(update(1, callback="d:" + ref)))
+    assert db.next_message().payload["message_id"] == 23
+    assert db.stats()["pending"] == 1

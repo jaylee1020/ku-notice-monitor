@@ -634,11 +634,11 @@ async def _classify_and_queue(
 # ---------------------------------------------------------------------------
 
 
-async def _collect_feeds(config: dict, stats: dict) -> FeedBatch:
+async def _collect_feeds(config: dict, stats: dict, *, retry_in_run: bool = True) -> FeedBatch:
     started = time.monotonic()
     feed_batch = await fetch_all_feeds_detailed(config)
     retry_delay = config["settings"].get("source_outage_retry_seconds", 90)
-    if feed_batch.is_source_outage and retry_delay > 0:
+    if retry_in_run and feed_batch.is_source_outage and retry_delay > 0:
         # 학교 서버는 1~2분짜리 순간 장애가 잦다. 곧바로 실패하지 않고 한 번 더 본다.
         logger.warning(
             "모든 피드가 서버 무응답으로 실패했습니다 (%s). %d초 뒤 다시 수집합니다.",

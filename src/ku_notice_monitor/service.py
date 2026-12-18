@@ -15,6 +15,7 @@ from .eligibility import apply_profile_eligibility
 from .feeds import enrich_articles_with_body
 from .followups import keyboard_for, notice_ref, record_classification, track_notices
 from .main import (
+    FeedCollectionError,
     NewArticleFloodError,
     _collect_feeds,
     _detail_refresh_is_due,
@@ -29,7 +30,7 @@ from .models import Article, ClassifiedNotice
 from .notifier import build_digest_messages, build_urgent_messages, call_telegram, telegram_session
 from .openai_classifier import analyze_with_openai
 from .profile_models import PreferenceKind
-from .state import enqueue_digest, filter_new_articles, get_pending_digest, mark_as_seen, seed_new_boards
+from .state import enqueue_digest, filter_new_articles, get_pending_digest, mark_as_seen, prune_crawl, seed_new_boards
 from .storage import Storage, User, open_storage
 from .transport import Transport
 from .util import now_kst
@@ -79,10 +80,18 @@ def personalize(
     text = f"{article.title} {article.description} {shared.summary}".casefold()
     interests = [
         *user.keywords,
-        *(p.statement.casefold() for p in user.profile.preferences if p.kind == PreferenceKind.PRIORITY),
+        *(
+            p.statement.strip().casefold()
+            for p in user.profile.preferences
+            if p.kind == PreferenceKind.PRIORITY and p.statement.strip()
+        ),
     ]
     hit = any(word in text for word in interests)
-    excluded = any(p.statement.casefold() in text for p in user.profile.preferences if p.kind == PreferenceKind.EXCLUDE)
+    excluded = any(
+        p.statement.strip().casefold() in text
+        for p in user.profile.preferences
+        if p.kind == PreferenceKind.EXCLUDE and p.statement.strip()
+    )
     base = shared.model_copy(
         update={
             "audience_fit": AudienceFit.UNKNOWN,
@@ -137,18 +146,19 @@ def queue_for_user(
     track_notices(state, relevant, now)
     for match in relevant:
         ref = notice_ref(match.article.key)
+        record = state["tracked_notices"].get(ref)
         if match.delivery == "digest":
             # Avoid replicating long article bodies per subscriber.
-            enqueue_digest([ClassifiedNotice.from_dict(state["tracked_notices"][ref]["notice"])], state)
+            enqueue_digest([ClassifiedNotice.from_dict(record["notice"]) if record else match], state)
             continue
-        markup = keyboard_for(ref, state["tracked_notices"][ref]) if settings["feedback_buttons"] else None
+        markup = keyboard_for(ref, record) if record and settings["feedback_buttons"] else None
         parts = build_urgent_messages([match], calendar_links=settings["calendar_links"])
         for i, part in enumerate(parts):
             db.enqueue(
                 user.chat_id,
                 version(match.article),
                 f"notice:{i}",
-                html_payload(part, markup),
+                html_payload(part, markup if i == len(parts) - 1 else None),
                 board=match.article.board_id,
             )
     # Keep boards separate so an unsubscribe can cancel only that board's queued summary.
@@ -167,19 +177,34 @@ def queue_for_user(
     stats["new_articles"] = len(matches)
     _queue_followups(state, config, stats)
     for item in state.pop("pending_deliveries", []):
-        payload = html_payload(item["text"], item.get("reply_markup"))
-        if item["kind"] == "reminder":
-            ref = item["dedup_key"].split(":")[1]
-            board = state["tracked_notices"][ref]["notice"]["article"]["board_id"]
-            db.enqueue(user.chat_id, ref, "reminder:" + item["id"], payload, board=board)
-        else:
-            db.enqueue(user.chat_id, item["id"], item["kind"], payload)
+        enqueue_followup(db, user, item)
     db.save(user)
+
+
+def enqueue_followup(db: Storage, user: User, item: dict, due: float = 0) -> None:
+    """Use the same delivery keys for current and imported outbox entries."""
+    payload = html_payload(item["text"], item.get("reply_markup"))
+    if item["kind"] == "reminder":
+        prefix, _, rest = str(item.get("dedup_key") or item.get("metadata", {}).get("group_id", "")).partition(":")
+        ref, _, _ = rest.partition(":")
+        if prefix == "reminder" and ref:
+            record = user.followups.get("tracked_notices", {}).get(ref, {})
+            board = record.get("notice", {}).get("article", {}).get("board_id")
+            db.enqueue(user.chat_id, ref, "reminder:" + item["id"], payload, due, board=board)
+            return
+    db.enqueue(user.chat_id, item["id"], item["kind"], payload, due)
 
 
 async def collect(db: Storage, config: dict, interval: int) -> None:
     state = db.get("crawl", {"seen_ids": {}})
-    batch = await _collect_feeds(config, _new_stats())
+    try:
+        batch = await _collect_feeds(config, _new_stats(), retry_in_run=False)
+    except FeedCollectionError:
+        delay = min(900, max(300, db.get("feed_backoff", 0) * 2))
+        with db.transaction():
+            db.put("feed_backoff", delay)
+            db.put("next_feed", time.time() + delay)
+        raise
     all_articles = _unique_by_key(batch.articles)
     rss = {a.key: a.fingerprint for a in all_articles}
     boards = {s.board_id for s in batch.statuses if s.success}
@@ -204,6 +229,8 @@ async def collect(db: Storage, config: dict, interval: int) -> None:
         await shared_facts(db, changed, config)
     with db.transaction():
         mark_as_seen(all_articles, state, rss, body)
+        prune_crawl(state)
+        db.put("feed_backoff", 0)
         db.put("crawl", state)
         db.put("batch", {"at": time.time(), "articles": [a.to_dict() for a in changed]})
         db.put("next_feed", time.time() + interval)
@@ -238,7 +265,7 @@ async def run_service() -> None:
         raise ValueError("환경변수 설정 오류")
     with open_storage() as db:
         async with telegram_session() as session:
-            transport = Transport(db, partial(call_telegram, session, token), time.time() + budget)
+            transport = Transport(db, partial(call_telegram, session, token), time.monotonic() + budget)
             try:
                 async with asyncio.timeout(budget):
                     await transport.poll(Bot(db, config, admins))
@@ -247,7 +274,9 @@ async def run_service() -> None:
                             await distribute(db, config)
                         elif time.time() >= db.get("next_feed", 0):
                             # Leave room for commands and pending deliveries even during a source outage.
-                            async with asyncio.timeout(max(0, transport.deadline - time.time() - min(5, budget / 4))):
+                            async with asyncio.timeout(
+                                max(0, transport.deadline - time.monotonic() - min(5, budget / 4))
+                            ):
                                 await collect(db, config, interval)
                     finally:
                         await transport.drain()

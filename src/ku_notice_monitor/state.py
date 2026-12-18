@@ -157,8 +157,8 @@ def load_state(state_path: str) -> dict:
     return state
 
 
-def save_state(state: dict, state_path: str) -> None:
-    """state.json 저장 + 90일 지난 ID 자동 정리 (원자적 쓰기)"""
+def prune_crawl(state: dict) -> str:
+    """오래된 수집 기록과 그 지문을 정리하고 보존 기준일을 반환한다."""
     cutoff = (datetime.now() - timedelta(days=STATE_RETENTION_DAYS)).isoformat()
     state["seen_ids"] = _prune_str_dict(state["seen_ids"], cutoff)
     seen_ids = state["seen_ids"]
@@ -172,6 +172,12 @@ def save_state(state: dict, state_path: str) -> None:
         for k, v in _str_dict(state.get("enriched_fingerprints", {})).items()
         if k in seen_ids
     }
+    return cutoff
+
+
+def save_state(state: dict, state_path: str) -> None:
+    """state.json 저장 + 90일 지난 ID 자동 정리 (원자적 쓰기)"""
+    cutoff = prune_crawl(state)
     state["delivery_history"] = _prune_str_dict(state.get("delivery_history", {}), cutoff)
     state["urgent_notice_history"] = _prune_str_dict(state.get("urgent_notice_history", {}), cutoff)
     retry_cutoff = (datetime.now() - timedelta(days=14)).isoformat()

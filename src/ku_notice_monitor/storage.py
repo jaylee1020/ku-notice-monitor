@@ -56,7 +56,15 @@ class Storage(Protocol):
     def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None: ...
     def cancel_reminders(self, chat_id: int, ref: str) -> None: ...
     def next_message(self) -> Pending | None: ...
-    def finish(self, item: Pending, now: float, retry: float | None = None) -> None: ...
+    def finish(
+        self,
+        item: Pending,
+        now: float,
+        retry: float | None = None,
+        *,
+        failed: bool = False,
+        replacement: dict | None = None,
+    ) -> None: ...
     def stats(self) -> dict[str, int]: ...
     def record_run(self, counts: dict[str, int]) -> None: ...
 
@@ -66,7 +74,7 @@ SCHEMA_VERSION = 1
 
 def migrate(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version > SCHEMA_VERSION:
+    if not 0 <= version <= SCHEMA_VERSION:
         raise ValueError("지원하지 않는 DB 버전입니다.")
     if version == 0:
         db.executescript("""
@@ -100,6 +108,7 @@ def open_storage() -> Iterator["SQLiteStorage"]:
     path = Path(os.getenv("DATABASE_PATH") or "~/.local/share/ku-notice-monitor/service.sqlite3").expanduser()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_name(path.name + ".lockfile").open("a") as lock:
+        os.fchmod(lock.fileno(), 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path.touch(mode=0o600, exist_ok=True)
         path.chmod(0o600)
@@ -241,7 +250,15 @@ class SQLiteStorage:
         """).fetchone()
         return Pending(row[0], row[1], json.loads(row[2]), row[3], row[4]) if row else None
 
-    def finish(self, item: Pending, now: float, retry: float | None = None) -> None:
+    def finish(
+        self,
+        item: Pending,
+        now: float,
+        retry: float | None = None,
+        *,
+        failed: bool = False,
+        replacement: dict | None = None,
+    ) -> None:
         self.db.execute("UPDATE users SET next_send=? WHERE chat_id=?", (now + 1, item.chat_id))
         self.db.execute(
             """UPDATE outbox SET due=? WHERE due<? AND delivery_id IN
@@ -249,9 +266,16 @@ class SQLiteStorage:
             (now + 1, now + 1, item.chat_id),
         )
         if retry is not None:
-            self.db.execute("UPDATE outbox SET attempts=attempts+1,due=? WHERE delivery_id=?", (retry, item.id))
+            self.db.execute(
+                """UPDATE outbox SET attempts=attempts+1,due=?,payload=coalesce(?,payload)
+                WHERE delivery_id=?""",
+                (max(now + 1, retry), json.dumps(replacement) if replacement else None, item.id),
+            )
         else:
-            self.db.execute("UPDATE deliveries SET status='sent',sent_at=? WHERE id=?", (now, item.id))
+            self.db.execute(
+                "UPDATE deliveries SET status=?,sent_at=? WHERE id=?",
+                ("failed" if failed else "sent", None if failed else now, item.id),
+            )
             self.db.execute("DELETE FROM outbox WHERE delivery_id=?", (item.id,))
 
     def stats(self) -> dict[str, int]:
@@ -262,4 +286,6 @@ class SQLiteStorage:
         return {**counts, "pending": pending, "failed": failed}
 
     def record_run(self, counts: dict[str, int]) -> None:
-        self.db.execute("INSERT INTO runs VALUES(?,?)", (time.time(), json.dumps(counts)))
+        now = time.time()
+        self.db.execute("DELETE FROM runs WHERE at < ?", (now - 30 * 86400,))
+        self.db.execute("INSERT INTO runs VALUES(?,?)", (now, json.dumps(counts)))

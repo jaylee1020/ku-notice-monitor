@@ -323,9 +323,9 @@ def test_html_to_plain_text():
     [
         (429, {"error_code": 429, "parameters": {"retry_after": 30}}, False, False, 30),
         (400, {"error_code": 400, "description": "Bad Request: message is too long"}, True, False, None),
-        (400, {"error_code": 400, "description": "Bad Request: chat not found"}, False, True, None),
+        (400, {"error_code": 400, "description": "Bad Request: chat not found"}, False, False, None),
         (401, {"error_code": 401, "description": "Unauthorized"}, False, True, None),
-        (403, {"error_code": 403, "description": "Forbidden: bot was blocked by the user"}, False, True, None),
+        (403, {"error_code": 403, "description": "Forbidden: bot was blocked by the user"}, False, False, None),
         (502, {}, False, False, None),
     ],
 )

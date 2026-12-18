@@ -3,11 +3,12 @@
 import argparse
 import asyncio
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ku_notice_monitor.config import load_config
 from ku_notice_monitor.profile import resolve_profile_snapshot
-from ku_notice_monitor.service import html_payload
+from ku_notice_monitor.service import enqueue_followup
 from ku_notice_monitor.state import load_state
 from ku_notice_monitor.storage import Storage, User, open_storage
 from ku_notice_monitor.util import parse_kst_datetime
@@ -58,14 +59,11 @@ async def migrate_state(path: Path, db: Storage, config: dict) -> bool:
             tokens = item["metadata"].get("notice_tokens", [])
             if tokens and all(t in state["urgent_notice_history"] for t in tokens):
                 continue
-            when = parse_kst_datetime(item["next_attempt_at"])
-            db.enqueue(
-                cid,
-                item["id"],
-                item["kind"],
-                html_payload(item["text"], item.get("reply_markup")),
-                when.timestamp() if when else 0,
-            )
+            stamp = item["next_attempt_at"]
+            when = datetime.fromisoformat(stamp) if stamp else None
+            if when and when.tzinfo is None:
+                when = when.replace(tzinfo=UTC)
+            enqueue_followup(db, user, item, when.timestamp() if when else 0)
         db.put("crawl", crawl)
         db.put("offset", state["telegram_update_offset"] or 0)
         db.put("v1_imported", True)
