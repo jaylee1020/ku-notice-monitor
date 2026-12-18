@@ -183,8 +183,6 @@ def apply_button_press(state: dict, data: str, now: datetime) -> ButtonResult | 
     record = state.get("tracked_notices", {}).get(ref)
     if record is None:
         return None
-    notice = load_tracked_notice(record)
-    title = notice.article.title if notice else record.get("key", ref)
     if action == "d":
         if record.get("done_at"):
             record["done_at"] = None
@@ -192,7 +190,6 @@ def apply_button_press(state: dict, data: str, now: datetime) -> ButtonResult | 
         else:
             record["done_at"] = now.isoformat()
             message = "완료로 표시했습니다. 이 공지의 마감 알림을 멈춥니다."
-        logger.info("버튼: %s — %s", message, title)
         return ButtonResult(ref, record, message)
     if action not in _FEEDBACK_ACTIONS:
         return None
@@ -205,16 +202,6 @@ def apply_button_press(state: dict, data: str, now: datetime) -> ButtonResult | 
         record["feedback"] = value
         record["feedback_at"] = now.isoformat()
         message = "피드백을 기록했습니다. 고마워요!"
-    # 판정 개선 사례(evals)로 옮길 수 있도록 판정 근거를 함께 남긴다.
-    logger.info(
-        "피드백=%s key=%s delivery=%s category=%s reason=%s title=%s",
-        record.get("feedback"),
-        record.get("key"),
-        notice.delivery if notice else None,
-        notice.category if notice else None,
-        notice.reason if notice else None,
-        title,
-    )
     return ButtonResult(ref, record, message)
 
 

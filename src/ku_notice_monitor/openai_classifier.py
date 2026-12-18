@@ -292,7 +292,7 @@ async def _analyze_article(
     media = _within_media_budget(download.payloads)
     prompt = build_prompt(
         article,
-        build_profile_text(config),
+        "" if config.get("shared_analysis") else build_profile_text(config),
         attachments_included=bool(media),
         unreadable_attachments=download.failed_names,
     )
@@ -331,7 +331,7 @@ async def _classify_one(
                 client,
                 article,
                 config,
-                include_media=False,
+                include_media=bool(config.get("shared_analysis")),
                 metrics=metrics,
             )
         except Exception as exc:
@@ -340,12 +340,11 @@ async def _classify_one(
             logger.error(
                 "%s OpenAI 분석 실패. 이 공지만 규칙 기반으로 대체합니다: %s",
                 article.key,
-                exc,
-                exc_info=True,
+                type(exc).__name__,
             )
             return None
 
-        if not (
+        if config.get("shared_analysis") or not (
             outcome.assessment.attachment_need == AttachmentNeed.REQUIRED
             and _media_items(article)
         ):
@@ -366,7 +365,7 @@ async def _classify_one(
             logger.warning(
                 "%s 첨부 2차 분석 실패. 1차 판정을 쓰고 재분석을 예약합니다: %s",
                 article.key,
-                exc,
+                type(exc).__name__,
             )
             assessment = outcome.assessment
             uncertainties = [*assessment.uncertainties, "첨부파일 분석에 실패해 본문만으로 판정함"]

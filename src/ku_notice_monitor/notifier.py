@@ -37,11 +37,13 @@ class TelegramDeliveryError(RuntimeError):
         permanent: bool = False,
         configuration: bool = False,
         retry_after: int | None = None,
+        code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.permanent = permanent
         self.configuration = configuration
         self.retry_after = retry_after
+        self.code = code
 
 
 class TelegramNotConfiguredError(TelegramDeliveryError):
@@ -621,7 +623,8 @@ def _error_from_response(status: int, payload: dict) -> TelegramDeliveryError:
         retry_after = parameters.get("retry_after")
         return TelegramDeliveryError(
             f"텔레그램 전송 속도 제한: {description}",
-            retry_after=int(retry_after) if isinstance(retry_after, int) else None,
+            code=code,
+            retry_after=int(retry_after) if isinstance(retry_after, int) else 1,
         )
     lowered = description.lower()
     configuration = code in {401, 403, 404} or any(
@@ -629,6 +632,7 @@ def _error_from_response(status: int, payload: dict) -> TelegramDeliveryError:
     )
     return TelegramDeliveryError(
         f"텔레그램 API 오류 {code}: {description}",
+        code=code,
         permanent=code == 400 and not configuration,
         configuration=configuration,
     )

@@ -1,16 +1,7 @@
-"""건국대학교 공지 모니터링 파이프라인.
+"""CLI and shared feed, digest and follow-up helpers.
 
-한 번의 실행은 다음 단계로 이루어진다.
-
-1. 이전 실행에서 남은 알림 outbox를 먼저 전송한다.
-2. RSS를 수집하고 신규·수정·재시도·재확인 대상 공지를 고른다.
-3. 대상 공지의 상세 본문을 보강하고 AI/규칙으로 분류한다.
-4. 즉시 알림과 일일 요약을 outbox에 넣고 상태를 저장한 뒤 전송한다.
-5. 알림 이후 기능: 눌린 텔레그램 버튼을 반영하고(1 직후), 마감 리마인더와 주간
-   리포트를 outbox에 넣는다(4 직전).
-
-모든 전송 결과는 즉시 상태 파일에 기록되므로, 실행이 중간에 실패해도 이미 보낸
-알림이 다시 전송되지 않는다.
+The service entrypoint is run(). run_v1 is kept only for v1 state compatibility
+regressions and has no CLI or workflow entrypoint.
 """
 
 import asyncio
@@ -60,7 +51,6 @@ from .notifier import (
     build_source_recovered_message,
     build_urgent_messages,
     build_weekly_report,
-    notify_error,
     send_telegram_part,
     split_message,
 )
@@ -113,10 +103,6 @@ class SourceOutageError(FeedCollectionError):
     def __init__(self, message: str, detail: str) -> None:
         super().__init__(message)
         self.detail = detail
-
-
-# 워크플로가 같은 오류를 두 번 알리지 않도록, 파이썬이 오류 알림을 보냈음을 표시한다.
-ERROR_NOTIFIED_MARKER = ".error-notified"
 
 
 class DeliveryConfigurationError(RuntimeError):
@@ -832,7 +818,7 @@ async def _finish(
     await _finalize_and_flush(state, state_path, config, stats)
 
 
-async def run() -> None:
+async def run_v1() -> None:
     logger.info("=== 건국대 공지 모니터링 시작 ===")
     stats = _new_stats()
     config = load_config().model_dump()
@@ -992,31 +978,10 @@ def _raise_for_delivery_configuration(stats: dict) -> None:
         )
 
 
-def _error_notice(exc: Exception) -> tuple[str, str | None]:
-    """오류 종류별로 사용자가 이해할 수 있는 제목과 안내를 고른다."""
-    if isinstance(exc, FeedCollectionError):
-        return (
-            "일부 게시판을 읽지 못해 이번 확인을 건너뛰었습니다",
-            "누락을 막기 위해 공지를 확인 처리하지 않았습니다. 다음 실행에서 다시 확인합니다.",
-        )
-    if isinstance(exc, NewArticleFloodError):
-        return (
-            "새 공지가 비정상적으로 많아 알림을 멈췄습니다",
-            "대량 알림을 막기 위한 안전장치입니다. 상태 파일과 게시판 구조를 확인해 주세요.",
-        )
-    if isinstance(exc, DeliveryConfigurationError):
-        return (
-            "텔레그램 설정 문제로 알림을 보내지 못했습니다",
-            "보내지 못한 알림은 보관되어 있으며, 설정을 고치면 다음 실행에서 전송됩니다.",
-        )
-    return ("공지 확인 중 오류가 발생했습니다", None)
+async def run() -> None:
+    from .service import run_service
 
-
-def _mark_error_notified() -> None:
-    try:
-        (PROJECT_ROOT / ERROR_NOTIFIED_MARKER).write_text(now_kst().isoformat(), encoding="utf-8")
-    except OSError as exc:
-        logger.warning("오류 알림 표시 파일을 쓰지 못했습니다: %s", exc)
+    await run_service()
 
 
 def main() -> None:
@@ -1024,10 +989,7 @@ def main() -> None:
     try:
         asyncio.run(run())
     except Exception as exc:
-        logger.exception("모니터링 실행 중 치명적 오류 발생: %s", exc)
-        title, guidance = _error_notice(exc)
-        if asyncio.run(notify_error(str(exc), title=title, guidance=guidance)):
-            _mark_error_notified()
+        logger.error("실행 실패 (%s). 설정 및 연결 상태를 확인하세요.", type(exc).__name__)
         sys.exit(1)
 
 
