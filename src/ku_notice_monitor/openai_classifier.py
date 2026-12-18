@@ -5,6 +5,7 @@ import base64
 import logging
 import mimetypes
 from dataclasses import dataclass
+from pathlib import Path
 
 import aiohttp
 from openai import AsyncOpenAI
@@ -36,6 +37,9 @@ from .llm import empty_usage, make_client, openai_configured, parse_structured
 from .models import Article
 from .net import (
     DEFAULT_HEADERS,
+    ContentCache,
+    HostRateLimiter,
+    RobotsChecker,
     allowed_hosts_from_config,
     download_bytes,
     ssl_context_from_config,
@@ -150,6 +154,10 @@ def _prepare_pdf_payload(filename: str, data: bytes) -> MediaPayload:
 async def _download_media(
     article: Article,
     config: dict,
+    *,
+    content_cache: ContentCache | str | Path | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
 ) -> MediaDownloadResult:
     items = _media_items(article)
     if not items:
@@ -176,6 +184,9 @@ async def _download_media(
             semaphore=image_semaphore if kind == "image" else file_semaphore,
             max_size=MAX_IMAGE_SIZE if kind == "image" else MAX_ATTACHMENT_SIZE,
             expected_content_prefix="image/" if kind == "image" else None,
+            cache=content_cache,
+            rate_limiter=rate_limiter,
+            robots_checker=robots_checker,
         )
         if data is None:
             return None
@@ -283,9 +294,18 @@ async def _analyze_article(
     *,
     include_media: bool,
     metrics: dict | None = None,
+    content_cache: ContentCache | str | Path | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
 ) -> AnalysisOutcome:
     download = (
-        await _download_media(article, config)
+        await _download_media(
+            article,
+            config,
+            content_cache=content_cache,
+            rate_limiter=rate_limiter,
+            robots_checker=robots_checker,
+        )
         if include_media
         else MediaDownloadResult([], [])
     )
@@ -324,6 +344,10 @@ async def _classify_one(
     config: dict,
     semaphore: asyncio.Semaphore,
     metrics: dict | None = None,
+    *,
+    content_cache: ContentCache | str | Path | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
 ) -> tuple[str, AnalysisOutcome] | None:
     async with semaphore:
         try:
@@ -333,6 +357,9 @@ async def _classify_one(
                 config,
                 include_media=bool(config.get("shared_analysis")),
                 metrics=metrics,
+                content_cache=content_cache,
+                rate_limiter=rate_limiter,
+                robots_checker=robots_checker,
             )
         except Exception as exc:
             if metrics is not None:
@@ -358,6 +385,9 @@ async def _classify_one(
                 config,
                 include_media=True,
                 metrics=metrics,
+                content_cache=content_cache,
+                rate_limiter=rate_limiter,
+                robots_checker=robots_checker,
             )
         except Exception as exc:
             if metrics is not None:
@@ -380,6 +410,9 @@ async def analyze_with_openai(
     config: dict,
     *,
     metrics: dict | None = None,
+    content_cache: ContentCache | str | Path | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
 ) -> dict[str, AnalysisOutcome]:
     """공지별 독립 분석 결과를 key로 반환한다. 실패한 공지는 결과에서 빠진다."""
     if not openai_configured():
@@ -400,10 +433,24 @@ async def analyze_with_openai(
         )
     client = make_client(config)
     semaphore = asyncio.Semaphore(config["ai"].get("max_concurrency", 4))
+    extra: dict[str, object] = {}
+    if content_cache is not None:
+        extra["content_cache"] = content_cache
+    if rate_limiter is not None:
+        extra["rate_limiter"] = rate_limiter
+    if robots_checker is not None:
+        extra["robots_checker"] = robots_checker
     try:
         results = await asyncio.gather(
             *(
-                _classify_one(client, article, config, semaphore, metrics=metrics)
+                _classify_one(
+                    client,
+                    article,
+                    config,
+                    semaphore,
+                    metrics=metrics,
+                    **extra,  # type: ignore[arg-type]
+                )
                 for article in articles
             )
         )

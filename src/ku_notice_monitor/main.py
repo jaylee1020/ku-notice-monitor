@@ -18,6 +18,7 @@ from typing import Any
 from .config import PROJECT_ROOT, load_config
 from .feeds import (
     FeedBatch,
+    FeedStateStore,
     check_ssl_health,
     enrich_articles_with_body,
     fetch_all_feeds_detailed,
@@ -38,6 +39,7 @@ from .followups import (
 )
 from .matcher import match_articles
 from .models import Article, ClassifiedNotice
+from .net import HostRateLimiter, RobotsChecker
 from .notifier import (
     TelegramDeliveryError,
     TelegramNotConfiguredError,
@@ -634,9 +636,24 @@ async def _classify_and_queue(
 # ---------------------------------------------------------------------------
 
 
-async def _collect_feeds(config: dict, stats: dict, *, retry_in_run: bool = True) -> FeedBatch:
+async def _collect_feeds(
+    config: dict,
+    stats: dict,
+    *,
+    retry_in_run: bool = True,
+    state_store: FeedStateStore | str | Path | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+) -> FeedBatch:
     started = time.monotonic()
-    feed_batch = await fetch_all_feeds_detailed(config)
+    fetch_kwargs: dict[str, Any] = {}
+    if state_store is not None:
+        fetch_kwargs["state_store"] = state_store
+    if rate_limiter is not None:
+        fetch_kwargs["rate_limiter"] = rate_limiter
+    if robots_checker is not None:
+        fetch_kwargs["robots_checker"] = robots_checker
+    feed_batch = await fetch_all_feeds_detailed(config, **fetch_kwargs)
     retry_delay = config["settings"].get("source_outage_retry_seconds", 90)
     if retry_in_run and feed_batch.is_source_outage and retry_delay > 0:
         # 학교 서버는 1~2분짜리 순간 장애가 잦다. 곧바로 실패하지 않고 한 번 더 본다.
@@ -646,7 +663,7 @@ async def _collect_feeds(config: dict, stats: dict, *, retry_in_run: bool = True
             retry_delay,
         )
         await asyncio.sleep(retry_delay)
-        feed_batch = await fetch_all_feeds_detailed(config)
+        feed_batch = await fetch_all_feeds_detailed(config, **fetch_kwargs)
         stats["source_outage_retried"] = True
     stats["timing"]["fetch_feeds"] = round(time.monotonic() - started, 2)
     stats["feeds_collected"] = feed_batch.successful_count

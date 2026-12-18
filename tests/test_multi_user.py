@@ -662,3 +662,65 @@ def test_migrate_reminder_utc_and_done(db, config, make_classified, tmp_path, mo
     asyncio.run(Bot(db, config, set()).handle(update(1, callback="d:" + ref)))
     assert db.next_message().payload["message_id"] == 23
     assert db.stats()["pending"] == 1
+
+
+def test_collect_wires_feed_state_and_file_content_cache(tmp_path, monkeypatch, config):
+    from ku_notice_monitor.net import FileContentCache
+
+    db_path = tmp_path / "service.sqlite3"
+    monkeypatch.setenv("DATABASE_PATH", str(db_path))
+    config["settings"]["seed_on_first_run"] = False
+    config["feeds"] = {"학사공지": config["feeds"]["학사공지"]}
+    pub_date = now_kst().strftime("%Y-%m-%d %H:%M:%S.0")
+    rss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>학사</title>'
+        "<item><title>필수 등록금 납부</title>"
+        "<link>https://www.konkuk.ac.kr/bbs/konkuk/234/90001/artclView.do</link>"
+        f"<description>요약</description><pubDate>{pub_date}</pubDate></item>"
+        "</channel></rss>"
+    ).encode()
+    detail_html = '<html><body><div class="view-con">상세 본문 내용입니다.</div></body></html>'.encode()
+    calls: list[tuple[str, dict | None]] = []
+
+    async def fake_download(session, url, *, headers=None, response_meta=None, **kwargs):
+        calls.append((url, headers))
+        if "rssList.do" in url:
+            if headers and headers.get("If-None-Match") == '"rss-v1"':
+                if response_meta is not None:
+                    response_meta["not_modified"] = True
+                return None
+            if response_meta is not None:
+                response_meta["etag"] = '"rss-v1"'
+            return rss_xml
+        if headers and headers.get("If-None-Match") == '"html-v1"':
+            if response_meta is not None:
+                response_meta["not_modified"] = True
+            return None
+        if response_meta is not None:
+            response_meta["etag"] = '"html-v1"'
+            response_meta["content_type"] = "text/html"
+        return detail_html
+
+    with open_storage() as store:
+        assert store.cache_dir == tmp_path / "service.sqlite3.cache"
+        add(store)
+        with (
+            patch("ku_notice_monitor.feeds.download_bytes", side_effect=fake_download),
+            patch.object(service, "analyze_with_openai", new_callable=AsyncMock, return_value={}) as analyze,
+        ):
+            asyncio.run(service.collect(store, config, 3600))
+            assert isinstance(analyze.await_args.kwargs["content_cache"], FileContentCache)
+            assert analyze.await_args.kwargs["content_cache"].cache_dir == store.cache_dir
+            assert store.get("feed_state")["234"]["etag"] == '"rss-v1"'
+            assert (store.cache_dir / "index.json").is_file()
+
+            # Second run hits 304 Not Modified on RSS and triggers 6h conditional detail refresh.
+            crawl = store.get("crawl")
+            crawl["last_detail_refresh_at"] = "2000-01-01T00:00:00+09:00"
+            store.put("crawl", crawl)
+            asyncio.run(service.collect(store, config, 3600))
+
+    rss_calls = [hdrs for url, hdrs in calls if "rssList.do" in url]
+    detail_calls = [hdrs for url, hdrs in calls if "artclView.do" in url]
+    assert rss_calls == [None, {"If-None-Match": '"rss-v1"'}]
+    assert detail_calls == [None, {"If-None-Match": '"html-v1"'}]

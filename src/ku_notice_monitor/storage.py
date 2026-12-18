@@ -114,14 +114,15 @@ def open_storage() -> Iterator["SQLiteStorage"]:
         path.chmod(0o600)
         db = sqlite3.connect(path)
         try:
-            yield SQLiteStorage(db)
+            yield SQLiteStorage(db, cache_dir=path.with_name(path.name + ".cache"))
         finally:
             db.close()
 
 
 class SQLiteStorage:
-    def __init__(self, db: sqlite3.Connection):
+    def __init__(self, db: sqlite3.Connection, *, cache_dir: Path | None = None):
         self.db = db
+        self.cache_dir = cache_dir
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA secure_delete=ON")
