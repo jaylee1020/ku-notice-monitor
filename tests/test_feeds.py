@@ -10,6 +10,10 @@ import pytest
 from tenacity import stop_after_attempt
 
 from ku_notice_monitor.feeds import (
+    BoardCircuitBreaker,
+    FeedParseError,
+    FileFeedStateStore,
+    MemoryFeedStateStore,
     _extract_attachments,
     _extract_image_urls,
     _extract_rss_content,
@@ -23,6 +27,7 @@ from ku_notice_monitor.feeds import (
     _to_int,
     base_url_of,
     enrich_articles_with_body,
+    enrich_articles_with_body_detailed,
     extract_article_id,
     fetch_all_feeds_detailed,
     is_empty_feed_item,
@@ -31,7 +36,13 @@ from ku_notice_monitor.feeds import (
     parse_article_page,
     parse_pub_date,
 )
-from ku_notice_monitor.net import DownloadError
+from ku_notice_monitor.net import (
+    DownloadError,
+    HostRateLimiter,
+    MemoryContentCache,
+    RobotsChecker,
+    RobotsDisallowedError,
+)
 from ku_notice_monitor.state import (
     StateCorruptionError,
     filter_new_articles,
@@ -111,17 +122,20 @@ def test_is_retryable_feed_error_4xx_not_retried():
         def __init__(self, status):
             self.status = status
 
-    assert _is_retryable_feed_error(FakeResponseError(404)) is False
+    assert _is_retryable_feed_error(FakeResponseError(400)) is False
     assert _is_retryable_feed_error(FakeResponseError(403)) is False
-    assert _is_retryable_feed_error(FakeResponseError(429)) is True  # rate limit은 재시도
+    assert _is_retryable_feed_error(FakeResponseError(404)) is False
+    assert _is_retryable_feed_error(FakeResponseError(429)) is False
     assert _is_retryable_feed_error(FakeResponseError(500)) is True
     assert _is_retryable_feed_error(FakeResponseError(503)) is True
 
 
-def test_is_retryable_feed_error_network_errors_retried():
-    # 상태코드가 없는 네트워크/타임아웃 오류는 재시도
+def test_is_retryable_feed_error_timeout_only():
     assert _is_retryable_feed_error(TimeoutError()) is True
-    assert _is_retryable_feed_error(ConnectionError()) is True
+    assert _is_retryable_feed_error(asyncio.TimeoutError()) is True
+    assert _is_retryable_feed_error(FeedParseError("bad xml")) is False
+    assert _is_retryable_feed_error(RobotsDisallowedError("https://www.konkuk.ac.kr/x")) is False
+    assert _is_retryable_feed_error(ConnectionError()) is False
 
 
 # --- normalize_link ---
@@ -771,3 +785,344 @@ def test_enrich_treats_page_without_body_or_attachments_as_failure(make_article)
         enriched = asyncio.run(enrich_articles_with_body([article], _enrich_config()))
 
     assert enriched == set()
+
+
+# --- 예의 있는 수집: 조건부 요청(304)·서킷 브레이커·운영자 이벤트·본문 캐시 ---
+
+_SAMPLE_RSS_234 = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>KU Notice</title>
+    <item>
+      <title>2026-2학기 수강신청 안내</title>
+      <link>/bbs/konkuk/234/1166860/artclView.do</link>
+      <pubDate>2026-09-01 10:00:00.0</pubDate>
+      <description>수강신청 일정 안내입니다.</description>
+    </item>
+  </channel>
+</rss>""".encode()
+
+_EMPTY_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Empty Board</title>
+    <item>
+      <title>No Exist Data</title>
+      <link>/bbs/konkuk/235/0/artclView.do</link>
+    </item>
+  </channel>
+</rss>"""
+
+_CHANGED_LINK_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Changed Board</title>
+    <item>
+      <title>새 구조 공지</title>
+      <link>/new-portal/notice?seq=999</link>
+    </item>
+  </channel>
+</rss>""".encode()
+
+
+def _multi_board_config():
+    return {
+        "feeds": {
+            "학사": {"id": 234, "enabled": True},
+            "장학": {"id": 235, "enabled": True},
+        },
+        "settings": {
+            "ssl_verify": True,
+            "base_url": "https://www.konkuk.ac.kr",
+            "rss_url_template": "https://www.konkuk.ac.kr/bbs/konkuk/{board_id}/rssList.do",
+            "allowed_download_hosts": ["konkuk.ac.kr"],
+        },
+    }
+
+
+def _zero_wait_limiter() -> HostRateLimiter:
+    async def noop_sleep(_seconds: float) -> None:
+        return None
+
+    return HostRateLimiter(max_concurrent_per_host=2, min_interval_seconds=0.0, sleep=noop_sleep)
+
+
+def test_rss_conditional_request_sends_validators_and_handles_304(tmp_path):
+    state_file = tmp_path / "feed_state.json"
+    config = {
+        "feeds": {"학사": {"id": 234, "enabled": True}},
+        "settings": _multi_board_config()["settings"],
+    }
+    seen_headers: list[dict | None] = []
+    call_count = 0
+
+    async def fake_download(_session, _url, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        seen_headers.append(kwargs.get("headers"))
+        meta = kwargs.get("response_meta")
+        if call_count == 1:
+            if meta is not None:
+                meta.update(
+                    {
+                        "status": 200,
+                        "not_modified": False,
+                        "etag": '"etag-1"',
+                        "last_modified": "Mon, 01 Sep 2026 00:00:00 GMT",
+                    }
+                )
+            return _SAMPLE_RSS_234
+        if meta is not None:
+            meta.update({"status": 304, "not_modified": True, "etag": '"etag-1"'})
+        return None
+
+    with (
+        patch("ku_notice_monitor.feeds.make_ssl_context", return_value=None),
+        patch("ku_notice_monitor.feeds.download_bytes", side_effect=fake_download),
+    ):
+        first = asyncio.run(
+            fetch_all_feeds_detailed(config, state_store=state_file, rate_limiter=_zero_wait_limiter())
+        )
+        second = asyncio.run(
+            fetch_all_feeds_detailed(config, state_store=state_file, rate_limiter=_zero_wait_limiter())
+        )
+
+    assert len(first.articles) == 1
+    assert first.statuses[0].not_modified is False
+    assert seen_headers[0] is None
+
+    assert seen_headers[1] == {
+        "If-None-Match": '"etag-1"',
+        "If-Modified-Since": "Mon, 01 Sep 2026 00:00:00 GMT",
+    }
+    assert second.statuses[0].success is True
+    assert second.statuses[0].not_modified is True
+    assert len(second.articles) == 1
+    assert second.articles[0].id == "1166860"
+
+
+def test_circuit_breaker_skips_failing_board_without_blocking_others(tmp_path):
+    now = [1000.0]
+    state_file = tmp_path / "breaker.json"
+    breaker = BoardCircuitBreaker(failure_threshold=2, cooldown_seconds=300.0, clock=lambda: now[0])
+    config = _multi_board_config()
+    calls_by_board: dict[str, int] = {"234": 0, "235": 0}
+    board_234_healthy = False
+
+    async def fake_download(_session, url, **kwargs):
+        meta = kwargs.get("response_meta")
+        if "/234/" in url:
+            calls_by_board["234"] += 1
+            if not board_234_healthy:
+                raise DownloadError("HTTP 404 응답", status=404)
+            if meta is not None:
+                meta.update({"status": 200, "not_modified": False})
+            return _SAMPLE_RSS_234
+        calls_by_board["235"] += 1
+        if meta is not None:
+            meta.update({"status": 200, "not_modified": False})
+        return _SAMPLE_RSS_234
+
+    with (
+        patch("ku_notice_monitor.feeds.make_ssl_context", return_value=None),
+        patch("ku_notice_monitor.feeds.download_bytes", side_effect=fake_download),
+    ):
+        # 1회차·2회차 실패 → 2회차에서 서킷 열림, 장학(235)은 계속 성공
+        b1 = asyncio.run(fetch_all_feeds_detailed(config, state_store=state_file, circuit_breaker=breaker))
+        b2 = asyncio.run(fetch_all_feeds_detailed(config, state_store=state_file, circuit_breaker=breaker))
+        assert b1.successful_count == 1
+        assert b2.successful_count == 1
+        assert any(e.kind == "circuit_open" and e.board_id == 234 for e in b2.events)
+        assert calls_by_board["234"] == 2
+
+        # 3회차 (쿨다운 중) → 234는 네트워크 요청 0회로 건너뛰고 235는 정상 수집
+        now[0] += 60.0
+        b3 = asyncio.run(fetch_all_feeds_detailed(config, state_store=state_file, circuit_breaker=breaker))
+        assert calls_by_board["234"] == 2  # 추가 요청 없음
+        assert calls_by_board["235"] == 3
+        assert b3.statuses[0].skipped_by_circuit_breaker is True
+        assert b3.statuses[1].success is True
+        assert any(e.kind == "circuit_open" and e.board_id == 234 for e in b3.events)
+
+        # 쿨다운 경과 후 half-open 프로브 성공 → 서킷 복구
+        now[0] += 300.0
+        board_234_healthy = True
+        b4 = asyncio.run(fetch_all_feeds_detailed(config, state_store=state_file, circuit_breaker=breaker))
+        assert calls_by_board["234"] == 3
+        assert b4.successful_count == 2
+        assert b4.statuses[0].skipped_by_circuit_breaker is False
+
+
+def test_feed_events_report_parse_error_empty_feed_structure_change_and_robots():
+    config = {
+        "feeds": {
+            "정상": {"id": 234, "enabled": True},
+            "빈피드": {"id": 235, "enabled": True},
+            "구조변경": {"id": 237, "enabled": True},
+            "파싱오류": {"id": 238, "enabled": True},
+            "로봇차단": {"id": 240, "enabled": True},
+        },
+        "settings": _multi_board_config()["settings"],
+    }
+    store = MemoryFeedStateStore()
+    # 직전에 글이 5건 있던 게시판이 갑자기 비면 error 심각도로 승격된다.
+    prev = store.get_board_state("235")
+    prev.last_article_count = 5
+    store.save_board_state("235", prev)
+
+    async def fake_download(_session, url, **kwargs):
+        if "/234/" in url:
+            return _SAMPLE_RSS_234
+        if "/235/" in url:
+            return _EMPTY_RSS
+        if "/237/" in url:
+            return _CHANGED_LINK_RSS
+        if "/238/" in url:
+            return b"<rss><channel><item><title>broken"
+        raise RobotsDisallowedError(url)
+
+    with (
+        patch("ku_notice_monitor.feeds.make_ssl_context", return_value=None),
+        patch("ku_notice_monitor.feeds.download_bytes", side_effect=fake_download),
+    ):
+        batch = asyncio.run(fetch_all_feeds_detailed(config, state_store=store))
+
+    events_by_board = {(e.board_id, e.kind): e for e in batch.events}
+    assert (235, "empty_feed") in events_by_board
+    assert events_by_board[(235, "empty_feed")].severity == "error"
+    assert events_by_board[(235, "empty_feed")].details["previous_article_count"] == 5
+
+    assert (237, "structure_changed") in events_by_board
+    assert (238, "rss_parse_error") in events_by_board
+    assert (240, "robots_disallowed") in events_by_board
+    # 정상·빈피드·구조변경 게시판은 파싱오류·로봇차단에 막히지 않고 수집된다.
+    assert batch.successful_count == 3
+
+
+def test_enrich_uses_hash_cache_and_conditional_refresh_and_emits_structure_events(tmp_path, make_article):
+    cache_dir = tmp_path / "detail_cache"
+    a1 = make_article(
+        id="1",
+        description="RSS",
+        link="https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do",
+    )
+    a1_dup = make_article(
+        id="1-copy",
+        description="RSS",
+        link="https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do",
+    )
+    fetch_calls: list[dict | None] = []
+
+    async def fake_download(_session, _url, **kwargs):
+        fetch_calls.append(kwargs.get("headers"))
+        meta = kwargs.get("response_meta")
+        if kwargs.get("headers", {}) and kwargs["headers"].get("If-None-Match") == '"body-v1"':
+            if meta is not None:
+                meta.update({"status": 304, "not_modified": True, "etag": '"body-v1"'})
+            return None
+        if meta is not None:
+            meta.update({"status": 200, "not_modified": False, "etag": '"body-v1"', "content_type": "text/html"})
+        return _ARTICLE_HTML
+
+    with patch("ku_notice_monitor.feeds.download_bytes", side_effect=fake_download):
+        # 1회차: 동일 URL 2건을 1회만 요청하고 캐시에 저장
+        r1 = asyncio.run(
+            enrich_articles_with_body_detailed([a1, a1_dup], _enrich_config(), content_cache=cache_dir)
+        )
+        assert r1.enriched_keys == {a1.key, a1_dup.key}
+        assert len(fetch_calls) == 1
+        assert r1.fetched_count == 1
+
+        # 2회차(일반 보강): 캐시 적중으로 네트워크 요청 0회
+        a1_again = make_article(
+            id="1",
+            description="RSS",
+            link="https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do",
+        )
+        r2 = asyncio.run(
+            enrich_articles_with_body_detailed([a1_again], _enrich_config(), content_cache=cache_dir)
+        )
+        assert r2.enriched_keys == {a1_again.key}
+        assert r2.cache_hits == 1
+        assert len(fetch_calls) == 1  # 추가 요청 없음
+        assert "2026-09-30까지 신청" in a1_again.description
+
+        # 3회차(6시간 주기 수정 감지): If-None-Match 전송 후 304로 캐시 재사용
+        a1_refresh = make_article(
+            id="1",
+            description="RSS",
+            link="https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do",
+        )
+        r3 = asyncio.run(
+            enrich_articles_with_body_detailed(
+                [a1_refresh],
+                _enrich_config(),
+                content_cache=cache_dir,
+                refresh_keys={a1_refresh.key},
+            )
+        )
+        assert r3.enriched_keys == {a1_refresh.key}
+        assert r3.not_modified_hits == 1
+        assert fetch_calls[-1] == {"If-None-Match": '"body-v1"'}
+
+
+def test_enrich_emits_structure_change_and_robots_events(make_article):
+    broken = make_article(id="10", link="https://www.konkuk.ac.kr/notice/10")
+    missing_att = make_article(
+        id="11",
+        link="https://www.konkuk.ac.kr/notice/11",
+        attachment_count=2,
+    )
+    blocked = make_article(id="12", link="https://www.konkuk.ac.kr/notice/12")
+
+    async def fake_download(_session, url, **kwargs):
+        meta = kwargs.get("response_meta")
+        if url.endswith("/10"):
+            return b"<html><head><title>Notice</title></head><body><div class='new-skin'>hi</div></body></html>"
+        if url.endswith("/11"):
+            return b"<html><body><div class='hwp_editor_board_content'><p>body only</p></div></body></html>"
+        if meta is not None:
+            meta["robots_disallowed"] = True
+        return None
+
+    events = []
+    with patch("ku_notice_monitor.feeds.download_bytes", side_effect=fake_download):
+        enriched = asyncio.run(
+            enrich_articles_with_body(
+                [broken, missing_att, blocked],
+                _enrich_config(),
+                content_cache=MemoryContentCache(),
+                robots_checker=RobotsChecker(),
+                events=events,
+            )
+        )
+
+    assert enriched == {missing_att.key}
+    kinds = [(e.details.get("article_key"), e.kind) for e in events]
+    assert (broken.key, "structure_changed") in kinds
+    assert (missing_att.key, "structure_changed") in kinds
+    assert (blocked.key, "robots_disallowed") in kinds
+
+
+def test_file_feed_state_store_roundtrip_and_corrupt_recovery(tmp_path):
+    path = tmp_path / "feed_state.json"
+    store = FileFeedStateStore(path)
+    state = store.get_board_state("234")
+    state.etag = '"v1"'
+    state.consecutive_failures = 2
+    store.save_board_state("234", state)
+
+    loaded = store.get_board_state("234")
+    assert loaded.etag == '"v1"'
+    assert loaded.consecutive_failures == 2
+
+    # 손상된 파일도 예외로 크롤링을 중단시키지 않고 초기화한다.
+    path.write_text("{broken json", encoding="utf-8")
+    recovered = store.get_board_state("234")
+    assert recovered.etag is None
+    assert recovered.consecutive_failures == 0
+
+    with pytest.raises(ValueError):
+        BoardCircuitBreaker(failure_threshold=0)
+    with pytest.raises(ValueError):
+        BoardCircuitBreaker(cooldown_seconds=-1.0)

@@ -1,19 +1,28 @@
 """건국대학교 RSS 피드 수집 및 게시물 본문 파싱 모듈"""
 
+from __future__ import annotations
+
 import asyncio
+import json
 import logging
+import os
 import re
 import ssl
+import tempfile
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from html import unescape
+from pathlib import Path
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import aiohttp
 import feedparser
 from bs4 import BeautifulSoup
-from tenacity import retry, retry_if_exception, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential_jitter
 
 from .constants import (
     ARTICLE_BODY_TIMEOUT,
@@ -30,17 +39,56 @@ from .constants import (
 from .models import Article, Attachment
 from .net import (
     DEFAULT_HEADERS,
+    DEFAULT_RETRY_ATTEMPTS,
+    ContentCache,
     DownloadError,
+    HostRateLimiter,
+    RobotsChecker,
+    RobotsDisallowedError,
     allowed_hosts_from_config,
     describe_network_error,
     download_bytes,
     is_allowed_hostname,
+    is_retryable_http_error,
     make_ssl_context,
+    resolve_content_cache,
     ssl_context_from_config,
 )
 from .util import normalize_for_match
 
 logger = logging.getLogger(__name__)
+
+# 게시판별 서킷 브레이커 기본값
+DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3
+DEFAULT_CIRCUIT_COOLDOWN_SECONDS = 30 * 60.0
+
+CrawlerEventKind = Literal[
+    "rss_parse_error",
+    "empty_feed",
+    "structure_changed",
+    "robots_disallowed",
+    "circuit_open",
+]
+
+
+class FeedParseError(DownloadError):
+    """RSS 형식이 아니거나 XML 파싱에 실패한 응답."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status=None)
+
+
+@dataclass(frozen=True)
+class CrawlerEvent:
+    """운영자 알림에 활용할 수 있는 수집 이상 이벤트."""
+
+    kind: CrawlerEventKind
+    board_name: str
+    board_id: int | None
+    url: str
+    message: str
+    severity: Literal["warning", "error"] = "warning"
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -53,12 +101,16 @@ class FeedStatus:
     error: str | None = None
     # 연결 불가·시간 초과·5xx처럼 학교 서버가 응답하지 못한 실패. 장애 판단에 쓴다.
     server_unavailable: bool = False
+    not_modified: bool = False
+    skipped_by_circuit_breaker: bool = False
+    robots_disallowed: bool = False
 
 
 @dataclass(frozen=True)
 class FeedBatch:
     articles: list[Article]
     statuses: list[FeedStatus]
+    events: list[CrawlerEvent] = field(default_factory=list)
 
     @property
     def successful_count(self) -> int:
@@ -85,9 +137,192 @@ class FeedBatch:
         return ", ".join(f"{reason} {count}개" for reason, count in counts.items())
 
 
+@dataclass(frozen=True)
+class EnrichmentResult:
+    """상세 본문 보강 결과와 캐시·구조 변경 이벤트 요약."""
+
+    enriched_keys: set[str]
+    events: list[CrawlerEvent] = field(default_factory=list)
+    cache_hits: int = 0
+    not_modified_hits: int = 0
+    fetched_count: int = 0
+    failed_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# 게시판별 조건부 요청·서킷 브레이커 상태 저장소
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BoardFeedState:
+    """게시판 단위 조건부 요청(ETag/Last-Modified)과 서킷 브레이커 상태."""
+
+    etag: str | None = None
+    last_modified: str | None = None
+    cached_articles: list[dict[str, Any]] = field(default_factory=list)
+    consecutive_failures: int = 0
+    open_until: float | None = None
+    last_error: str | None = None
+    last_article_count: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+            "cached_articles": list(self.cached_articles),
+            "consecutive_failures": self.consecutive_failures,
+            "open_until": self.open_until,
+            "last_error": self.last_error,
+            "last_article_count": self.last_article_count,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BoardFeedState:
+        raw_articles = data.get("cached_articles")
+        articles = [item for item in raw_articles if isinstance(item, dict)] if isinstance(raw_articles, list) else []
+        open_until = data.get("open_until")
+        last_count = data.get("last_article_count")
+        return cls(
+            etag=str(data["etag"]) if data.get("etag") else None,
+            last_modified=str(data["last_modified"]) if data.get("last_modified") else None,
+            cached_articles=articles,
+            consecutive_failures=int(data.get("consecutive_failures") or 0),
+            open_until=float(open_until) if isinstance(open_until, (int, float)) else None,
+            last_error=str(data["last_error"]) if data.get("last_error") else None,
+            last_article_count=int(last_count) if isinstance(last_count, int) else None,
+        )
+
+
+@runtime_checkable
+class FeedStateStore(Protocol):
+    """저장소 계층이 구현할 수 있는 게시판별 수집 상태 저장소 인터페이스."""
+
+    def get_board_state(self, board_key: str) -> BoardFeedState: ...
+
+    def save_board_state(self, board_key: str, state: BoardFeedState) -> None: ...
+
+
+class MemoryFeedStateStore:
+    """메모리 기반 게시판 수집 상태 저장소."""
+
+    def __init__(self) -> None:
+        self._boards: dict[str, BoardFeedState] = {}
+
+    def get_board_state(self, board_key: str) -> BoardFeedState:
+        stored = self._boards.get(board_key)
+        return BoardFeedState.from_dict(stored.to_dict()) if stored is not None else BoardFeedState()
+
+    def save_board_state(self, board_key: str, state: BoardFeedState) -> None:
+        self._boards[board_key] = BoardFeedState.from_dict(state.to_dict())
+
+
+class FileFeedStateStore:
+    """JSON 파일 기반 게시판 수집 상태 저장소. 저장 경로를 인자로 받는다."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+
+    def _load_all(self) -> dict[str, dict[str, Any]]:
+        if not self.path.exists():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning("피드 상태 파일을 읽지 못해 새로 시작합니다: %s", self.path)
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _save_all(self, data: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+            os.replace(tmp_name, self.path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def get_board_state(self, board_key: str) -> BoardFeedState:
+        raw = self._load_all().get(board_key)
+        return BoardFeedState.from_dict(raw) if isinstance(raw, dict) else BoardFeedState()
+
+    def save_board_state(self, board_key: str, state: BoardFeedState) -> None:
+        data = self._load_all()
+        data[board_key] = state.to_dict()
+        self._save_all(data)
+
+
+def resolve_feed_state_store(store: FeedStateStore | str | Path | None) -> FeedStateStore:
+    """경로가 주어지면 ``FileFeedStateStore``, 없으면 메모리 저장소를 반환한다."""
+    if store is None:
+        return MemoryFeedStateStore()
+    if isinstance(store, (str, Path)):
+        return FileFeedStateStore(store)
+    return store
+
+
+class BoardCircuitBreaker:
+    """게시판별 연속 실패를 추적해 일정 시간 동안 요청을 건너뛰는 서킷 브레이커."""
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+        cooldown_seconds: float = DEFAULT_CIRCUIT_COOLDOWN_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if failure_threshold < 1:
+            raise ValueError("failure_threshold는 1 이상이어야 합니다.")
+        if cooldown_seconds < 0:
+            raise ValueError("cooldown_seconds는 0 이상이어야 합니다.")
+        self.failure_threshold = failure_threshold
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+
+    def remaining_cooldown(self, state: BoardFeedState) -> float:
+        if state.open_until is None:
+            return 0.0
+        return max(0.0, state.open_until - self._clock())
+
+    def is_open(self, state: BoardFeedState) -> bool:
+        return self.remaining_cooldown(state) > 0.0
+
+    def record_success(self, state: BoardFeedState) -> None:
+        state.consecutive_failures = 0
+        state.open_until = None
+        state.last_error = None
+
+    def record_failure(self, state: BoardFeedState, error: str) -> bool:
+        """실패를 기록한다. 서킷이 새로 열리거나 연장되면 True를 반환한다."""
+        state.consecutive_failures += 1
+        state.last_error = error
+        if state.consecutive_failures >= self.failure_threshold:
+            state.open_until = self._clock() + self.cooldown_seconds
+            return True
+        return False
+
+
+@dataclass
+class _FeedFetchContext:
+    rate_limiter: HostRateLimiter | None
+    robots_checker: RobotsChecker | None
+    conditional_headers: dict[str, str] | None
+    response_meta: dict[str, Any]
+    events: list[CrawlerEvent]
+
+
+_FETCH_CONTEXT: ContextVar[_FeedFetchContext | None] = ContextVar("_FETCH_CONTEXT", default=None)
+
+
 # ---------------------------------------------------------------------------
 # RSS 엔트리 파싱
 # ---------------------------------------------------------------------------
+
+_ARTICLE_ID_PATTERN = re.compile(r"/bbs/[^/]+/\d+/(\d+)/artclView")
 
 
 def parse_pub_date(date_str: str) -> datetime:
@@ -114,7 +349,7 @@ def extract_article_id(link: str) -> str:
     www.konkuk.ac.kr(/bbs/konkuk/...)뿐 아니라 kuinc.konkuk.ac.kr(/bbs/job/...) 등
     사이트 경로가 다른 게시판도 동일하게 처리한다.
     """
-    match = re.search(r"/bbs/[^/]+/\d+/(\d+)/artclView", link)
+    match = _ARTICLE_ID_PATTERN.search(link)
     if not match:
         logger.debug("게시물 ID 추출 실패, 링크를 ID로 사용: %s", link)
         return link
@@ -221,18 +456,14 @@ def _is_server_unavailable(exc: BaseException) -> bool:
 
 
 def _is_retryable_feed_error(exc: BaseException) -> bool:
-    """4xx 응답(429 제외)은 재시도해도 결과가 같으므로 즉시 실패시킨다."""
-    status = getattr(exc, "status", None)
-    if isinstance(status, int) and 400 <= status < 500:
-        return status == 429
-    return True
+    """5xx 응답과 타임아웃만 재시도한다. 4xx(429 포함)·robots·파싱 오류는 재시도하지 않는다."""
+    return is_retryable_http_error(exc)
 
 
 @retry(
-    retry=retry_if_exception_type((aiohttp.ClientError, asyncio.TimeoutError))
-    & retry_if_exception(_is_retryable_feed_error),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception(_is_retryable_feed_error),
+    stop=stop_after_attempt(DEFAULT_RETRY_ATTEMPTS),
+    wait=wait_exponential_jitter(initial=1, max=10, jitter=1),
     reraise=True,
 )
 async def _fetch_feed_async(
@@ -242,8 +473,23 @@ async def _fetch_feed_async(
     feed_config: dict,
     config: dict,
     ssl_context: ssl.SSLContext,
+    *,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+    conditional_headers: dict[str, str] | None = None,
+    response_meta: dict[str, Any] | None = None,
+    events: list[CrawlerEvent] | None = None,
 ) -> list[Article]:
-    """단일 RSS 피드를 수집하고 Article 리스트로 반환 (최대 3회 재시도)"""
+    """단일 RSS 피드를 수집하고 Article 리스트로 반환 (5xx·타임아웃만 지수 백오프+지터 재시도)"""
+    ctx = _FETCH_CONTEXT.get()
+    effective_limiter = rate_limiter if rate_limiter is not None else (ctx.rate_limiter if ctx else None)
+    effective_robots = robots_checker if robots_checker is not None else (ctx.robots_checker if ctx else None)
+    effective_headers = (
+        conditional_headers if conditional_headers is not None else (ctx.conditional_headers if ctx else None)
+    )
+    meta = response_meta if response_meta is not None else (ctx.response_meta if ctx else {})
+    event_sink = events if events is not None else (ctx.events if ctx else None)
+
     url = feed_config.get("rss_url") or config["settings"]["rss_url_template"].format(board_id=board_id)
     # 상대 링크는 해당 피드가 서빙되는 호스트 기준으로 해석해야 한다.
     # (예: kuinc.konkuk.ac.kr 피드의 링크를 www.konkuk.ac.kr로 잘못 연결하지 않도록)
@@ -257,32 +503,109 @@ async def _fetch_feed_async(
         allowed_hosts=allowed_hosts_from_config(config),
         max_size=MAX_FEED_SIZE,
         raise_on_error=True,
+        headers=effective_headers,
+        response_meta=meta,
+        rate_limiter=effective_limiter,
+        robots_checker=effective_robots,
     )
+    if meta.get("not_modified"):
+        logger.debug("%s: 304 Not Modified (조건부 요청 적중)", board_name)
+        return []
     if xml_data is None:
-        raise DownloadError("RSS 응답이 비어 있음")
+        raise FeedParseError("RSS 응답이 비어 있음")
 
     if b"<rss" not in xml_data.lower():
         # 점검 안내·오류 페이지를 '글 0건'으로 받아들이면 게시판을 못 읽고 있는데도
         # 성공으로 집계된다. 실패로 올려 수집 성공률과 실패 원인에 반영한다.
         logger.warning("RSS 형식이 아닌 응답 - %s (board_id=%d, url=%s)", board_name, board_id, url)
-        raise DownloadError("RSS 형식이 아닌 응답")
+        raise FeedParseError("RSS 형식이 아닌 응답")
 
     feed = feedparser.parse(xml_data)
-    articles = [
-        article
-        for entry in feed.entries
-        if (article := _parse_entry(entry, board_name, board_id, base_url)) is not None
-    ]
+    bozo = bool(getattr(feed, "bozo", False))
+    bozo_exc = getattr(feed, "bozo_exception", None)
+    if bozo and not feed.entries:
+        detail = str(bozo_exc).strip() if bozo_exc else ""
+        logger.warning("RSS XML 파싱 실패 - %s (board_id=%d): %s", board_name, board_id, detail)
+        raise FeedParseError(f"RSS XML 파싱 실패: {detail}" if detail else "RSS XML 파싱 실패")
+
+    raw_valid_entries: list[Any] = []
+    articles: list[Article] = []
+    for entry in feed.entries:
+        article = _parse_entry(entry, board_name, board_id, base_url)
+        if article is not None:
+            raw_valid_entries.append(entry)
+            articles.append(article)
+
+    if event_sink is not None:
+        if bozo:
+            event_sink.append(
+                CrawlerEvent(
+                    kind="rss_parse_error",
+                    board_name=board_name,
+                    board_id=board_id,
+                    url=url,
+                    message=f"{board_name} RSS XML에 구문 오류가 감지되었습니다.",
+                    severity="warning",
+                    details={"error": str(bozo_exc) if bozo_exc else "bozo"},
+                )
+            )
+        if not articles:
+            event_sink.append(
+                CrawlerEvent(
+                    kind="empty_feed",
+                    board_name=board_name,
+                    board_id=board_id,
+                    url=url,
+                    message=f"{board_name} RSS 피드에 수집된 게시물이 없습니다.",
+                    severity="warning",
+                    details={"raw_entry_count": len(feed.entries)},
+                )
+            )
+        else:
+            all_titles_empty = all(not article.title for article in articles)
+            all_links_unmatched = all(
+                not _ARTICLE_ID_PATTERN.search(str(entry.get("link", "")))
+                for entry in raw_valid_entries
+            )
+            if all_titles_empty or all_links_unmatched:
+                event_sink.append(
+                    CrawlerEvent(
+                        kind="structure_changed",
+                        board_name=board_name,
+                        board_id=board_id,
+                        url=url,
+                        message=f"{board_name} RSS 항목 구조(제목/링크 형식) 변경이 의심됩니다.",
+                        severity="warning",
+                        details={
+                            "article_count": len(articles),
+                            "all_titles_empty": all_titles_empty,
+                            "all_links_unmatched": all_links_unmatched,
+                            "sample_link": articles[0].link,
+                        },
+                    )
+                )
+
     logger.debug("%s: %d건 수집", board_name, len(articles))
     return articles
 
 
-async def fetch_all_feeds_detailed(config: dict) -> FeedBatch:
-    """모든 피드를 병렬 수집하고 피드별 성공·실패를 함께 반환한다."""
+async def fetch_all_feeds_detailed(
+    config: dict,
+    *,
+    state_store: FeedStateStore | str | Path | None = None,
+    circuit_breaker: BoardCircuitBreaker | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+) -> FeedBatch:
+    """모든 활성 피드를 게시판당 최대 1회 수집하고 상태·운영자 이벤트를 반환한다."""
     ssl_verify = config.get("settings", {}).get("ssl_verify", True)
     if not ssl_verify:
         logger.warning("SSL 인증서 검증 비활성화 상태. ssl_verify: true로 변경하면 보안이 강화됩니다.")
     ssl_context = make_ssl_context(ssl_verify)
+    store = resolve_feed_state_store(state_store)
+    breaker = circuit_breaker or BoardCircuitBreaker()
+    limiter = rate_limiter or HostRateLimiter()
+    robots = robots_checker or RobotsChecker()
 
     enabled = [
         (name, feed)
@@ -290,36 +613,205 @@ async def fetch_all_feeds_detailed(config: dict) -> FeedBatch:
         if feed.get("enabled", True)
     ]
 
-    async def timed_fetch(session, name: str, feed: dict):
+    async def timed_fetch(
+        session: aiohttp.ClientSession,
+        name: str,
+        feed: dict,
+    ) -> tuple[list[Article], FeedStatus, list[CrawlerEvent]]:
+        board_id = int(feed["id"])
+        url = feed.get("rss_url") or config["settings"]["rss_url_template"].format(board_id=board_id)
+        board_key = str(board_id)
+        board_state = store.get_board_state(board_key)
+        board_events: list[CrawlerEvent] = []
+
+        remaining = breaker.remaining_cooldown(board_state)
+        if remaining > 0:
+            reason = f"서킷 브레이커 열림 ({int(remaining)}초 후 재시도)"
+            logger.warning("%s 피드 건너뜀: %s", name, reason)
+            board_events.append(
+                CrawlerEvent(
+                    kind="circuit_open",
+                    board_name=name,
+                    board_id=board_id,
+                    url=url,
+                    message=f"{name} 게시판이 연속 실패({board_state.consecutive_failures}회)로 잠시 건너뛰어졌습니다.",
+                    severity="warning",
+                    details={
+                        "consecutive_failures": board_state.consecutive_failures,
+                        "remaining_seconds": round(remaining, 1),
+                        "last_error": board_state.last_error,
+                    },
+                )
+            )
+            return (
+                [],
+                FeedStatus(
+                    name=name,
+                    board_id=board_id,
+                    success=False,
+                    article_count=0,
+                    elapsed_seconds=0.0,
+                    error=reason,
+                    server_unavailable=False,
+                    skipped_by_circuit_breaker=True,
+                ),
+                board_events,
+            )
+
+        conditional_headers: dict[str, str] = {}
+        if board_state.etag:
+            conditional_headers["If-None-Match"] = board_state.etag
+        if board_state.last_modified:
+            conditional_headers["If-Modified-Since"] = board_state.last_modified
+
+        meta: dict[str, Any] = {}
+        ctx = _FeedFetchContext(
+            rate_limiter=limiter,
+            robots_checker=robots,
+            conditional_headers=conditional_headers or None,
+            response_meta=meta,
+            events=board_events,
+        )
         started = time.monotonic()
+        token = _FETCH_CONTEXT.set(ctx)
         try:
             articles = await _fetch_feed_async(
                 session,
                 name,
-                feed["id"],
+                board_id,
                 feed,
                 config,
                 ssl_context,
             )
-            return articles, FeedStatus(
-                name=name,
-                board_id=feed["id"],
-                success=True,
-                article_count=len(articles),
-                elapsed_seconds=round(time.monotonic() - started, 3),
+            elapsed = round(time.monotonic() - started, 3)
+            if meta.get("not_modified"):
+                if meta.get("etag"):
+                    board_state.etag = str(meta["etag"])
+                if meta.get("last_modified"):
+                    board_state.last_modified = str(meta["last_modified"])
+                cached_articles = [Article.from_dict(item) for item in board_state.cached_articles]
+                breaker.record_success(board_state)
+                store.save_board_state(board_key, board_state)
+                return (
+                    cached_articles,
+                    FeedStatus(
+                        name=name,
+                        board_id=board_id,
+                        success=True,
+                        article_count=len(cached_articles),
+                        elapsed_seconds=elapsed,
+                        not_modified=True,
+                    ),
+                    board_events,
+                )
+
+            if not articles and board_state.last_article_count:
+                # 직전 실행까지 글이 있던 게시판이 갑자기 비면 심각도를 높인다.
+                board_events = [
+                    CrawlerEvent(
+                        kind=event.kind,
+                        board_name=event.board_name,
+                        board_id=event.board_id,
+                        url=event.url,
+                        message=(
+                            f"{name} RSS 피드가 갑자기 비었습니다 "
+                            f"(직전 {board_state.last_article_count}건 → 0건)."
+                        ),
+                        severity="error",
+                        details={
+                            **event.details,
+                            "previous_article_count": board_state.last_article_count,
+                        },
+                    )
+                    if event.kind == "empty_feed"
+                    else event
+                    for event in board_events
+                ]
+
+            board_state.etag = str(meta["etag"]) if meta.get("etag") else None
+            board_state.last_modified = str(meta["last_modified"]) if meta.get("last_modified") else None
+            board_state.cached_articles = [article.to_dict() for article in articles]
+            board_state.last_article_count = len(articles)
+            breaker.record_success(board_state)
+            store.save_board_state(board_key, board_state)
+            return (
+                articles,
+                FeedStatus(
+                    name=name,
+                    board_id=board_id,
+                    success=True,
+                    article_count=len(articles),
+                    elapsed_seconds=elapsed,
+                ),
+                board_events,
             )
         except Exception as exc:
+            elapsed = round(time.monotonic() - started, 3)
             reason = describe_network_error(exc)
             logger.error("%s 피드 수집 실패: %s", name, reason)
-            return [], FeedStatus(
-                name=name,
-                board_id=feed["id"],
-                success=False,
-                article_count=0,
-                elapsed_seconds=round(time.monotonic() - started, 3),
-                error=reason,
-                server_unavailable=_is_server_unavailable(exc),
+            robots_blocked = isinstance(exc, RobotsDisallowedError)
+            if robots_blocked:
+                board_events.append(
+                    CrawlerEvent(
+                        kind="robots_disallowed",
+                        board_name=name,
+                        board_id=board_id,
+                        url=url,
+                        message=f"{name} 피드 경로가 robots.txt 정책으로 차단되었습니다.",
+                        severity="warning",
+                        details={"error": reason},
+                    )
+                )
+            else:
+                if isinstance(exc, FeedParseError):
+                    board_events.append(
+                        CrawlerEvent(
+                            kind="rss_parse_error",
+                            board_name=name,
+                            board_id=board_id,
+                            url=url,
+                            message=f"{name} RSS 파싱 실패: {reason}",
+                            severity="error",
+                            details={"error": reason},
+                        )
+                    )
+                opened = breaker.record_failure(board_state, reason)
+                store.save_board_state(board_key, board_state)
+                if opened:
+                    board_events.append(
+                        CrawlerEvent(
+                            kind="circuit_open",
+                            board_name=name,
+                            board_id=board_id,
+                            url=url,
+                            message=(
+                                f"{name} 게시판 연속 실패({board_state.consecutive_failures}회)로 "
+                                "서킷 브레이커가 열렸습니다."
+                            ),
+                            severity="error",
+                            details={
+                                "consecutive_failures": board_state.consecutive_failures,
+                                "cooldown_seconds": breaker.cooldown_seconds,
+                                "error": reason,
+                            },
+                        )
+                    )
+            return (
+                [],
+                FeedStatus(
+                    name=name,
+                    board_id=board_id,
+                    success=False,
+                    article_count=0,
+                    elapsed_seconds=elapsed,
+                    error=reason,
+                    server_unavailable=_is_server_unavailable(exc),
+                    robots_disallowed=robots_blocked,
+                ),
+                board_events,
             )
+        finally:
+            _FETCH_CONTEXT.reset(token)
 
     async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
         results = await asyncio.gather(
@@ -328,10 +820,12 @@ async def fetch_all_feeds_detailed(config: dict) -> FeedBatch:
 
     all_articles: list[Article] = []
     statuses: list[FeedStatus] = []
-    for articles, status in results:
+    all_events: list[CrawlerEvent] = []
+    for articles, status, board_events in results:
         all_articles.extend(articles)
         statuses.append(status)
-    return FeedBatch(all_articles, statuses)
+        all_events.extend(board_events)
+    return FeedBatch(all_articles, statuses, all_events)
 
 
 # ---------------------------------------------------------------------------
@@ -620,6 +1114,109 @@ def parse_article_page(
     return ArticlePage(text[:MAX_ARTICLE_BODY_LENGTH], image_urls, attachments, source)
 
 
+@dataclass(frozen=True)
+class _BodyFetchOutcome:
+    page: ArticlePage | None
+    from_cache: bool = False
+    not_modified: bool = False
+    robots_disallowed: bool = False
+    structure_hint: str | None = None
+
+
+async def _fetch_article_body_outcome(
+    session: aiohttp.ClientSession,
+    url: str,
+    ssl_context: ssl.SSLContext,
+    base_url: str,
+    semaphore: asyncio.Semaphore,
+    allowed_hosts: set[str],
+    rss_summary: str = "",
+    *,
+    content_cache: ContentCache | None = None,
+    force_refresh: bool = False,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+    max_retries: int = DEFAULT_RETRY_ATTEMPTS,
+) -> _BodyFetchOutcome:
+    """게시물 상세 HTML을 캐시·조건부 요청·속도 제한과 함께 읽어 파싱 결과를 반환한다."""
+    try:
+        cached = content_cache.get(url) if content_cache is not None else None
+        if cached is not None and not force_refresh:
+            html = cached.data.decode("utf-8", errors="replace")
+            page = parse_article_page(
+                html,
+                base_url=base_url,
+                allowed_hosts=allowed_hosts,
+                rss_summary=rss_summary,
+            )
+            hint = page_structure_hint(BeautifulSoup(html, "lxml")) if page is None else None
+            return _BodyFetchOutcome(page=page, from_cache=True, structure_hint=hint)
+
+        conditional_headers: dict[str, str] = {}
+        if cached is not None and force_refresh:
+            if cached.etag:
+                conditional_headers["If-None-Match"] = cached.etag
+            if cached.last_modified:
+                conditional_headers["If-Modified-Since"] = cached.last_modified
+
+        meta: dict[str, Any] = {}
+        async with semaphore:
+            html_data = await download_bytes(
+                session,
+                url,
+                ssl_context=ssl_context,
+                timeout=ARTICLE_BODY_TIMEOUT,
+                allowed_hosts=allowed_hosts,
+                max_size=MAX_ARTICLE_HTML_SIZE,
+                headers=conditional_headers or None,
+                response_meta=meta,
+                rate_limiter=rate_limiter,
+                robots_checker=robots_checker,
+                max_retries=max_retries,
+            )
+        if meta.get("robots_disallowed"):
+            return _BodyFetchOutcome(page=None, robots_disallowed=True)
+        if meta.get("not_modified") and cached is not None:
+            html = cached.data.decode("utf-8", errors="replace")
+            page = parse_article_page(
+                html,
+                base_url=base_url,
+                allowed_hosts=allowed_hosts,
+                rss_summary=rss_summary,
+            )
+            hint = page_structure_hint(BeautifulSoup(html, "lxml")) if page is None else None
+            return _BodyFetchOutcome(page=page, not_modified=True, structure_hint=hint)
+        if html_data is None:
+            return _BodyFetchOutcome(page=None)
+
+        if content_cache is not None:
+            content_cache.put(
+                url,
+                html_data,
+                content_type=str(meta.get("content_type") or "text/html"),
+                etag=meta.get("etag"),
+                last_modified=meta.get("last_modified"),
+            )
+
+        html = html_data.decode("utf-8", errors="replace")
+        page = parse_article_page(
+            html,
+            base_url=base_url,
+            allowed_hosts=allowed_hosts,
+            rss_summary=rss_summary,
+        )
+        if page is None:
+            hint = page_structure_hint(BeautifulSoup(html, "lxml"))
+            # 오류 페이지처럼 본문도 첨부도 없는 응답은 실패로 본다. 게시판 스킨이 바뀌어도
+            # 원인을 알 수 있게 페이지 구조를 함께 남긴다.
+            logger.warning("본문 영역을 찾지 못했습니다 - %s (%s)", url, hint)
+            return _BodyFetchOutcome(page=None, structure_hint=hint)
+        return _BodyFetchOutcome(page=page)
+    except Exception as e:
+        logger.warning("본문 크롤링 실패 - %s: %s", url, e)
+        return _BodyFetchOutcome(page=None)
+
+
 async def _fetch_article_body_async(
     session: aiohttp.ClientSession,
     url: str,
@@ -634,37 +1231,16 @@ async def _fetch_article_body_async(
     페이지를 받지 못했거나 본문·첨부를 모두 찾지 못하면 ``None``을 반환한다. 이 경우를
     빈 본문으로 취급하면 이전 상세 지문과 달라져 수정 공지로 오탐하게 된다.
     """
-    try:
-        async with semaphore:
-            html_data = await download_bytes(
-                session,
-                url,
-                ssl_context=ssl_context,
-                timeout=ARTICLE_BODY_TIMEOUT,
-                allowed_hosts=allowed_hosts,
-                max_size=MAX_ARTICLE_HTML_SIZE,
-            )
-        if html_data is None:
-            return None
-        html = html_data.decode("utf-8", errors="replace")
-        page = parse_article_page(
-            html,
-            base_url=base_url,
-            allowed_hosts=allowed_hosts,
-            rss_summary=rss_summary,
-        )
-        if page is None:
-            # 오류 페이지처럼 본문도 첨부도 없는 응답은 실패로 본다. 게시판 스킨이 바뀌어도
-            # 원인을 알 수 있게 페이지 구조를 함께 남긴다.
-            logger.warning(
-                "본문 영역을 찾지 못했습니다 - %s (%s)",
-                url,
-                page_structure_hint(BeautifulSoup(html, "lxml")),
-            )
-        return page
-    except Exception as e:
-        logger.warning("본문 크롤링 실패 - %s: %s", url, e)
-        return None
+    outcome = await _fetch_article_body_outcome(
+        session,
+        url,
+        ssl_context,
+        base_url,
+        semaphore,
+        allowed_hosts,
+        rss_summary,
+    )
+    return outcome.page
 
 
 def _merge_description(rss_body: str, crawled_body: str) -> str:
@@ -685,64 +1261,200 @@ def _merge_description(rss_body: str, crawled_body: str) -> str:
     return f"{rss_body}\n{crawled_body}"[:MAX_ARTICLE_BODY_LENGTH]
 
 
-async def enrich_articles_with_body(articles: list[Article], config: dict) -> set[str]:
-    """공지 본문·이미지·첨부를 병렬 크롤링해 채우고, 성공한 공지 key를 반환한다."""
+async def enrich_articles_with_body_detailed(
+    articles: list[Article],
+    config: dict,
+    *,
+    content_cache: ContentCache | str | Path | None = None,
+    refresh_keys: set[str] | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+    max_retries: int = DEFAULT_RETRY_ATTEMPTS,
+) -> EnrichmentResult:
+    """공지 본문·이미지·첨부를 예의 있게 보강하고 캐시 적중·구조 변경 이벤트를 함께 반환한다."""
     if not articles:
-        return set()
+        return EnrichmentResult(set())
 
     ssl_context = ssl_context_from_config(config)
     base_url = config["settings"]["base_url"]
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_BODY_FETCHES)
     allowed_hosts = allowed_hosts_from_config(config)
+    cache = resolve_content_cache(content_cache)
+    limiter = rate_limiter or HostRateLimiter()
+    robots = robots_checker or RobotsChecker()
+    refresh_set = refresh_keys or set()
 
     link_articles = [a for a in articles if a.link]
-    async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
-        results = await asyncio.gather(
-            *(
-                # 이미지/첨부파일 상대 경로는 게시물이 있는 호스트 기준으로 해석한다.
-                _fetch_article_body_async(
+    # 같은 실행 안에서 동일 URL이 중복 요청되지 않도록 URL별 결과를 공유한다.
+    in_flight: dict[tuple[str, bool], asyncio.Task[_BodyFetchOutcome]] = {}
+
+    async def fetch_for_article(
+        session: aiohttp.ClientSession,
+        article: Article,
+    ) -> _BodyFetchOutcome:
+        force_refresh = article.key in refresh_set
+        dedup_key = (article.link, force_refresh)
+        task = in_flight.get(dedup_key)
+        if task is None:
+            task = asyncio.create_task(
+                _fetch_article_body_outcome(
                     session,
-                    a.link,
+                    article.link,
                     ssl_context,
-                    base_url_of(a.link) or base_url,
+                    base_url_of(article.link) or base_url,
                     semaphore,
                     allowed_hosts,
-                    a.description or "",
+                    article.description or "",
+                    content_cache=cache,
+                    force_refresh=force_refresh,
+                    rate_limiter=limiter,
+                    robots_checker=robots,
+                    max_retries=max_retries,
                 )
-                for a in link_articles
-            ),
+            )
+            in_flight[dedup_key] = task
+        return await task
+
+    async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
+        results = await asyncio.gather(
+            *(fetch_for_article(session, a) for a in link_articles),
             return_exceptions=True,
         )
 
     enriched: set[str] = set()
     sources: dict[str, int] = {}
+    events: list[CrawlerEvent] = []
+    cache_hits = 0
+    not_modified_hits = 0
+    fetched_urls: set[str] = set()
+    failed_count = 0
+
     for article, result in zip(link_articles, results, strict=True):
         if isinstance(result, BaseException):
             logger.warning("본문 크롤링 예외 - %s: %s", article.link, result)
+            failed_count += 1
             continue
-        if result is None:
+        if result.robots_disallowed:
+            failed_count += 1
+            events.append(
+                CrawlerEvent(
+                    kind="robots_disallowed",
+                    board_name=article.board_name,
+                    board_id=article.board_id,
+                    url=article.link,
+                    message=f"{article.board_name} 상세 페이지가 robots.txt로 차단되었습니다.",
+                    severity="warning",
+                    details={"article_key": article.key},
+                )
+            )
             continue
+        if result.from_cache:
+            cache_hits += 1
+        elif result.not_modified:
+            not_modified_hits += 1
+        elif result.page is not None or result.structure_hint is not None:
+            fetched_urls.add(article.link)
+
+        if result.page is None:
+            failed_count += 1
+            if result.structure_hint is not None:
+                events.append(
+                    CrawlerEvent(
+                        kind="structure_changed",
+                        board_name=article.board_name,
+                        board_id=article.board_id,
+                        url=article.link,
+                        message=f"{article.board_name} 상세 페이지에서 본문·첨부 영역을 찾지 못했습니다.",
+                        severity="warning",
+                        details={
+                            "article_key": article.key,
+                            "hint": result.structure_hint,
+                        },
+                    )
+                )
+            continue
+
+        page = result.page
         enriched.add(article.key)
-        sources[result.body_source] = sources.get(result.body_source, 0) + 1
-        article.description = _merge_description(article.description or "", result.body)
-        article.images = result.images
-        article.attachments = result.attachments
-        if article.attachment_count and not result.attachments:
+        sources[page.body_source] = sources.get(page.body_source, 0) + 1
+        article.description = _merge_description(article.description or "", page.body)
+        article.images = list(page.images)
+        article.attachments = list(page.attachments)
+        if article.attachment_count and not page.attachments:
             logger.warning(
                 "RSS에는 첨부 %d개가 있지만 상세 페이지에서 찾지 못했습니다 - %s",
                 article.attachment_count,
                 article.link,
             )
-        if result.attachments:
+            events.append(
+                CrawlerEvent(
+                    kind="structure_changed",
+                    board_name=article.board_name,
+                    board_id=article.board_id,
+                    url=article.link,
+                    message=(
+                        f"{article.board_name} RSS 첨부 {article.attachment_count}건을 "
+                        "상세 페이지에서 찾지 못했습니다."
+                    ),
+                    severity="warning",
+                    details={
+                        "article_key": article.key,
+                        "expected_attachments": article.attachment_count,
+                    },
+                )
+            )
+        if page.attachments:
             logger.debug(
                 "첨부파일 %d건 발견 - %s: %s",
-                len(result.attachments),
+                len(page.attachments),
                 article.title,
-                ", ".join(att.filename for att in result.attachments),
+                ", ".join(att.filename for att in page.attachments),
             )
+    fetched_count = len(fetched_urls)
     if sources:
-        logger.info("상세 본문 %d/%d건 확인 (본문 영역: %s)", len(enriched), len(link_articles), sources)
-    return enriched
+        logger.info(
+            "상세 본문 %d/%d건 확인 (캐시 %d, 304 %d, 신규수집 %d, 본문 영역: %s)",
+            len(enriched),
+            len(link_articles),
+            cache_hits,
+            not_modified_hits,
+            fetched_count,
+            sources,
+        )
+    return EnrichmentResult(
+        enriched_keys=enriched,
+        events=events,
+        cache_hits=cache_hits,
+        not_modified_hits=not_modified_hits,
+        fetched_count=fetched_count,
+        failed_count=failed_count,
+    )
+
+
+async def enrich_articles_with_body(
+    articles: list[Article],
+    config: dict,
+    *,
+    content_cache: ContentCache | str | Path | None = None,
+    refresh_keys: set[str] | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+    events: list[CrawlerEvent] | None = None,
+    max_retries: int = DEFAULT_RETRY_ATTEMPTS,
+) -> set[str]:
+    """공지 본문·이미지·첨부를 크롤링해 채우고, 성공한 공지 key를 반환한다."""
+    result = await enrich_articles_with_body_detailed(
+        articles,
+        config,
+        content_cache=content_cache,
+        refresh_keys=refresh_keys,
+        rate_limiter=rate_limiter,
+        robots_checker=robots_checker,
+        max_retries=max_retries,
+    )
+    if events is not None:
+        events.extend(result.events)
+    return result.enriched_keys
 
 
 async def check_ssl_health(config: dict) -> bool:

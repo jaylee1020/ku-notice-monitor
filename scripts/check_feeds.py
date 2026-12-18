@@ -3,34 +3,62 @@
 설정된 피드와 인자로 받은 후보 URL을 내려받아 상태 코드, 채널 제목, 글 수,
 최신 글을 출력한다. 게시판 ID가 바뀌었거나 새 게시판을 추가하기 전에 확인하는 용도다.
 최신 글의 상세 페이지도 모니터와 같은 방식으로 읽어 본문·첨부를 찾는지 보여 준다.
+모든 요청은 net.py의 SSRF 검증, robots.txt 확인, 호스트별 속도 제한을 따른다.
 
     uv run --no-sync python scripts/check_feeds.py [URL ...]
     uv run --no-sync python scripts/check_feeds.py --scan-konkuk 230-260
 """
 
-import argparse
-import sys
-import urllib.error
-import urllib.parse
-import urllib.request
-from pathlib import Path
+from __future__ import annotations
 
+import argparse
+import asyncio
+import ssl
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import aiohttp
 import feedparser
 import yaml
 from bs4 import BeautifulSoup
 
-from ku_notice_monitor.constants import EMPTY_FEED_SENTINEL
-from ku_notice_monitor.feeds import base_url_of, page_structure_hint, parse_article_page
-from ku_notice_monitor.net import DEFAULT_HEADERS
+from ku_notice_monitor.constants import (
+    ARTICLE_BODY_TIMEOUT,
+    EMPTY_FEED_SENTINEL,
+    FEED_FETCH_TIMEOUT,
+    MAX_ARTICLE_HTML_SIZE,
+    MAX_FEED_SIZE,
+)
+from ku_notice_monitor.feeds import (
+    base_url_of,
+    page_structure_hint,
+    parse_article_page,
+)
+from ku_notice_monitor.net import (
+    DEFAULT_HEADERS,
+    DEFAULT_RETRY_ATTEMPTS,
+    DownloadError,
+    HostRateLimiter,
+    RobotsChecker,
+    RobotsDisallowedError,
+    UnsafeUrlError,
+    allowed_hosts_from_config,
+    describe_network_error,
+    download_bytes,
+    ssl_context_from_config,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
+MAX_SCAN_RANGE = 50
 
 
-def _load_raw_config() -> dict:
+def _load_raw_config() -> dict[str, Any]:
     return yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
 
 
-def configured_feeds(config: dict) -> list[tuple[str, str, bool]]:
+def configured_feeds(config: dict[str, Any]) -> list[tuple[str, str, bool]]:
     template = config["settings"]["rss_url_template"]
     return [
         (
@@ -42,20 +70,86 @@ def configured_feeds(config: dict) -> list[tuple[str, str, bool]]:
     ]
 
 
-def fetch(url: str) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, headers=DEFAULT_HEADERS)
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.status, response.read(5 * 1024 * 1024)
+def parse_scan_range(spec: str) -> tuple[int, int]:
+    """'START-END' 또는 'ID' 문자열을 검증해 (start, end)로 반환한다."""
+    start_raw, sep, end_raw = spec.partition("-")
+    start = int(start_raw)
+    end = int(end_raw) if sep and end_raw else start
+    if start < 0 or end < start:
+        raise ValueError(f"유효하지 않은 게시판 ID 범위입니다: {spec}")
+    if end - start + 1 > MAX_SCAN_RANGE:
+        raise ValueError(
+            f"서버 부담 방지를 위해 한 번에 최대 {MAX_SCAN_RANGE}개 ID만 스캔할 수 있습니다: {spec}"
+        )
+    return start, end
 
 
-def probe_article(link: str, rss_summary: str, allowed_hosts: set[str]) -> str:
+async def fetch_async(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    ssl_context: ssl.SSLContext,
+    allowed_hosts: set[str],
+    rate_limiter: HostRateLimiter,
+    robots_checker: RobotsChecker,
+    timeout: int = FEED_FETCH_TIMEOUT,
+    max_size: int = MAX_FEED_SIZE,
+    max_retries: int = DEFAULT_RETRY_ATTEMPTS,
+) -> tuple[int, bytes]:
+    """net.py의 SSRF·robots.txt·속도 제한·재시도를 적용해 단일 URL을 내려받는다."""
+    meta: dict[str, Any] = {}
+    body = await download_bytes(
+        session,
+        url,
+        ssl_context=ssl_context,
+        timeout=timeout,
+        allowed_hosts=allowed_hosts,
+        max_size=max_size,
+        raise_on_error=True,
+        response_meta=meta,
+        rate_limiter=rate_limiter,
+        robots_checker=robots_checker,
+        max_retries=max_retries,
+    )
+    if body is None:
+        raise DownloadError("응답 본문이 비어 있습니다")
+    status = int(meta.get("status") or 200)
+    return status, body
+
+
+async def probe_article_async(
+    session: aiohttp.ClientSession,
+    link: str,
+    rss_summary: str,
+    *,
+    ssl_context: ssl.SSLContext,
+    allowed_hosts: set[str],
+    rate_limiter: HostRateLimiter,
+    robots_checker: RobotsChecker,
+) -> str:
     """상세 페이지에서 모니터가 본문·첨부를 찾는지 확인한다."""
     try:
-        _, body = fetch(link)
-    except urllib.error.HTTPError as exc:
-        return f"상세 페이지 HTTP {exc.code}"
+        _, body = await fetch_async(
+            session,
+            link,
+            ssl_context=ssl_context,
+            allowed_hosts=allowed_hosts,
+            rate_limiter=rate_limiter,
+            robots_checker=robots_checker,
+            timeout=ARTICLE_BODY_TIMEOUT,
+            max_size=MAX_ARTICLE_HTML_SIZE,
+        )
+    except RobotsDisallowedError:
+        return "상세: robots.txt 차단"
+    except UnsafeUrlError as exc:
+        return f"상세: 안전하지 않은 URL ({exc})"
+    except DownloadError as exc:
+        if exc.status is not None:
+            return f"상세 페이지 HTTP {exc.status}"
+        return f"상세 페이지 실패: {exc}"
     except Exception as exc:  # noqa: BLE001 - 점검 도구는 모든 실패를 보고한다.
-        return f"상세 페이지 실패 {type(exc).__name__}: {exc}"
+        return f"상세 페이지 실패: {describe_network_error(exc)}"
+
     html = body.decode("utf-8", errors="replace")
     page = parse_article_page(
         html,
@@ -73,24 +167,46 @@ def probe_article(link: str, rss_summary: str, allowed_hosts: set[str]) -> str:
     )
 
 
-def probe(
+async def probe_async(
+    session: aiohttp.ClientSession,
     url: str,
     *,
+    ssl_context: ssl.SSLContext,
     allowed_hosts: set[str],
+    rate_limiter: HostRateLimiter,
+    robots_checker: RobotsChecker,
     check_article: bool = True,
 ) -> str:
     try:
-        status, body = fetch(url)
-    except urllib.error.HTTPError as exc:
-        return f"HTTP {exc.code}"
+        status, body = await fetch_async(
+            session,
+            url,
+            ssl_context=ssl_context,
+            allowed_hosts=allowed_hosts,
+            rate_limiter=rate_limiter,
+            robots_checker=robots_checker,
+        )
+    except RobotsDisallowedError:
+        return "robots.txt 차단"
+    except UnsafeUrlError as exc:
+        return f"안전하지 않은 URL: {exc}"
+    except DownloadError as exc:
+        if exc.status is not None:
+            return f"HTTP {exc.status}"
+        return f"실패: {exc}"
     except Exception as exc:  # noqa: BLE001 - 점검 도구는 모든 실패를 보고한다.
-        return f"실패 {type(exc).__name__}: {exc}"
+        return f"실패: {describe_network_error(exc)}"
+
     if b"<rss" not in body.lower():
         return f"HTTP {status}, RSS 아님 ({len(body)} bytes)"
     feed = feedparser.parse(body)
+    bozo = bool(getattr(feed, "bozo", False))
+    if bozo and not feed.entries:
+        return f"HTTP {status}, RSS XML 파싱 실패 ({getattr(feed, 'bozo_exception', 'bozo')})"
     entries = [e for e in feed.entries if EMPTY_FEED_SENTINEL not in e.get("title", "").lower()]
     title = feed.feed.get("title", "(제목 없음)")
-    lines = [f"HTTP {status}, 채널 '{title}', 글 {len(entries)}건"]
+    empty_note = " (빈 피드)" if not entries else ""
+    lines = [f"HTTP {status}, 채널 '{title}', 글 {len(entries)}건{empty_note}"]
     for entry in entries[:3]:
         date = entry.get("pubdate") or entry.get("published") or ""
         lines.append(f"    - {date[:10]} {entry.get('title', '').strip()[:70]}")
@@ -99,45 +215,107 @@ def probe(
         latest = entries[0]
         link = urllib.parse.urljoin(url, latest.get("link", ""))
         summary = BeautifulSoup(latest.get("description", ""), "lxml").get_text(" ", strip=True)
-        lines.append(f"    {probe_article(link, summary, allowed_hosts)}")
+        lines.append(
+            "    "
+            + await probe_article_async(
+                session,
+                link,
+                summary,
+                ssl_context=ssl_context,
+                allowed_hosts=allowed_hosts,
+                rate_limiter=rate_limiter,
+                robots_checker=robots_checker,
+            )
+        )
     return "\n".join(lines)
 
 
-def main() -> int:
+async def run_checks(
+    config: dict[str, Any],
+    *,
+    urls: list[str] | None = None,
+    scan_konkuk: str | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+) -> list[str]:
+    """설정된 피드·후보 URL·스캔 범위를 순차/예의 있게 점검하고 출력 줄 목록을 반환한다."""
+    allowed_hosts = allowed_hosts_from_config(config)
+    ssl_context = ssl_context_from_config(config)
+    rss_template = config["settings"]["rss_url_template"]
+    limiter = rate_limiter or HostRateLimiter()
+    robots = robots_checker or RobotsChecker()
+    output: list[str] = []
+
+    async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
+        output.append("== 설정된 피드 ==")
+        for name, url, enabled in configured_feeds(config):
+            state = "" if enabled else " (비활성)"
+            result = await probe_async(
+                session,
+                url,
+                ssl_context=ssl_context,
+                allowed_hosts=allowed_hosts,
+                rate_limiter=limiter,
+                robots_checker=robots,
+            )
+            output.append(f"[{name}{state}] {url}\n  {result}")
+
+        if urls:
+            output.append("\n== 후보 URL ==")
+            for url in urls:
+                result = await probe_async(
+                    session,
+                    url,
+                    ssl_context=ssl_context,
+                    allowed_hosts=allowed_hosts,
+                    rate_limiter=limiter,
+                    robots_checker=robots,
+                )
+                output.append(f"{url}\n  {result}")
+
+        if scan_konkuk:
+            start, end = parse_scan_range(scan_konkuk)
+            output.append(f"\n== www.konkuk.ac.kr 게시판 {start}~{end} ==")
+            for board_id in range(start, end + 1):
+                result = await probe_async(
+                    session,
+                    rss_template.format(board_id=board_id),
+                    ssl_context=ssl_context,
+                    allowed_hosts=allowed_hosts,
+                    rate_limiter=limiter,
+                    robots_checker=robots,
+                    check_article=False,
+                )
+                if result.startswith("HTTP 200, 채널"):
+                    output.append(f"[{board_id}] {result}")
+
+    return output
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("urls", nargs="*", help="추가로 확인할 RSS URL")
     parser.add_argument(
         "--scan-konkuk",
         metavar="START-END",
-        help="www.konkuk.ac.kr 게시판 ID 범위를 훑어 RSS가 있는 게시판을 찾는다",
+        help=f"www.konkuk.ac.kr 게시판 ID 범위를 훑어 RSS가 있는 게시판을 찾는다 (최대 {MAX_SCAN_RANGE}개)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     config = _load_raw_config()
-    allowed_hosts = set(config["settings"].get("allowed_download_hosts", ["konkuk.ac.kr"]))
-    rss_template = config["settings"]["rss_url_template"]
-
-    print("== 설정된 피드 ==")
-    for name, url, enabled in configured_feeds(config):
-        state = "" if enabled else " (비활성)"
-        print(f"[{name}{state}] {url}\n  {probe(url, allowed_hosts=allowed_hosts)}")
-
-    if args.urls:
-        print("\n== 후보 URL ==")
-        for url in args.urls:
-            print(f"{url}\n  {probe(url, allowed_hosts=allowed_hosts)}")
-
-    if args.scan_konkuk:
-        start, _, end = args.scan_konkuk.partition("-")
-        print(f"\n== www.konkuk.ac.kr 게시판 {start}~{end} ==")
-        for board_id in range(int(start), int(end or start) + 1):
-            result = probe(
-                rss_template.format(board_id=board_id),
-                allowed_hosts=allowed_hosts,
-                check_article=False,
+    try:
+        lines = asyncio.run(
+            run_checks(
+                config,
+                urls=args.urls,
+                scan_konkuk=args.scan_konkuk,
             )
-            if result.startswith("HTTP 200, 채널"):
-                print(f"[{board_id}] {result}")
+        )
+    except ValueError as exc:
+        print(f"오류: {exc}", file=sys.stderr)
+        return 2
+    for line in lines:
+        print(line)
     return 0
 
 
