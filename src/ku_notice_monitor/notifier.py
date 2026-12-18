@@ -19,14 +19,17 @@ logger = logging.getLogger(__name__)
 _ITEM_SEPARATOR = "\n\n"
 _TELEGRAM_API = "https://api.telegram.org"
 _TELEGRAM_TIMEOUT_SECONDS = 20
-_CONFIGURATION_ERROR_HINTS = ("chat not found", "bot was blocked", "not enough rights")
+_RECIPIENT_ERRORS = (
+    "chat not found", "user is deactivated", "bot was blocked", "not enough rights",
+    "user not found", "user_id_invalid", "peer_id_invalid", "bot can't initiate conversation",
+)
 
 
 class TelegramDeliveryError(RuntimeError):
     """텔레그램 메시지가 전송되지 않았을 때 발생한다.
 
     - ``permanent``: 메시지 자체의 문제라 같은 내용을 다시 보내도 실패한다.
-    - ``configuration``: 토큰·채팅 설정 문제라 메시지를 보존하고 설정을 고쳐야 한다.
+    - ``configuration``: 봇 토큰 설정 문제라 메시지를 보존하고 설정을 고쳐야 한다.
     - ``retry_after``: 텔레그램이 요구한 최소 대기 시간(초).
     """
 
@@ -37,11 +40,15 @@ class TelegramDeliveryError(RuntimeError):
         permanent: bool = False,
         configuration: bool = False,
         retry_after: int | None = None,
+        code: int | None = None,
+        blocked: bool = False,
     ) -> None:
         super().__init__(message)
         self.permanent = permanent
         self.configuration = configuration
         self.retry_after = retry_after
+        self.code = code
+        self.blocked = blocked or code == 403
 
 
 class TelegramNotConfiguredError(TelegramDeliveryError):
@@ -621,16 +628,17 @@ def _error_from_response(status: int, payload: dict) -> TelegramDeliveryError:
         retry_after = parameters.get("retry_after")
         return TelegramDeliveryError(
             f"텔레그램 전송 속도 제한: {description}",
-            retry_after=int(retry_after) if isinstance(retry_after, int) else None,
+            code=code,
+            retry_after=int(retry_after) if isinstance(retry_after, int) else 1,
         )
     lowered = description.lower()
-    configuration = code in {401, 403, 404} or any(
-        hint in lowered for hint in _CONFIGURATION_ERROR_HINTS
-    )
+    blocked = code == 403 or (code == 400 and any(hint in lowered for hint in _RECIPIENT_ERRORS))
     return TelegramDeliveryError(
         f"텔레그램 API 오류 {code}: {description}",
-        permanent=code == 400 and not configuration,
-        configuration=configuration,
+        code=code,
+        permanent=code == 400 and not blocked,
+        configuration=code in {401, 404},
+        blocked=blocked,
     )
 
 

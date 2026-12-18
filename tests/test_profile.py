@@ -108,8 +108,9 @@ def test_resolve_natural_profile_wraps_api_failure(monkeypatch):
     client.responses.parse = AsyncMock(side_effect=ValueError("schema mismatch"))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     with patch("ku_notice_monitor.profile.make_client", return_value=client):
-        with pytest.raises(ProfileResolutionError, match="schema mismatch"):
+        with pytest.raises(ProfileResolutionError) as error:
             asyncio.run(resolve_profile_snapshot(_config("나는 서울에 산다.")))
+    assert "schema mismatch" not in str(error.value)
     client.close.assert_awaited_once()
 
 

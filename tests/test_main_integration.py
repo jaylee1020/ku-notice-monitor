@@ -9,7 +9,8 @@ import pytest
 
 from ku_notice_monitor.config import AppConfig
 from ku_notice_monitor.feeds import FeedBatch, FeedStatus
-from ku_notice_monitor.main import DeliveryConfigurationError, run
+from ku_notice_monitor.main import DeliveryConfigurationError
+from ku_notice_monitor.main import run_v1 as run
 from ku_notice_monitor.matcher import MatchResult
 from ku_notice_monitor.notifier import TelegramDeliveryError
 from ku_notice_monitor.profile import ProfileResolutionError
@@ -417,24 +418,15 @@ def test_source_outage_on_first_run_fails_without_creating_state(tmp_path):
     assert not (tmp_path / "state.json").exists()
 
 
-def test_main_marks_error_notified_so_workflow_does_not_repeat(tmp_path, monkeypatch):
+def test_service_errors_are_redacted(monkeypatch, caplog):
     from ku_notice_monitor import main as main_module
 
-    monkeypatch.setattr(main_module, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(main_module, "setup_logging", lambda: None)
-
-    async def failing_run():
-        raise main_module.FeedCollectionError("게시판 9개 중 3개만 읽음")
-
-    notify = AsyncMock(return_value=True)
-    monkeypatch.setattr(main_module, "run", failing_run)
-    monkeypatch.setattr(main_module, "notify_error", notify)
-
+    monkeypatch.setattr(main_module, "run", AsyncMock(side_effect=ValueError("private-profile")))
     with pytest.raises(SystemExit):
         main_module.main()
-
-    assert (tmp_path / main_module.ERROR_NOTIFIED_MARKER).exists()
-    assert "건너뛰었습니다" in notify.await_args.kwargs["title"]
+    assert "private-profile" not in caplog.text
+    assert "ValueError" in caplog.text
 
 
 # --- 알림 이후 기능 ---

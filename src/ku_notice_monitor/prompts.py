@@ -132,8 +132,11 @@ def build_prompt(
         [
             f"오늘 날짜(KST): {today}",
             "",
-            "[학생 프로필]",
-            profile_text,
+            *(
+                ["[학생 프로필]", profile_text] if profile_text else
+                ["여러 학생이 공유하는 분석입니다. 개인의 적격성이나 관심을 추측하지 말고 "
+                 "audience_fit=unknown, interest_fit=low로 두세요. 관심 주제와 자격 조건은 공지에서만 추출하세요."]
+            ),
             "",
             "[공지]",
             f"게시판: {article.board_name}",

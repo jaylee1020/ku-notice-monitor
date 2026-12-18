@@ -31,7 +31,9 @@ PROFILE_SYSTEM_PROMPT = """당신은 사용자가 직접 작성한 개인화 알
    최소 범주만 남기세요. 거주지는 지역 사업 판정에 필요한 시·군·구까지만
    보존하세요.
 8. 관심 공지, 제외할 공지, 추측하지 말아야 할 조건은 preference로 분리하세요.
-9. summary에도 원문에 없는 사실을 추가하지 마세요."""
+9. summary에도 원문에 없는 사실을 추가하지 마세요.
+10. 관심·제외 주제는 각각 별도 preference로 만들고 statement에 검색할 핵심어만
+    적으세요. 예를 들어 "장학금과 인턴 소식을 원해"는 "장학금", "인턴" 두 항목입니다."""
 
 
 class ProfileResolutionError(RuntimeError):
@@ -83,7 +85,7 @@ async def resolve_profile_snapshot(
     *,
     metrics: dict | None = None,
 ) -> ProfileSnapshot:
-    """자연어 문서를 실행 메모리에서만 구조화하고 원문 근거를 검증한다.
+    """자연어 문서를 구조화하고 원문 근거를 검증한다.
 
     ``ProfileResolutionError``가 발생하면 호출자는 개인화 판정을 신뢰할 수 없으므로
     공지를 확정 판정하지 말고 재시도 대상으로 남겨야 한다.
@@ -126,10 +128,10 @@ async def resolve_profile_snapshot(
             cache_key=f"ku-profile:{PROFILE_PROMPT_VERSION}",
             metrics=usage,
         )
-    except Exception as exc:
+    except Exception:
         raise ProfileResolutionError(
-            f"자연어 프로필을 안전하게 구조화하지 못했습니다: {exc}"
-        ) from exc
+            "자연어 프로필을 안전하게 구조화하지 못했습니다."
+        ) from None
     finally:
         await client.close()
 

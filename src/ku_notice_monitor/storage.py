@@ -1,0 +1,291 @@
+"""Service persistence. The caller owns transaction boundaries and the single writer lease."""
+
+import fcntl
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel, Field
+
+from .models import Article
+from .profile import empty_profile_snapshot
+from .profile_models import ProfileSnapshot
+
+
+class User(BaseModel):
+    chat_id: int
+    status: Literal["active", "paused", "blocked"] = "active"
+    profile_text: str = ""
+    profile: ProfileSnapshot = Field(default_factory=empty_profile_snapshot)
+    boards: set[int]
+    keywords: list[str] = Field(default_factory=list)
+    awaiting_profile: bool = False
+    followups: dict = Field(default_factory=dict)
+    last_batch: float = 0
+    consent_at: float = Field(default_factory=time.time)
+
+
+@dataclass(frozen=True)
+class Pending:
+    id: int
+    chat_id: int
+    payload: dict
+    attempts: int
+    ready: float
+
+
+class Storage(Protocol):
+    def transaction(self) -> AbstractContextManager: ...
+    def get(self, key: str, default: Any = None) -> Any: ...
+    def put(self, key: str, value: Any) -> None: ...
+    def user(self, chat_id: int) -> User | None: ...
+    def active_ids(self, batch: float | None = None) -> list[int]: ...
+    def save(self, user: User) -> None: ...
+    def delete(self, chat_id: int) -> None: ...
+    def analysis(self, version: str) -> dict | None: ...
+    def cache(self, version: str, article: Article, result: dict) -> None: ...
+    def enqueue(
+        self, chat_id: int, notice: str, kind: str, payload: dict, due: float = 0, board: int | None = None
+    ) -> bool: ...
+    def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None: ...
+    def cancel_reminders(self, chat_id: int, ref: str) -> None: ...
+    def next_message(self) -> Pending | None: ...
+    def finish(
+        self,
+        item: Pending,
+        now: float,
+        retry: float | None = None,
+        *,
+        failed: bool = False,
+        replacement: dict | None = None,
+    ) -> None: ...
+    def stats(self) -> dict[str, int]: ...
+    def record_run(self, counts: dict[str, int]) -> None: ...
+
+
+SCHEMA_VERSION = 1
+
+
+def migrate(db: sqlite3.Connection) -> None:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise ValueError("지원하지 않는 DB 버전입니다.")
+    if version == 0:
+        db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE TABLE users (
+          chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK(status IN ('active','paused','blocked')),
+          profile_text TEXT NOT NULL, profile TEXT NOT NULL, boards TEXT NOT NULL, keywords TEXT NOT NULL,
+          awaiting_profile INTEGER NOT NULL, followups TEXT NOT NULL, consent_at REAL NOT NULL,
+          last_batch REAL NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+          next_send REAL NOT NULL DEFAULT 0);
+        CREATE TABLE notices (
+          version TEXT PRIMARY KEY, board INTEGER NOT NULL, url TEXT, title TEXT, hash TEXT, analysis TEXT NOT NULL);
+        CREATE TABLE deliveries (
+          id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+          notice TEXT NOT NULL, kind TEXT NOT NULL, board INTEGER,
+          status TEXT NOT NULL DEFAULT 'pending', sent_at REAL, UNIQUE(chat_id, notice, kind));
+        CREATE INDEX delivery_state ON deliveries(chat_id,status);
+        CREATE TABLE outbox (
+          delivery_id INTEGER PRIMARY KEY REFERENCES deliveries ON DELETE CASCADE, payload TEXT NOT NULL,
+          due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX ready ON outbox(due, delivery_id);
+        CREATE TABLE checkpoint (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE runs (at REAL NOT NULL, counts TEXT NOT NULL);
+        PRAGMA user_version=1;
+        COMMIT;
+        """)
+
+
+@contextmanager
+def open_storage() -> Iterator["SQLiteStorage"]:
+    path = Path(os.getenv("DATABASE_PATH") or "~/.local/share/ku-notice-monitor/service.sqlite3").expanduser()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lockfile").open("a") as lock:
+        os.fchmod(lock.fileno(), 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path.touch(mode=0o600, exist_ok=True)
+        path.chmod(0o600)
+        db = sqlite3.connect(path)
+        try:
+            yield SQLiteStorage(db)
+        finally:
+            db.close()
+
+
+class SQLiteStorage:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")
+        migrate(db)
+
+    def transaction(self) -> sqlite3.Connection:
+        return self.db
+
+    def get(self, key: str, default: Any = None) -> Any:
+        row = self.db.execute("SELECT value FROM checkpoint WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put(self, key: str, value: Any) -> None:
+        self.db.execute("INSERT OR REPLACE INTO checkpoint VALUES (?,?)", (key, json.dumps(value)))
+
+    def user(self, chat_id: int) -> User | None:
+        row = self.db.execute("SELECT * FROM users WHERE chat_id=?", (chat_id,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        for key in ("profile", "boards", "keywords", "followups"):
+            data[key] = json.loads(data[key])
+        return User.model_validate(data)
+
+    def active_ids(self, batch: float | None = None) -> list[int]:
+        rows = self.db.execute(
+            """
+          SELECT chat_id FROM users WHERE status='active' AND (? IS NULL OR (consent_at<=? AND last_batch!=?))
+        """,
+            (batch, batch, batch),
+        )
+        return [r[0] for r in rows]
+
+    def save(self, user: User) -> None:
+        now = time.time()
+        self.db.execute(
+            """
+            INSERT INTO users(chat_id,status,profile_text,profile,boards,keywords,awaiting_profile,
+                              followups,consent_at,last_batch,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(chat_id) DO UPDATE SET status=excluded.status,profile_text=excluded.profile_text,
+                profile=excluded.profile,boards=excluded.boards,keywords=excluded.keywords,
+                awaiting_profile=excluded.awaiting_profile,followups=excluded.followups,
+                last_batch=excluded.last_batch,updated_at=excluded.updated_at
+        """,
+            (
+                user.chat_id,
+                user.status,
+                user.profile_text,
+                user.profile.model_dump_json(),
+                json.dumps(sorted(user.boards)),
+                json.dumps(user.keywords),
+                user.awaiting_profile,
+                json.dumps(user.followups, ensure_ascii=False),
+                user.consent_at,
+                user.last_batch,
+                now,
+                now,
+            ),
+        )
+        # Cancel stale notifications on pause/block or unsubscribe. Keep the deduplication record.
+        self.db.execute(
+            """
+            UPDATE deliveries SET status='cancelled' WHERE chat_id=? AND status='pending' AND
+            (?='blocked' OR (kind!='reply' AND (?='paused' OR
+              (board IS NOT NULL AND board NOT IN (SELECT value FROM json_each(?))))))
+        """,
+            (user.chat_id, user.status, user.status, json.dumps(list(user.boards))),
+        )
+        self.db.execute(
+            """DELETE FROM outbox WHERE delivery_id IN
+            (SELECT id FROM deliveries WHERE chat_id=? AND status='cancelled')""",
+            (user.chat_id,),
+        )
+
+    def delete(self, chat_id: int) -> None:
+        self.db.execute("DELETE FROM users WHERE chat_id=?", (chat_id,))
+
+    def analysis(self, version: str) -> dict | None:
+        row = self.db.execute("SELECT analysis FROM notices WHERE version=?", (version,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def cache(self, version: str, article: Article, result: dict) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO notices VALUES(?,?,?,?,?,?)",
+            (version, article.board_id, article.link, article.title, article.fingerprint, json.dumps(result)),
+        )
+
+    def enqueue(
+        self, chat_id: int, notice: str, kind: str, payload: dict, due: float = 0, board: int | None = None
+    ) -> bool:
+        row = self.db.execute(
+            """INSERT INTO deliveries(chat_id,notice,kind,board)
+            VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
+            (chat_id, notice, kind, board),
+        )
+        if not row.rowcount:
+            return False
+        self.db.execute(
+            "INSERT INTO outbox(delivery_id,payload,due) SELECT ?,?,max(?,next_send) FROM users WHERE chat_id=?",
+            (row.lastrowid, json.dumps(payload, ensure_ascii=False), due, chat_id),
+        )
+        return True
+
+    def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None:
+        self.db.execute(
+            """INSERT INTO deliveries(chat_id,notice,kind,status,sent_at)
+            VALUES(?,?,?,'sent',?) ON CONFLICT DO NOTHING""",
+            (chat_id, notice, kind, sent),
+        )
+
+    def cancel_reminders(self, chat_id: int, ref: str) -> None:
+        self.db.execute(
+            """
+            DELETE FROM deliveries WHERE chat_id=? AND notice=? AND kind LIKE 'reminder:%' AND status='pending'
+        """,
+            (chat_id, ref),
+        )
+
+    def next_message(self) -> Pending | None:
+        row = self.db.execute("""
+            SELECT d.id,d.chat_id,o.payload,o.attempts,o.due
+            FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
+            WHERE u.status='active' OR (u.status='paused' AND d.kind='reply')
+            ORDER BY o.due,o.delivery_id LIMIT 1
+        """).fetchone()
+        return Pending(row[0], row[1], json.loads(row[2]), row[3], row[4]) if row else None
+
+    def finish(
+        self,
+        item: Pending,
+        now: float,
+        retry: float | None = None,
+        *,
+        failed: bool = False,
+        replacement: dict | None = None,
+    ) -> None:
+        self.db.execute("UPDATE users SET next_send=? WHERE chat_id=?", (now + 1, item.chat_id))
+        self.db.execute(
+            """UPDATE outbox SET due=? WHERE due<? AND delivery_id IN
+          (SELECT id FROM deliveries WHERE chat_id=? AND status='pending')""",
+            (now + 1, now + 1, item.chat_id),
+        )
+        if retry is not None:
+            self.db.execute(
+                """UPDATE outbox SET attempts=attempts+1,due=?,payload=coalesce(?,payload)
+                WHERE delivery_id=?""",
+                (max(now + 1, retry), json.dumps(replacement) if replacement else None, item.id),
+            )
+        else:
+            self.db.execute(
+                "UPDATE deliveries SET status=?,sent_at=? WHERE id=?",
+                ("failed" if failed else "sent", None if failed else now, item.id),
+            )
+            self.db.execute("DELETE FROM outbox WHERE delivery_id=?", (item.id,))
+
+    def stats(self) -> dict[str, int]:
+        counts = dict(self.db.execute("SELECT status,count(*) FROM users GROUP BY status"))
+        pending, failed = self.db.execute(
+            "SELECT count(*),count(CASE WHEN attempts>0 THEN 1 END) FROM outbox"
+        ).fetchone()
+        return {**counts, "pending": pending, "failed": failed}
+
+    def record_run(self, counts: dict[str, int]) -> None:
+        now = time.time()
+        self.db.execute("DELETE FROM runs WHERE at < ?", (now - 30 * 86400,))
+        self.db.execute("INSERT INTO runs VALUES(?,?)", (now, json.dumps(counts)))

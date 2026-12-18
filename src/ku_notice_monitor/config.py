@@ -83,7 +83,7 @@ class NotificationConfig(_Section):
 
 
 class RuntimeConfig(_Section):
-    state_file: str
+    state_file: str = "state.json"
     base_url: str
     rss_url_template: str
     allowed_download_hosts: list[str] = Field(min_length=1)
@@ -157,7 +157,6 @@ def _warn_runtime_environment(config: AppConfig) -> None:
     for env_var, message in (
         ("OPENAI_API_KEY", "OPENAI_API_KEY가 설정되지 않았습니다. 규칙 기반 분류로 대체됩니다."),
         ("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN이 설정되지 않았습니다. 알림은 outbox에 보존됩니다."),
-        ("TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID가 설정되지 않았습니다. 알림은 outbox에 보존됩니다."),
     ):
         if not os.environ.get(env_var):
             logger.warning(message)
