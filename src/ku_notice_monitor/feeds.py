@@ -523,10 +523,6 @@ async def _fetch_feed_async(
     feed = feedparser.parse(xml_data)
     bozo = bool(getattr(feed, "bozo", False))
     bozo_exc = getattr(feed, "bozo_exception", None)
-    if bozo and not feed.entries:
-        detail = str(bozo_exc).strip() if bozo_exc else ""
-        logger.warning("RSS XML 파싱 실패 - %s (board_id=%d): %s", board_name, board_id, detail)
-        raise FeedParseError(f"RSS XML 파싱 실패: {detail}" if detail else "RSS XML 파싱 실패")
 
     raw_valid_entries: list[Any] = []
     articles: list[Article] = []
@@ -535,6 +531,17 @@ async def _fetch_feed_async(
         if article is not None:
             raw_valid_entries.append(entry)
             articles.append(article)
+
+    if bozo and (
+        not articles
+        or all(
+            not article.title and not str(entry.get("link", "")).strip()
+            for article, entry in zip(articles, raw_valid_entries, strict=True)
+        )
+    ):
+        detail = str(bozo_exc).strip() if bozo_exc else ""
+        logger.warning("RSS XML 파싱 실패 - %s (board_id=%d): %s", board_name, board_id, detail)
+        raise FeedParseError(f"RSS XML 파싱 실패: {detail}" if detail else "RSS XML 파싱 실패")
 
     if event_sink is not None:
         if bozo:

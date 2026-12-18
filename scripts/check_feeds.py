@@ -201,9 +201,11 @@ async def probe_async(
         return f"HTTP {status}, RSS 아님 ({len(body)} bytes)"
     feed = feedparser.parse(body)
     bozo = bool(getattr(feed, "bozo", False))
-    if bozo and not feed.entries:
-        return f"HTTP {status}, RSS XML 파싱 실패 ({getattr(feed, 'bozo_exception', 'bozo')})"
     entries = [e for e in feed.entries if EMPTY_FEED_SENTINEL not in e.get("title", "").lower()]
+    if bozo and (
+        not entries or all(not str(e.get("title", "")).strip() and not str(e.get("link", "")).strip() for e in entries)
+    ):
+        return f"HTTP {status}, RSS XML 파싱 실패 ({getattr(feed, 'bozo_exception', 'bozo')})"
     title = feed.feed.get("title", "(제목 없음)")
     empty_note = " (빈 피드)" if not entries else ""
     lines = [f"HTTP {status}, 채널 '{title}', 글 {len(entries)}건{empty_note}"]

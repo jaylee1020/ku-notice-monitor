@@ -145,10 +145,10 @@ def test_run_checks_executes_configured_candidate_and_scan_offline():
         meta = kwargs.get("response_meta")
         if meta is not None:
             meta["status"] = 200
-        if "234" in url:
-            return _RSS_OK
         if "artclView" in url:
             return _DETAIL_OK
+        if "234" in url:
+            return _RSS_OK
         return _RSS_EMPTY
 
     with (
