@@ -121,7 +121,7 @@ def _resolve_board_filter(raw_value: str, boards: dict[int, str]) -> tuple[list[
     cleaned = raw_value.strip()
     if not cleaned:
         return None
-    if cleaned.isdigit():
+    if cleaned.isdecimal():
         bid = int(cleaned)
         if bid in boards:
             return [bid], boards[bid]
@@ -463,15 +463,18 @@ def render_search_response(
     start_num = result.page * result.page_size + 1
     body_blocks: list[str] = []
     prefix_text = "\n".join(lines) + "\n\n"
-    current_len = len(prefix_text)
+    budget = (MAX_TELEGRAM_MESSAGE_LENGTH - len(prefix_text)) // max(1, len(result.items)) - 2
     for offset, hit in enumerate(result.items):
         block = _format_hit(start_num + offset, hit)
-        added_len = len(block) + (2 if body_blocks else 0)
-        if current_len + added_len > MAX_TELEGRAM_MESSAGE_LENGTH - 60:
-            break
+        if len(block) > budget:
+            # Preserve every result on this page even for long URLs or expanded HTML entities.
+            title = escape(_compact(hit.title or "(제목 없음)", max(2, (budget - 24) // 6)))
+            block = f"<b>{start_num + offset}.</b> {title}"
+            if hit.url.startswith(("https://", "http://")):
+                linked = f'<a href="{escape(hit.url)}">{block}</a>'
+                if len(linked) <= budget:
+                    block = linked
         body_blocks.append(block)
-        current_len += added_len
-
     text = prefix_text + "\n\n".join(body_blocks)
 
     if total_pages > 1:

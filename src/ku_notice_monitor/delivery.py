@@ -46,28 +46,29 @@ def user_digest_is_due(user: User, config: dict, now: datetime, state: dict) -> 
     return True
 
 
-def next_digest_datetime(now: datetime, digest_hour: int) -> datetime:
+def next_digest_datetime(now: datetime, digest_hour: int, user: User | None = None) -> datetime:
     """다음 하루 요약 발송 예정 시각(KST)을 계산한다."""
     local = to_kst(now)
     candidate = local.replace(hour=digest_hour, minute=0, second=0, microsecond=0)
-    if local.hour >= digest_hour:
+    if local.hour >= digest_hour or (
+        user and user.followups.get("last_digest_enqueued_date") == local.date().isoformat()
+    ):
         return candidate + timedelta(days=1)
     return candidate
 
 
 def sync_digest_schedule(user: User, now: datetime, effective_hour: int) -> None:
-    """요약 모드/시각 변경 시 오늘 발송 여부를 현재 KST 시각에 맞춰 동기화한다.
-
-    설정한 시각이 이미 지났다면(예: 15시에 09시 또는 자정 00시로 설정) 즉시 쏟아지지 않고
-    다음 날 정해진 시각에 묶여 나가도록 오늘 날짜를 예약 완료로 표시한다.
-    반대로 아직 지나지 않은 시각으로 바꿨다면 오늘 발송될 수 있도록 오늘 표시를 비운다.
-    """
+    """실제 발송 예약은 유지하고, 이미 지난 시각 때문에 건너뛴 예약만 다시 연다."""
     local = to_kst(now)
     today = local.date().isoformat()
-    if local.hour >= effective_hour:
-        user.followups["last_digest_enqueued_date"] = today
-    elif user.followups.get("last_digest_enqueued_date") == today:
-        user.followups.pop("last_digest_enqueued_date", None)
+    state = user.followups
+    if state.get("last_digest_enqueued_date") != today:
+        if local.hour >= effective_hour:
+            state["last_digest_enqueued_date"] = today
+            state["digest_skipped_date"] = today
+    elif state.get("digest_skipped_date") == today and local.hour < effective_hour:
+        state.pop("last_digest_enqueued_date")
+        state.pop("digest_skipped_date")
 
 
 def parse_digest_hour(raw: str) -> int | None:

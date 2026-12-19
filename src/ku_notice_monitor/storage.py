@@ -255,10 +255,10 @@ def _migrate_locked(db: sqlite3.Connection) -> None:
         outbox_cols = {row[1] for row in db.execute("PRAGMA table_info(outbox)")}
         if "quiet_deferred" not in outbox_cols:
             db.execute("ALTER TABLE outbox ADD COLUMN quiet_deferred INTEGER NOT NULL DEFAULT 0")
-        rows = db.execute("SELECT version, title, analysis FROM notices WHERE search_text = ''").fetchall()
-        if rows:
-            updates: list[tuple[str, str]] = []
-            for ver, title, raw_analysis in rows:
+        cursor = db.execute("SELECT rowid, title, analysis FROM notices WHERE search_text = '' ORDER BY rowid")
+        while rows := cursor.fetchmany(512):
+            updates: list[tuple[str, int]] = []
+            for row_id, title, raw_analysis in rows:
                 summary = ""
                 try:
                     parsed = json.loads(raw_analysis)
@@ -268,9 +268,9 @@ def _migrate_locked(db: sqlite3.Connection) -> None:
                     pass
                 combined = _build_search_text(str(title or ""), summary)
                 if combined:
-                    updates.append((combined, str(ver)))
+                    updates.append((combined, row_id))
             if updates:
-                db.executemany("UPDATE notices SET search_text=? WHERE version=?", updates)
+                db.executemany("UPDATE notices SET search_text=? WHERE rowid=?", updates)
         apply("""
         CREATE INDEX IF NOT EXISTS notices_board_published ON notices(board, published_at DESC);
         CREATE INDEX IF NOT EXISTS notices_published_at ON notices(published_at DESC);
@@ -532,12 +532,12 @@ class SQLiteStorage:
             f"FROM notices {where_sql} "
             f"ORDER BY COALESCE(published_at, cached_at, 0) DESC, rowid DESC"
         )
-        rows = self.db.execute(sql, tuple(params)).fetchall()
+        matches = self.db.execute(sql, tuple(params))
 
         seen_keys: set[tuple[int, str]] = set()
         kept: list[sqlite3.Row] = []
         total_matches = 0
-        for row in rows:
+        for row in matches:
             board_id = int(row["board"])
             version_str = str(row["version"])
             parts = version_str.split(":", 2)

@@ -19,6 +19,7 @@ from ku_notice_monitor.delivery import (
     format_delivery_mode,
     next_digest_datetime,
     parse_digest_hour,
+    sync_digest_schedule,
     user_digest_is_due,
 )
 from ku_notice_monitor.notifier import _error_from_response
@@ -184,6 +185,14 @@ def test_schema_migration_v4_to_v5_preserves_existing_rows_and_defaults(tmp_path
 
         tables = ("users", "notices", "deliveries", "outbox", "checkpoint", "runs", "processed_updates")
         before = {t: conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall() for t in tables}
+
+        conn.execute("""CREATE TRIGGER interrupt_backfill BEFORE UPDATE ON notices
+                       WHEN OLD.board=235 BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            SQLiteStorage(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert "search_text" not in {r[1] for r in conn.execute("PRAGMA table_info(notices)")}
+        conn.execute("DROP TRIGGER interrupt_backfill")
 
         # Open twice to confirm idempotent migration and bit-for-bit preservation of original columns
         for _ in range(2):
@@ -545,6 +554,24 @@ def test_daily_digest_mode_defers_urgent_notices_and_flushes_at_user_hour(db, co
     assert db.db.execute("SELECT COUNT(*) FROM deliveries WHERE chat_id=22 AND status='pending'").fetchone()[0] == 1
 
 
+def test_changing_hour_after_digest_keeps_later_notices(db, config, make_article):
+    now = datetime(2026, 12, 19, 9, tzinfo=KST)
+    with db.transaction():
+        user = User(chat_id=22, boards={234}, delivery_mode="digest", digest_hour=9)
+        db.save(user)
+        for i in range(2):
+            article = make_article(id=str(i), board_id=234, title=f"등록금 납부 안내 {i}")
+            service.queue_for_user(db, db.user(22), [article], {}, config, {}, now=now + timedelta(hours=i))
+        user = db.user(22)
+        user.digest_hour = 18
+        sync_digest_schedule(user, now.replace(hour=11), 18)
+        service.queue_for_user(db, user, [], {}, config, {}, now=now.replace(hour=18))
+        assert len(db.user(22).followups["pending_digest"]) == 1
+        service.queue_for_user(db, db.user(22), [], {}, config, {}, now=now.replace(day=20, hour=18))
+        assert db.user(22).followups["pending_digest"] == []
+        assert db.db.execute("SELECT count(*) FROM deliveries WHERE kind='digest:0'").fetchone()[0] == 2
+
+
 def test_digest_midnight_and_utc_to_kst_boundaries(db, config, make_article, monkeypatch):
     assert parse_digest_hour("0") == 0
     assert parse_digest_hour("00:00") == 0
@@ -879,3 +906,15 @@ def test_parse_notice_timestamp_and_bundle_helpers():
 
     with pytest.raises(ValueError):
         bundle_quiet_items([])
+
+
+def test_search_long_links_do_not_hide_page_items(db, config, make_article):
+    with db.transaction():
+        user = User(chat_id=72, boards={234})
+        db.save(user)
+        for i in range(5):
+            art = make_article(id=str(i), title=f"장학{i}" + "&" * 100, link="https://example.org/" + "a" * 900)
+            db.cache(service.version(art), art, {})
+        result = Bot(db, config, set())._handle_search_command(user, "장학")
+    assert len(result["text"]) <= MAX_TELEGRAM_MESSAGE_LENGTH
+    assert all(f"장학{i}" in result["text"] for i in range(5))

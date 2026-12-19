@@ -682,7 +682,7 @@ class Bot:
             f"현재 설정: {mode_text}",
         ]
         if user.delivery_mode == "digest":
-            next_dt = next_digest_datetime(now_kst(), active_hour)
+            next_dt = next_digest_datetime(now_kst(), active_hour, user)
             day_label = "오늘" if next_dt.date() == now_kst().date() else "내일"
             lines.append(f"다음 하루 요약 예정: {day_label} {next_dt:%H:%M} (KST)")
         lines.extend(
@@ -734,7 +734,7 @@ class Bot:
         sync_digest_schedule(user, now, active_hour)
         if mode == "immediate":
             return "알림 방식을 '즉시 알림'으로 변경했습니다. 중요 공지는 도착 즉시 알려드립니다."
-        next_dt = next_digest_datetime(now, active_hour)
+        next_dt = next_digest_datetime(now, active_hour, user)
         day_label = "오늘" if next_dt.date() == now.date() else "내일"
         return (
             f"알림 방식을 '하루 요약 (매일 {active_hour:02d}:00 KST)'으로 설정했습니다.\n"
@@ -862,7 +862,7 @@ class Bot:
         if saved is None or saved.sid != sid:
             return reply("만료된 검색 결과입니다. /search 로 다시 검색해 주세요.")
 
-        if action == "p" and len(parts) == 4 and parts[3].isdigit():
+        if action == "p" and len(parts) == 4 and parts[3].isdecimal():
             return {**self._run_search(user, saved, page=int(parts[3])), "message_id": msg_id}
         if action == "f" and len(parts) == 4:
             resolved = resolve_period_preset(parts[3], now_kst())
@@ -1087,7 +1087,7 @@ class Bot:
             return {**self._digest_menu(user, with_back=True, notice=notice), "message_id": msg_id}
         if data.startswith("digest:hour:"):
             raw_hour = data[len("digest:hour:") :]
-            if raw_hour.isdigit() and 0 <= int(raw_hour) <= 23:
+            if raw_hour.isdecimal() and 0 <= int(raw_hour) <= 23:
                 notice = self._apply_digest(user, "digest", int(raw_hour))
                 return {**self._digest_menu(user, with_back=True, notice=notice), "message_id": msg_id}
             return reply("만료되었거나 올바르지 않은 요약 시각 버튼입니다. /digest 로 다시 설정해 주세요.")
