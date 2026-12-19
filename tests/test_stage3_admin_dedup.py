@@ -102,6 +102,7 @@ def test_admin_stats_rich_summary_and_privacy(config, make_article):
         assert "발송 1건 · 실행 1회" in text
         assert "캐시된 공지 분석: 1건" in text
         assert "학사공지 2명" in text
+        assert "16.7%" in text and "크롤링: 기록 없음" in text
         assert "최근 실행:" in text
         # Strict PII protection
         assert "비밀프로필원문123" not in text

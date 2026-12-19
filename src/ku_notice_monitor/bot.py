@@ -2,6 +2,7 @@
 
 import math
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -321,18 +322,36 @@ class Bot:
             if isinstance(last_run_at, (int, float)):
                 last_dt = datetime.fromtimestamp(last_run_at, KST)
                 lines.append(f"· 최근 실행: {last_dt.strftime('%Y-%m-%d %H:%M')} (KST)")
-            board_counts: dict[int, int] = summary.get("board_subscribers", {})
-            if board_counts:
-                top_boards = ", ".join(
-                    f"{self.boards.get(bid, f'게시판 {bid}')} {cnt}명" for bid, cnt in list(board_counts.items())[:5]
-                )
-                lines.append(f"· 인기 게시판: {top_boards}")
+            failed = summary["runs_failed_24h"]
+            attempts = failed + summary["runs_sent_24h"]
+            rate = f"{failed / attempts:.1%}" if attempts else "기록 없음"
+            lines.append(f"· 전송 실패율(24시간, 차단 제외): {rate}")
+            crawl = self.db.get("ops:crawl")
+            if crawl:
+                stamp = datetime.fromtimestamp(crawl["at"], KST)
+                lines.append(f"· 크롤링: {crawl['status']} ({stamp:%m-%d %H:%M} KST)")
+            else:
+                lines.append("· 크롤링: 기록 없음")
+            counts = summary["board_subscribers"]
+            boards = list(dict.fromkeys([*counts, *self.boards]))
+            pages = max(1, math.ceil(len(boards) / 20))
+            page = int(arg) if re.fullmatch(r"[0-9]{1,6}", arg) else 1
+            page = min(max(page, 1), pages)
+            lines.append(f"· 게시판별 활성 구독 ({page}/{pages})")
+            for bid in boards[(page - 1) * 20 : page * 20]:
+                name = self.boards.get(bid, f"게시판 {bid}")
+                lines.append(f"{name} {counts.get(bid, 0)}명")
+            if page < pages:
+                lines.append(f"다음 페이지 /admin_stats {page + 1}")
             return reply("\n".join(lines))
         if not arg or len(arg.encode("utf-16-le")) // 2 > 3500:
             return reply("/broadcast 안내 문구 (최대 UTF-16 3500단위)")
         ids = self.db.active_ids()
-        for recipient in ids:
-            self.db.enqueue(recipient, f"broadcast:{uid}", "broadcast", reply("[운영 공지]\n" + arg))
+        start = max(time.time(), self.db.get("broadcast_until", 0))
+        payload = reply("[운영 공지]\n" + arg)
+        for index, recipient in enumerate(ids):
+            self.db.enqueue(recipient, f"broadcast:{uid}", "broadcast", payload, due=start + index / 20)
+        self.db.put("broadcast_until", start + len(ids) / 20)
         return reply(f"{len(ids)}명에게 발송 예약했습니다.")
 
     def _board_picker_overview(

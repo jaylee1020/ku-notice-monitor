@@ -14,6 +14,7 @@ from .config import load_config
 from .delivery import should_defer_to_digest, user_digest_is_due
 from .feeds import BoardFeedState, enrich_articles_with_body
 from .followups import keyboard_for, notice_ref, record_classification, track_notices
+from .llm import openai_configured
 from .main import (
     FeedCollectionError,
     NewArticleFloodError,
@@ -29,6 +30,7 @@ from .models import Article, ClassifiedNotice
 from .net import ContentCache, FileContentCache, HostRateLimiter, MemoryContentCache, RobotsChecker
 from .notifier import build_digest_messages, build_urgent_messages, call_telegram, telegram_session
 from .openai_classifier import analyze_with_openai
+from .ops import notify, observe
 from .personalization import build_notice_match_text, personalize
 from .state import enqueue_digest, filter_new_articles, get_pending_digest, mark_as_seen, prune_crawl, seed_new_boards
 from .storage import Storage, User, open_storage
@@ -130,7 +132,12 @@ async def shared_facts(
             if not fut.done():
                 fut.set_exception(exc)
                 fut.exception()  # The owner also propagates errors when there are no waiters.
+        observe(db, "ai", "failed", requested=len(missing))
         raise
+    else:
+        if missing and openai_configured():
+            failed = sum(article.key not in facts for article in missing)
+            observe(db, "ai", "partial" if failed else "ok", requested=len(missing), failed=failed)
     finally:
         for ver, fut in claimed.items():
             _inflight_analyses.pop(ver, None)
@@ -291,12 +298,15 @@ def enqueue_followup(db: Storage, user: User, item: dict, due: float = 0) -> Non
     db.enqueue(user.chat_id, item["id"], item["kind"], payload, due, quiet_until=effective_due)
 
 
-async def collect(db: Storage, config: dict, interval: int) -> None:
-    state = db.get("crawl", {"seen_ids": {}})
-    limiter = HostRateLimiter()
-    robots = RobotsChecker()
+async def _crawl(
+    db: Storage,
+    config: dict,
+    state: dict,
+    limiter: HostRateLimiter,
+    robots: RobotsChecker,
+    content_cache: ContentCache,
+) -> tuple[list[Article], list[Article], dict[str, str], dict[str, str]]:
     feed_store = StorageFeedStateStore(db)
-    content_cache = _content_cache(db)
     try:
         batch = await _collect_feeds(
             config,
@@ -312,6 +322,7 @@ async def collect(db: Storage, config: dict, interval: int) -> None:
             db.put("feed_backoff", delay)
             db.put("next_feed", time.time() + delay)
         raise
+    failed = sum(not status.success for status in batch.statuses)
     all_articles = _unique_by_key(batch.articles)
     rss = {a.key: a.fingerprint for a in all_articles}
     boards = {s.board_id for s in batch.statuses if s.success}
@@ -346,6 +357,20 @@ async def collect(db: Storage, config: dict, interval: int) -> None:
     changed = filter_new_articles(all_articles, state, source_fingerprints=rss, enriched_fingerprints=body)
     if len(changed) > limit:
         raise NewArticleFloodError()
+    observe(db, "crawl", "partial" if failed else "ok", boards=len(batch.statuses), failed=failed)
+    return all_articles, changed, rss, body
+
+
+async def collect(db: Storage, config: dict, interval: int) -> None:
+    state = db.get("crawl", {"seen_ids": {}})
+    limiter = HostRateLimiter()
+    robots = RobotsChecker()
+    content_cache = _content_cache(db)
+    try:
+        all_articles, changed, rss, body = await _crawl(db, config, state, limiter, robots, content_cache)
+    except (Exception, asyncio.CancelledError):
+        observe(db, "crawl", "failed")
+        raise
     if db.active_ids():
         await shared_facts(
             db,
@@ -426,14 +451,22 @@ async def run_service() -> None:
             if mode == "webhook":
                 from .webhook import serve
 
-                await serve(transport, bot, lambda: _cycle(transport, config, interval, budget), budget)
+                await serve(transport, bot, lambda: _cycle(transport, config, interval, budget, admins=admins), budget)
             elif mode == "polling":
                 await _cycle(transport, config, interval, budget, bot)
             else:
                 raise ValueError("TELEGRAM_MODE must be polling or webhook")
 
 
-async def _cycle(transport: Transport, config: dict, interval: int, budget: int, bot: Bot | None = None) -> None:
+async def _cycle(
+    transport: Transport,
+    config: dict,
+    interval: int,
+    budget: int,
+    bot: Bot | None = None,
+    *,
+    admins: set[int] | None = None,
+) -> None:
     db = transport.db
     transport.deadline = time.monotonic() + budget
     try:
@@ -449,9 +482,13 @@ async def _cycle(transport: Transport, config: dict, interval: int, budget: int,
                         await collect(db, config, interval)
             finally:
                 await transport.drain()
+                await notify(transport, bot.admins if bot else admins or set())
     except TimeoutError:
         transport.counts["deferred"] = 1
     finally:
+        counts = transport.counts
+        if counts["sent"] or counts["failed"] or counts["blocked"]:
+            observe(db, "delivery", "failed" if counts["failed"] else "ok", **counts)
         if bot is not None or any(transport.counts.values()):
             with db.transaction():
                 db.record_run(transport.counts)
