@@ -1,6 +1,7 @@
 """Collect once, extract shared facts, then evaluate locally for each subscriber."""
 
 import asyncio
+import json
 import os
 import time
 from datetime import datetime
@@ -28,7 +29,7 @@ from .models import Article, ClassifiedNotice
 from .net import ContentCache, FileContentCache, HostRateLimiter, MemoryContentCache, RobotsChecker
 from .notifier import build_digest_messages, build_urgent_messages, call_telegram, telegram_session
 from .openai_classifier import analyze_with_openai
-from .personalization import personalize
+from .personalization import build_notice_match_text, personalize
 from .state import enqueue_digest, filter_new_articles, get_pending_digest, mark_as_seen, prune_crawl, seed_new_boards
 from .storage import Storage, User, open_storage
 from .transport import Transport
@@ -117,21 +118,40 @@ def queue_for_user(
     facts: dict[str, NoticeAssessment],
     config: dict,
     fallback: dict[str, NoticeAssessment],
+    *,
+    now: datetime | None = None,
+    match_texts: dict[str, str] | None = None,
+    personalize_cache: dict[tuple[str, bool, bool], ClassifiedNotice] | None = None,
+    urgent_parts_cache: dict[tuple[str, str, str, tuple[str, ...]], list[str]] | None = None,
+    payload_json_cache: dict[tuple[str, str | None], str] | None = None,
+    persist: bool = True,
 ) -> None:
-    now = now_kst()
+    now = now or now_kst()
     mute_due = next_unmuted_timestamp(now, user.quiet_start, user.quiet_end)
     settings = config["notifications"]
     state = user.followups
-    tracked = state.get("tracked_notices", {})
-    state["tracked_notices"] = {
-        k: v
-        for k, v in tracked.items()
-        if v.get("keep_until", "9999") > now.date().isoformat()
-        and v.get("notice", {}).get("article", {}).get("board_id") in user.boards
-    }
-    state["pending_digest"] = [m for m in state.get("pending_digest", []) if m["article"]["board_id"] in user.boards]
+    tracked = state.get("tracked_notices")
+    today = now.date().isoformat()
+    if tracked:
+        state["tracked_notices"] = {
+            k: v
+            for k, v in tracked.items()
+            if v.get("keep_until", "9999") > today
+            and v.get("notice", {}).get("article", {}).get("board_id") in user.boards
+        }
+    pending_digest = state.get("pending_digest")
+    if pending_digest:
+        state["pending_digest"] = [m for m in pending_digest if m["article"]["board_id"] in user.boards]
     matches = [
-        personalize(a, facts.get(a.key), user, config, fallback=fallback.get(a.key))
+        personalize(
+            a,
+            facts.get(a.key),
+            user,
+            config,
+            fallback=fallback.get(a.key),
+            match_text=match_texts.get(a.key) if match_texts is not None else None,
+            result_cache=personalize_cache,
+        )
         for a in articles
         if a.board_id in user.boards
     ]
@@ -153,18 +173,40 @@ def queue_for_user(
             enqueue_digest([ClassifiedNotice.from_dict(record["notice"]) if record else match], state)
             continue
         markup = keyboard_for(ref, record) if record and settings["feedback_buttons"] else None
-        parts = build_urgent_messages([match], calendar_links=settings["calendar_links"])
+        cache_key = (match.article.key, match.delivery, match.reason, tuple(match.uncertainties))
+        if urgent_parts_cache is not None and cache_key in urgent_parts_cache:
+            parts = urgent_parts_cache[cache_key]
+        else:
+            parts = build_urgent_messages([match], calendar_links=settings["calendar_links"])
+            if urgent_parts_cache is not None:
+                urgent_parts_cache[cache_key] = parts
+        notice_ver = version(match.article)
+        last_idx = len(parts) - 1
         for i, part in enumerate(parts):
+            part_markup = markup if i == last_idx else None
+            payload = html_payload(part, part_markup)
+            encoded: str | None = None
+            if payload_json_cache is not None:
+                markup_key = (
+                    f"{ref}:{bool(record.get('done_at'))}:{record.get('feedback')}:{bool(record.get('has_deadline'))}"
+                    if part_markup and record
+                    else None
+                )
+                pj_key = (part, markup_key)
+                encoded = payload_json_cache.get(pj_key)
+                if encoded is None:
+                    encoded = json.dumps(payload, ensure_ascii=False)
+                    payload_json_cache[pj_key] = encoded
             db.enqueue(
                 user.chat_id,
-                version(match.article),
+                notice_ver,
                 f"notice:{i}",
-                html_payload(part, markup if i == len(parts) - 1 else None),
+                payload,
                 due=mute_due,
                 board=match.article.board_id,
+                payload_json=encoded,
             )
     # Keep boards separate so an unsubscribe can cancel only that board's queued summary.
-    today = now.date().isoformat()
     if _digest_is_due(config, now, state) and state.get("last_digest_enqueued_date") != today:
         groups: dict[int, list[ClassifiedNotice]] = {}
         for pending in get_pending_digest(state):
@@ -187,7 +229,8 @@ def queue_for_user(
     _queue_followups(state, config, stats)
     for item in state.pop("pending_deliveries", []):
         enqueue_followup(db, user, item)
-    db.save(user)
+    if persist:
+        db.save(user)
 
 
 def enqueue_followup(db: Storage, user: User, item: dict, due: float = 0) -> None:
@@ -286,13 +329,34 @@ async def distribute(db: Storage, config: dict) -> None:
     changed = [Article.from_dict(item) for item in batch["articles"]]
     facts = {a.key: NoticeAssessment.model_validate(cached) for a in changed if (cached := db.analysis(version(a)))}
     fallback = {a.key: keyword_fallback(a, {}) for a in changed if a.key not in facts}
-    for group in batched(db.active_ids(batch["at"]), 50):
+    match_texts = {a.key: build_notice_match_text(a, facts.get(a.key) or fallback[a.key]) for a in changed}
+    personalize_cache: dict[tuple[str, bool, bool], ClassifiedNotice] = {}
+    urgent_parts_cache: dict[tuple[str, str, str, tuple[str, ...]], list[str]] = {}
+    payload_json_cache: dict[tuple[str, str | None], str] = {}
+    now = now_kst()
+    batch_at = batch["at"]
+    for group in batched(db.active_ids(batch_at), 50):
         with db.transaction():
-            for cid in group:
-                user = db.user(cid)
-                if user:
-                    user.last_batch = batch["at"]
-                    queue_for_user(db, user, changed, facts, config, fallback)
+            users = db.users_batch(group)
+            progress: list[tuple[int, float, dict]] = []
+            for user in users:
+                user.last_batch = batch_at
+                queue_for_user(
+                    db,
+                    user,
+                    changed,
+                    facts,
+                    config,
+                    fallback,
+                    now=now,
+                    match_texts=match_texts,
+                    personalize_cache=personalize_cache,
+                    urgent_parts_cache=urgent_parts_cache,
+                    payload_json_cache=payload_json_cache,
+                    persist=False,
+                )
+                progress.append((user.chat_id, batch_at, user.followups))
+            db.save_batch_progress(progress)
         await asyncio.sleep(0)
     with db.transaction():
         db.put("batch", None)

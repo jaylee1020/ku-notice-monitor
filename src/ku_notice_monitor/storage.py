@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +40,7 @@ class Pending:
     payload: dict
     attempts: int
     ready: float
+    has_more: bool = True
 
 
 class Storage(Protocol):
@@ -47,8 +48,10 @@ class Storage(Protocol):
     def get(self, key: str, default: Any = None) -> Any: ...
     def put(self, key: str, value: Any) -> None: ...
     def user(self, chat_id: int) -> User | None: ...
+    def users_batch(self, chat_ids: Sequence[int]) -> list[User]: ...
     def active_ids(self, batch: float | None = None) -> list[int]: ...
     def save(self, user: User) -> None: ...
+    def save_batch_progress(self, updates: Sequence[tuple[int, float, dict]]) -> None: ...
     def delete(self, chat_id: int) -> None: ...
     def analysis(self, version: str) -> dict | None: ...
     def cache(self, version: str, article: Article, result: dict) -> None: ...
@@ -57,11 +60,21 @@ class Storage(Protocol):
     ) -> list[tuple[Article, dict]]: ...
     def reschedule_quiet(self, chat_id: int, now: float, unmute_at: float) -> None: ...
     def enqueue(
-        self, chat_id: int, notice: str, kind: str, payload: dict, due: float = 0, board: int | None = None
+        self,
+        chat_id: int,
+        notice: str,
+        kind: str,
+        payload: dict,
+        due: float = 0,
+        board: int | None = None,
+        *,
+        payload_json: str | None = None,
+        next_send: float | None = None,
     ) -> bool: ...
     def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None: ...
     def cancel_reminders(self, chat_id: int, ref: str) -> None: ...
     def next_message(self) -> Pending | None: ...
+    def next_messages(self, limit: int = 50, *, ready_before: float | None = None) -> list[Pending]: ...
     def finish(
         self,
         item: Pending,
@@ -70,12 +83,13 @@ class Storage(Protocol):
         *,
         failed: bool = False,
         replacement: dict | None = None,
+        update_remaining_due: bool = True,
     ) -> None: ...
     def stats(self) -> dict[str, int]: ...
     def record_run(self, counts: dict[str, int]) -> None: ...
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -116,6 +130,16 @@ def migrate(db: sqlite3.Connection) -> None:
         PRAGMA user_version=2;
         COMMIT;
         """)
+        version = 2
+    if version == 2:
+        db.executescript("""
+        BEGIN IMMEDIATE;
+        CREATE INDEX IF NOT EXISTS users_active_batch ON users(status, consent_at, last_batch);
+        CREATE INDEX IF NOT EXISTS notices_board ON notices(board);
+        CREATE INDEX IF NOT EXISTS deliveries_sent_at ON deliveries(status, sent_at);
+        PRAGMA user_version=3;
+        COMMIT;
+        """)
 
 
 @contextmanager
@@ -139,8 +163,12 @@ class SQLiteStorage:
         self.db = db
         self.cache_dir = cache_dir
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA secure_delete=ON")
+        if not db.in_transaction:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
         migrate(db)
 
     def transaction(self) -> sqlite3.Connection:
@@ -153,14 +181,59 @@ class SQLiteStorage:
     def put(self, key: str, value: Any) -> None:
         self.db.execute("INSERT OR REPLACE INTO checkpoint VALUES (?,?)", (key, json.dumps(value)))
 
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row, profile_cache: dict[str, ProfileSnapshot] | None = None) -> User:
+        profile_raw = row["profile"]
+        if profile_cache is not None and profile_raw in profile_cache:
+            profile = profile_cache[profile_raw]
+        else:
+            profile = ProfileSnapshot.model_validate_json(profile_raw)
+            if profile_cache is not None and len(profile_cache) < 256:
+                profile_cache[profile_raw] = profile
+        return User.model_construct(
+            chat_id=int(row["chat_id"]),
+            status=row["status"],
+            profile_text=row["profile_text"],
+            profile=profile,
+            boards=set(json.loads(row["boards"])),
+            keywords=json.loads(row["keywords"]),
+            awaiting_profile=bool(row["awaiting_profile"]),
+            followups=json.loads(row["followups"]),
+            last_batch=float(row["last_batch"]),
+            consent_at=float(row["consent_at"]),
+            quiet_start=row["quiet_start"],
+            quiet_end=row["quiet_end"],
+        )
+
     def user(self, chat_id: int) -> User | None:
         row = self.db.execute("SELECT * FROM users WHERE chat_id=?", (chat_id,)).fetchone()
         if not row:
             return None
-        data = dict(row)
-        for key in ("profile", "boards", "keywords", "followups"):
-            data[key] = json.loads(data[key])
-        return User.model_validate(data)
+        return self._row_to_user(row)
+
+    def users_batch(self, chat_ids: Sequence[int]) -> list[User]:
+        if not chat_ids:
+            return []
+        placeholders = ",".join("?" for _ in chat_ids)
+        rows = self.db.execute(
+            f"SELECT * FROM users WHERE chat_id IN ({placeholders})",
+            tuple(chat_ids),
+        ).fetchall()
+        profile_cache: dict[str, ProfileSnapshot] = {}
+        by_id = {int(row["chat_id"]): self._row_to_user(row, profile_cache) for row in rows}
+        return [by_id[cid] for cid in chat_ids if cid in by_id]
+
+    def save_batch_progress(self, updates: Sequence[tuple[int, float, dict]]) -> None:
+        if not updates:
+            return
+        now = time.time()
+        self.db.executemany(
+            "UPDATE users SET last_batch=?, followups=?, updated_at=? WHERE chat_id=?",
+            [
+                (last_batch, json.dumps(followups, ensure_ascii=False, separators=(",", ":")), now, chat_id)
+                for chat_id, last_batch, followups in updates
+            ],
+        )
 
     def active_ids(self, batch: float | None = None) -> list[int]:
         rows = self.db.execute(
@@ -302,7 +375,16 @@ class SQLiteStorage:
             )
 
     def enqueue(
-        self, chat_id: int, notice: str, kind: str, payload: dict, due: float = 0, board: int | None = None
+        self,
+        chat_id: int,
+        notice: str,
+        kind: str,
+        payload: dict,
+        due: float = 0,
+        board: int | None = None,
+        *,
+        payload_json: str | None = None,
+        next_send: float | None = None,
     ) -> bool:
         row = self.db.execute(
             """INSERT INTO deliveries(chat_id,notice,kind,board)
@@ -311,10 +393,17 @@ class SQLiteStorage:
         )
         if not row.rowcount:
             return False
-        self.db.execute(
-            "INSERT INTO outbox(delivery_id,payload,due) SELECT ?,?,max(?,next_send) FROM users WHERE chat_id=?",
-            (row.lastrowid, json.dumps(payload, ensure_ascii=False), due, chat_id),
-        )
+        encoded = payload_json if payload_json is not None else json.dumps(payload, ensure_ascii=False)
+        if next_send is not None:
+            self.db.execute(
+                "INSERT INTO outbox(delivery_id,payload,due) VALUES(?,?,?)",
+                (row.lastrowid, encoded, max(due, next_send)),
+            )
+        else:
+            self.db.execute(
+                "INSERT INTO outbox(delivery_id,payload,due) SELECT ?,?,max(?,next_send) FROM users WHERE chat_id=?",
+                (row.lastrowid, encoded, due, chat_id),
+            )
         return True
 
     def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None:
@@ -341,6 +430,56 @@ class SQLiteStorage:
         """).fetchone()
         return Pending(row[0], row[1], json.loads(row[2]), row[3], row[4]) if row else None
 
+    def next_messages(self, limit: int = 50, *, ready_before: float | None = None) -> list[Pending]:
+        if limit <= 0:
+            return []
+        if ready_before is None:
+            rows = self.db.execute(
+                """
+                SELECT d.id,d.chat_id,o.payload,o.attempts,o.due
+                FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
+                WHERE u.status='active' OR (u.status='paused' AND d.kind='reply')
+                ORDER BY o.due,o.delivery_id LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                """
+                SELECT d.id,d.chat_id,o.payload,o.attempts,o.due
+                FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
+                WHERE o.due <= ? AND (u.status='active' OR (u.status='paused' AND d.kind='reply'))
+                ORDER BY o.due,o.delivery_id LIMIT ?
+                """,
+                (ready_before, limit),
+            ).fetchall()
+        items: list[Pending] = []
+        seen_chats: set[int] = set()
+        for row in rows:
+            cid = int(row[1])
+            if cid in seen_chats:
+                continue
+            seen_chats.add(cid)
+            items.append(Pending(row[0], cid, json.loads(row[2]), row[3], row[4]))
+        if not items:
+            return items
+        placeholders = ",".join("?" for _ in seen_chats)
+        counts = dict(
+            self.db.execute(
+                f"""
+                SELECT chat_id, COUNT(*)
+                FROM deliveries
+                WHERE status='pending' AND chat_id IN ({placeholders})
+                GROUP BY chat_id
+                """,
+                tuple(seen_chats),
+            ).fetchall()
+        )
+        return [
+            Pending(item.id, item.chat_id, item.payload, item.attempts, item.ready, counts.get(item.chat_id, 1) > 1)
+            for item in items
+        ]
+
     def finish(
         self,
         item: Pending,
@@ -349,13 +488,9 @@ class SQLiteStorage:
         *,
         failed: bool = False,
         replacement: dict | None = None,
+        update_remaining_due: bool = True,
     ) -> None:
         self.db.execute("UPDATE users SET next_send=? WHERE chat_id=?", (now + 1, item.chat_id))
-        self.db.execute(
-            """UPDATE outbox SET due=? WHERE due<? AND delivery_id IN
-          (SELECT id FROM deliveries WHERE chat_id=? AND status='pending')""",
-            (now + 1, now + 1, item.chat_id),
-        )
         if retry is not None:
             self.db.execute(
                 """UPDATE outbox SET attempts=attempts+1,due=?,payload=coalesce(?,payload)
@@ -368,6 +503,12 @@ class SQLiteStorage:
                 ("failed" if failed else "sent", None if failed else now, item.id),
             )
             self.db.execute("DELETE FROM outbox WHERE delivery_id=?", (item.id,))
+        if update_remaining_due and item.has_more:
+            self.db.execute(
+                """UPDATE outbox SET due=? WHERE due<? AND delivery_id IN
+              (SELECT id FROM deliveries WHERE chat_id=? AND status='pending')""",
+                (now + 1, now + 1, item.chat_id),
+            )
 
     def stats(self) -> dict[str, int]:
         counts = dict(self.db.execute("SELECT status,count(*) FROM users GROUP BY status"))

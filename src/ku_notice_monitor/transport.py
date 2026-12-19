@@ -18,6 +18,7 @@ class Transport:
         self.api = api
         self.deadline = deadline
         self.next_chat: dict[int, float] = {}
+        self._next_send: float | None = None
         self.counts = {"sent": 0, "failed": 0, "blocked": 0, "updates": 0}
 
     async def send(self, cid: int, payload: dict) -> None:
@@ -28,17 +29,21 @@ class Transport:
 
     async def slot(self, cid: int, ready: float = 0) -> bool:
         now = time.time()
-        at = max(ready, self.db.get("next_send", 0), self.next_chat.get(cid, 0), now)
+        if self._next_send is None:
+            self._next_send = float(self.db.get("next_send", 0))
+        at = max(ready, self._next_send, self.next_chat.get(cid, 0), now)
         if time.monotonic() + (at - now) >= self.deadline:
             return False
         if at > now:
             await asyncio.sleep(at - now)
         return time.monotonic() < self.deadline
 
-    def cooldown(self, cid: int, delay: int = 0) -> None:
+    def cooldown(self, cid: int, delay: int = 0, *, persist: bool = True) -> None:
         now = time.time()
         self.next_chat[cid] = now + 1
-        self.db.put("next_send", now + max(0.04, delay))
+        self._next_send = now + max(0.04, delay)
+        if persist:
+            self.db.put("next_send", self._next_send)
 
     def _deactivate_recipient(self, chat_id: int, error: TelegramDeliveryError) -> None:
         user = self.db.user(chat_id)
@@ -99,46 +104,66 @@ class Transport:
                     self.cooldown(transient.chat_id)
 
     async def drain(self) -> None:
-        while time.monotonic() < self.deadline and time.time() >= self.db.get("retry_after", 0):
-            item = self.db.next_message()
-            if not item or item.ready > time.time() + 1 or not await self.slot(item.chat_id, item.ready):
-                return
-            with self.db.transaction():
-                if item.attempts >= MAX_DELIVERY_ATTEMPTS:
-                    self.db.finish(item, time.time(), failed=True)
-                    self.counts["failed"] += 1
-                    continue
-                try:
-                    await self.send(item.chat_id, item.payload)
-                except TelegramDeliveryError as error:
-                    self.cooldown(item.chat_id)
-                    if error.blocked:
-                        self._deactivate_recipient(item.chat_id, error)
-                        continue
-                    if error.permanent and "message is not modified" in str(error).lower():
-                        self.db.finish(item, time.time())
-                        continue
-                    now = time.time()
-                    retry = now + (error.retry_after or min(3600, 30 * 2 ** min(7, item.attempts)))
-                    if error.retry_after:
-                        self.db.put("retry_after", retry)
-                    if item.attempts + 1 >= MAX_DELIVERY_ATTEMPTS:
-                        self.db.finish(item, now, failed=True)
-                    elif error.permanent and "parse entities" in str(error).lower() and item.payload.get("parse_mode"):
-                        # Persist the plain variant before retrying, even if this run has no time left.
-                        plain = dict(item.payload)
-                        plain.pop("parse_mode")
-                        plain["text"] = html_to_plain_text(plain["text"])
-                        self.db.finish(item, now, now + 1, replacement=plain)
-                        continue
-                    elif error.permanent:
-                        self.db.finish(item, now, failed=True)
-                    else:
-                        self.db.finish(item, now, retry)
-                    self.counts["failed"] += 1
-                    if error.retry_after or error.configuration:
+        retry_after = float(self.db.get("retry_after", 0))
+        self._next_send = float(self.db.get("next_send", 0))
+        dirty_next_send = False
+        try:
+            while time.monotonic() < self.deadline and time.time() >= retry_after:
+                items = self.db.next_messages(limit=64, ready_before=time.time() + 1.001)
+                if not items:
+                    return
+                for item in items:
+                    if time.monotonic() >= self.deadline or time.time() < retry_after:
                         return
-                else:
-                    self.cooldown(item.chat_id)
-                    self.db.finish(item, time.time())
-                    self.counts["sent"] += 1
+                    if item.ready > time.time() + 1 or not await self.slot(item.chat_id, item.ready):
+                        return
+                    with self.db.transaction():
+                        if item.attempts >= MAX_DELIVERY_ATTEMPTS:
+                            self.db.finish(item, time.time(), failed=True)
+                            self.counts["failed"] += 1
+                            continue
+                        try:
+                            await self.send(item.chat_id, item.payload)
+                        except TelegramDeliveryError as error:
+                            self.cooldown(item.chat_id, persist=False)
+                            dirty_next_send = True
+                            if error.blocked:
+                                self._deactivate_recipient(item.chat_id, error)
+                                continue
+                            if error.permanent and "message is not modified" in str(error).lower():
+                                self.db.finish(item, time.time())
+                                continue
+                            now = time.time()
+                            retry = now + (error.retry_after or min(3600, 30 * 2 ** min(7, item.attempts)))
+                            if error.retry_after:
+                                retry_after = retry
+                                self.db.put("retry_after", retry)
+                            if item.attempts + 1 >= MAX_DELIVERY_ATTEMPTS:
+                                self.db.finish(item, now, failed=True)
+                            elif (
+                                error.permanent
+                                and "parse entities" in str(error).lower()
+                                and item.payload.get("parse_mode")
+                            ):
+                                # Persist the plain variant before retrying, even if this run has no time left.
+                                plain = dict(item.payload)
+                                plain.pop("parse_mode")
+                                plain["text"] = html_to_plain_text(plain["text"])
+                                self.db.finish(item, now, now + 1, replacement=plain)
+                                continue
+                            elif error.permanent:
+                                self.db.finish(item, now, failed=True)
+                            else:
+                                self.db.finish(item, now, retry)
+                            self.counts["failed"] += 1
+                            if error.retry_after or error.configuration:
+                                return
+                        else:
+                            self.cooldown(item.chat_id, persist=False)
+                            dirty_next_send = True
+                            self.db.finish(item, time.time())
+                            self.counts["sent"] += 1
+        finally:
+            if dirty_next_send and self._next_send is not None:
+                with self.db.transaction():
+                    self.db.put("next_send", self._next_send)
