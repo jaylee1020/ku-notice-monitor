@@ -724,3 +724,49 @@ def test_collect_wires_feed_state_and_file_content_cache(tmp_path, monkeypatch, 
     detail_calls = [hdrs for url, hdrs in calls if "artclView.do" in url]
     assert rss_calls == [None, {"If-None-Match": '"rss-v1"'}]
     assert detail_calls == [None, {"If-None-Match": '"html-v1"'}]
+
+
+def test_broadcast_spacing_across_commands(db, config):
+    bot = Bot(db, config, {999})
+    for cid in range(1, 31):
+        add(db, cid)
+    for uid in (1, 2):
+        asyncio.run(bot.handle(update(uid, "/broadcast test", 999)))
+    due = [row[0] for row in db.db.execute("SELECT due FROM outbox ORDER BY due")]
+    assert len(due) == 60
+    assert all(b - a >= 0.049 for a, b in zip(due, due[1:], strict=False))
+
+
+def test_ops_incident_once_until_recovery(db, capsys):
+    from ku_notice_monitor.ops import notify, observe
+
+    sent = []
+
+    async def api(method, data):
+        sent.append(data)
+
+    for status in ["failed"] * 5 + ["ok"] + ["partial"] * 3:
+        observe(db, "crawl", status, failed=2)
+        asyncio.run(notify(Transport(db, api, time.monotonic() + 5), {999}))
+    assert len(sent) == 2
+
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["streak"] for e in events] == [1, 2, 3, 4, 5, 0, 1, 2, 3]
+    assert set(events[0]) == {"stage", "at", "status", "streak", "failed"}
+
+
+def test_alert_retry_only_unsent_admins(db):
+    from ku_notice_monitor.ops import notify, observe
+
+    for _ in range(3):
+        observe(db, "delivery", "failed")
+    limited = _error_from_response(429, {"parameters": {"retry_after": 90}})
+    api = AsyncMock(side_effect=[None, limited, None])
+    transport = Transport(db, api, time.monotonic() + 5)
+    asyncio.run(notify(transport, {1, 2}))
+    asyncio.run(notify(transport, {1, 2}))
+    assert api.await_count == 2 and db.get("retry_after") > time.time()
+    db.put("retry_after", 0)
+    asyncio.run(notify(Transport(db, api, time.monotonic() + 5), {1, 2}))
+    assert [call.args[1]["chat_id"] for call in api.await_args_list] == [1, 2, 2]
+    assert not db.get("ops:delivery:pending")
