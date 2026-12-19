@@ -11,6 +11,7 @@ from itertools import batched
 from .analysis_models import NoticeAssessment
 from .bot import Bot
 from .config import load_config
+from .delivery import should_defer_to_digest, user_digest_is_due
 from .feeds import BoardFeedState, enrich_articles_with_body
 from .followups import keyboard_for, notice_ref, record_classification, track_notices
 from .main import (
@@ -18,7 +19,6 @@ from .main import (
     NewArticleFloodError,
     _collect_feeds,
     _detail_refresh_is_due,
-    _digest_is_due,
     _new_stats,
     _queue_followups,
     _select_detail_refresh_articles,
@@ -33,7 +33,7 @@ from .personalization import build_notice_match_text, personalize
 from .state import enqueue_digest, filter_new_articles, get_pending_digest, mark_as_seen, prune_crawl, seed_new_boards
 from .storage import Storage, User, open_storage
 from .transport import Transport
-from .util import KST, next_unmuted_timestamp, now_kst
+from .util import KST, next_unmuted_timestamp, now_kst, to_kst
 
 
 class StorageFeedStateStore:
@@ -166,7 +166,7 @@ def queue_for_user(
     payload_json_cache: dict[tuple[str, str | None], str] | None = None,
     persist: bool = True,
 ) -> None:
-    now = now or now_kst()
+    now = to_kst(now) if now else now_kst()
     mute_due = next_unmuted_timestamp(now, user.quiet_start, user.quiet_end)
     settings = config["notifications"]
     state = user.followups
@@ -208,7 +208,7 @@ def queue_for_user(
     for match in relevant:
         ref = notice_ref(match.article.key)
         record = state["tracked_notices"].get(ref)
-        if match.delivery == "digest":
+        if should_defer_to_digest(user, match):
             # Avoid replicating long article bodies per subscriber.
             enqueue_digest([ClassifiedNotice.from_dict(record["notice"]) if record else match], state)
             continue
@@ -247,7 +247,7 @@ def queue_for_user(
                 payload_json=encoded,
             )
     # Keep boards separate so an unsubscribe can cancel only that board's queued summary.
-    if _digest_is_due(config, now, state) and state.get("last_digest_enqueued_date") != today:
+    if user_digest_is_due(user, config, now, state):
         groups: dict[int, list[ClassifiedNotice]] = {}
         for pending in get_pending_digest(state):
             groups.setdefault(pending.article.board_id, []).append(pending)
