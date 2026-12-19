@@ -423,8 +423,9 @@ def test_blocked_403_and_deleted_chats_auto_deactivate(db, config, monkeypatch):
     assert db.user(61).status == "active"
 
 
-def test_schema_migration_v1_to_v2():
-    conn = sqlite3.connect(":memory:")
+def test_schema_migration_v1_to_v3(tmp_path):
+    path = tmp_path / "v1.sqlite"
+    conn = sqlite3.connect(path)
     try:
         conn.executescript(
             """
@@ -455,6 +456,29 @@ def test_schema_migration_v1_to_v2():
             "INSERT INTO users VALUES (1,'active','',?,'[234]','[]',0,'{}',1.0,0,1.0,1.0,0)",
             (empty_profile_snapshot().model_dump_json(),),
         )
+        conn.executescript("""
+            INSERT INTO users SELECT 2,'paused','sample',profile,'[234,235]','["grant"]',1,'{}',2,3,4,5,6
+                FROM users WHERE chat_id=1;
+            INSERT INTO notices VALUES ('234:1:h',234,'url','title','h','{}');
+            INSERT INTO deliveries VALUES (11,1,'234:1:h','notice:0',234,'pending',NULL);
+            INSERT INTO deliveries VALUES (12,2,'234:1:h','notice:0',234,'sent',123);
+            INSERT INTO outbox VALUES (11,'{"text":"sample"}',123,2);
+            INSERT INTO checkpoint VALUES ('offset','42');
+            INSERT INTO runs VALUES (10,'{"sent":1}');
+        """)
+        tables = ("users", "notices", "deliveries", "outbox", "checkpoint", "runs")
+        before = {t: conn.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchall() for t in tables}
+        for _ in range(2):
+            conn.close()
+            conn = sqlite3.connect(path)
+            store = SQLiteStorage(conn)
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+            for table, rows in before.items():
+                after = conn.execute(f"SELECT * FROM {table} ORDER BY rowid")
+                assert [tuple(row[:len(rows[0])]) for row in after] == rows
+            assert store.user(2).boards == {234, 235}
         store = SQLiteStorage(conn)
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         user = store.user(1)
@@ -462,3 +486,50 @@ def test_schema_migration_v1_to_v2():
         assert user.quiet_start is None and user.quiet_end is None
     finally:
         conn.close()
+
+
+def test_concurrent_drains_send_once_and_defer_at_dispatch(db):
+    from ku_notice_monitor.transport import Transport
+
+    sent = []
+
+    async def send(method, payload):
+        await asyncio.sleep(0)
+        sent.append(payload["chat_id"])
+
+    async def run():
+        await asyncio.gather(*(Transport(db, send, time.monotonic() + 3).drain() for _ in range(2)))
+
+    with db.transaction():
+        db.save(User(chat_id=1, boards={234}))
+        db.save(User(chat_id=2, boards={234}, quiet_start=23, quiet_end=7))
+        for cid in (1, 2):
+            db.enqueue(cid, "a", "notice:0", {"text": "a"})
+    night = datetime.fromtimestamp(time.time(), KST).replace(hour=23, minute=30)
+    with patch("ku_notice_monitor.transport.now_kst", return_value=night):
+        asyncio.run(run())
+    assert sent == [1]
+    assert db.next_message().ready == next_unmuted_timestamp(night, 23, 7)
+    assert db.stats()["pending"] == 1
+
+
+def test_mute_change_preserves_retry_and_reminder(db):
+    with db.transaction():
+        db.save(User(chat_id=1, boards={234}))
+        db.enqueue(1, "a", "notice:0", {})
+        db.finish(db.next_message(), 10, retry=100)
+        db.enqueue(1, "b", "reminder:1", {}, due=150)
+        db.reschedule_quiet(1, 20, 300)
+        db.reschedule_quiet(1, 21, 200)
+        assert db.next_message().ready == 200
+        db.reschedule_quiet(1, 22, 0)
+        assert [r[0] for r in db.db.execute("SELECT due FROM outbox ORDER BY due")] == [100, 150]
+
+
+def test_ambiguous_and_transient_errors_do_not_deactivate():
+    from ku_notice_monitor.notifier import _error_from_response
+
+    assert not _error_from_response(403, {}).blocked
+    assert not _error_from_response(400, {"description": "not enough rights"}).blocked
+    for status in (429, 503):
+        assert not _error_from_response(status, {"error_code": 403, "description": "bot was blocked"}).blocked

@@ -74,3 +74,11 @@ def test_storage_schema_v3_indexes_created():
         assert {"delivery_state", "ready", "users_active_batch", "notices_board", "deliveries_sent_at"} <= indexes
     finally:
         conn.close()
+
+
+def test_load_refuses_existing_file(tmp_path):
+    path = tmp_path / "existing.sqlite"
+    path.write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        run_load_test(db_path=path)
+    assert path.read_bytes() == b"existing"

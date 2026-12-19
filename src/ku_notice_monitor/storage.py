@@ -1,5 +1,6 @@
 """Service persistence. The caller owns transaction boundaries and the single writer lease."""
 
+import asyncio
 import fcntl
 import json
 import os
@@ -41,9 +42,13 @@ class Pending:
     attempts: int
     ready: float
     has_more: bool = True
+    quiet_start: int | None = None
+    quiet_end: int | None = None
 
 
 class Storage(Protocol):
+    drain_lock: asyncio.Lock
+
     def transaction(self) -> AbstractContextManager: ...
     def get(self, key: str, default: Any = None) -> Any: ...
     def put(self, key: str, value: Any) -> None: ...
@@ -69,7 +74,7 @@ class Storage(Protocol):
         board: int | None = None,
         *,
         payload_json: str | None = None,
-        next_send: float | None = None,
+        quiet_until: float = 0,
     ) -> bool: ...
     def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None: ...
     def cancel_reminders(self, chat_id: int, ref: str) -> None: ...
@@ -94,12 +99,26 @@ SCHEMA_VERSION = 3
 
 
 def migrate(db: sqlite3.Connection) -> None:
+    # Serialize version inspection and DDL. executescript would commit the lock early.
+    if db.in_transaction:
+        _migrate_locked(db)
+    else:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _migrate_locked(db)
+
+
+def _migrate_locked(db: sqlite3.Connection) -> None:
+    def apply(script: str) -> None:
+        for statement in script.split(";"):
+            if statement.strip():
+                db.execute(statement)
+
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if not 0 <= version <= SCHEMA_VERSION:
         raise ValueError("지원하지 않는 DB 버전입니다.")
     if version == 0:
-        db.executescript("""
-        BEGIN IMMEDIATE;
+        apply("""
         CREATE TABLE users (
           chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK(status IN ('active','paused','blocked')),
           profile_text TEXT NOT NULL, profile TEXT NOT NULL, boards TEXT NOT NULL, keywords TEXT NOT NULL,
@@ -120,27 +139,25 @@ def migrate(db: sqlite3.Connection) -> None:
         CREATE TABLE checkpoint (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE runs (at REAL NOT NULL, counts TEXT NOT NULL);
         PRAGMA user_version=1;
-        COMMIT;
         """)
         version = 1
     if version == 1:
-        db.executescript("""
-        BEGIN IMMEDIATE;
+        apply("""
         ALTER TABLE users ADD COLUMN quiet_start INTEGER;
         ALTER TABLE users ADD COLUMN quiet_end INTEGER;
         PRAGMA user_version=2;
-        COMMIT;
         """)
         version = 2
     if version == 2:
-        db.executescript("""
-        BEGIN IMMEDIATE;
+        apply("""
         CREATE INDEX IF NOT EXISTS users_active_batch ON users(status, consent_at, last_batch);
         CREATE INDEX IF NOT EXISTS notices_board ON notices(board);
         CREATE INDEX IF NOT EXISTS deliveries_sent_at ON deliveries(status, sent_at);
         PRAGMA user_version=3;
-        COMMIT;
         """)
+    # Also support databases created by the initial v3 load-test build.
+    if "original_due" not in {row[1] for row in db.execute("PRAGMA table_info(outbox)")}:
+        db.execute("ALTER TABLE outbox ADD COLUMN original_due REAL")
 
 
 @contextmanager
@@ -162,6 +179,7 @@ def open_storage() -> Iterator["SQLiteStorage"]:
 class SQLiteStorage:
     def __init__(self, db: sqlite3.Connection, *, cache_dir: Path | None = None):
         self.db = db
+        self.drain_lock = asyncio.Lock()
         self.cache_dir = cache_dir
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout=5000")
@@ -362,31 +380,17 @@ class SQLiteStorage:
         return results
 
     def reschedule_quiet(self, chat_id: int, now: float, unmute_at: float) -> None:
-        if unmute_at > now:
-            self.db.execute(
-                """
-                UPDATE outbox
-                SET due = max(due, ?)
-                WHERE delivery_id IN (
-                    SELECT id FROM deliveries
-                    WHERE chat_id=? AND status='pending' AND kind != 'reply'
-                )
-                """,
-                (unmute_at, chat_id),
+        # Keep retry backoff and scheduled reminders independent of the mute window.
+        self.db.execute(
+            """
+            UPDATE outbox SET original_due=coalesce(original_due,due),
+                due=max(coalesce(original_due,due),?,(SELECT next_send FROM users WHERE chat_id=?))
+            WHERE delivery_id IN (
+                SELECT id FROM deliveries WHERE chat_id=? AND status='pending' AND kind!='reply'
             )
-        else:
-            self.db.execute(
-                """
-                UPDATE outbox
-                SET due = ?
-                WHERE due > ? AND delivery_id IN (
-                    SELECT id FROM deliveries
-                    WHERE chat_id=? AND status='pending'
-                      AND (kind LIKE 'notice:%' OR kind LIKE 'digest:%' OR kind = 'broadcast')
-                )
-                """,
-                (now, now, chat_id),
-            )
+            """,
+            (max(now, unmute_at), chat_id, chat_id),
+        )
 
     def enqueue(
         self,
@@ -398,7 +402,7 @@ class SQLiteStorage:
         board: int | None = None,
         *,
         payload_json: str | None = None,
-        next_send: float | None = None,
+        quiet_until: float = 0,
     ) -> bool:
         row = self.db.execute(
             """INSERT INTO deliveries(chat_id,notice,kind,board)
@@ -408,16 +412,11 @@ class SQLiteStorage:
         if not row.rowcount:
             return False
         encoded = payload_json if payload_json is not None else json.dumps(payload, ensure_ascii=False)
-        if next_send is not None:
-            self.db.execute(
-                "INSERT INTO outbox(delivery_id,payload,due) VALUES(?,?,?)",
-                (row.lastrowid, encoded, max(due, next_send)),
-            )
-        else:
-            self.db.execute(
-                "INSERT INTO outbox(delivery_id,payload,due) SELECT ?,?,max(?,next_send) FROM users WHERE chat_id=?",
-                (row.lastrowid, encoded, due, chat_id),
-            )
+        self.db.execute(
+            """INSERT INTO outbox(delivery_id,payload,due,original_due)
+            SELECT ?,?,max(?,?,next_send),? FROM users WHERE chat_id=?""",
+            (row.lastrowid, encoded, due, quiet_until, due, chat_id),
+        )
         return True
 
     def imported(self, chat_id: int, notice: str, kind: str, sent: float) -> None:
@@ -450,7 +449,8 @@ class SQLiteStorage:
         if ready_before is None:
             rows = self.db.execute(
                 """
-                SELECT d.id,d.chat_id,o.payload,o.attempts,o.due
+                SELECT d.id,d.chat_id,o.payload,o.attempts,o.due,CASE WHEN d.kind!='reply' THEN u.quiet_start END,
+                       u.quiet_end
                 FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
                 WHERE u.status='active' OR (u.status='paused' AND d.kind='reply')
                 ORDER BY o.due,o.delivery_id LIMIT ?
@@ -460,7 +460,8 @@ class SQLiteStorage:
         else:
             rows = self.db.execute(
                 """
-                SELECT d.id,d.chat_id,o.payload,o.attempts,o.due
+                SELECT d.id,d.chat_id,o.payload,o.attempts,o.due,CASE WHEN d.kind!='reply' THEN u.quiet_start END,
+                       u.quiet_end
                 FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
                 WHERE o.due <= ? AND (u.status='active' OR (u.status='paused' AND d.kind='reply'))
                 ORDER BY o.due,o.delivery_id LIMIT ?
@@ -474,7 +475,7 @@ class SQLiteStorage:
             if cid in seen_chats:
                 continue
             seen_chats.add(cid)
-            items.append(Pending(row[0], cid, json.loads(row[2]), row[3], row[4]))
+            items.append(Pending(row[0], cid, json.loads(row[2]), row[3], row[4], True, row[5], row[6]))
         if not items:
             return items
         placeholders = ",".join("?" for _ in seen_chats)
@@ -490,7 +491,16 @@ class SQLiteStorage:
             ).fetchall()
         )
         return [
-            Pending(item.id, item.chat_id, item.payload, item.attempts, item.ready, counts.get(item.chat_id, 1) > 1)
+            Pending(
+                item.id,
+                item.chat_id,
+                item.payload,
+                item.attempts,
+                item.ready,
+                counts.get(item.chat_id, 1) > 1,
+                item.quiet_start,
+                item.quiet_end,
+            )
             for item in items
         ]
 
@@ -507,7 +517,7 @@ class SQLiteStorage:
         self.db.execute("UPDATE users SET next_send=? WHERE chat_id=?", (now + 1, item.chat_id))
         if retry is not None:
             self.db.execute(
-                """UPDATE outbox SET attempts=attempts+1,due=?,payload=coalesce(?,payload)
+                """UPDATE outbox SET attempts=attempts+1,original_due=NULL,due=?,payload=coalesce(?,payload)
                 WHERE delivery_id=?""",
                 (max(now + 1, retry), json.dumps(replacement) if replacement else None, item.id),
             )

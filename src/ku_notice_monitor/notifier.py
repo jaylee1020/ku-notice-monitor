@@ -24,7 +24,6 @@ _RECIPIENT_ERRORS = (
     "user is deactivated",
     "bot was blocked",
     "bot was kicked",
-    "not enough rights",
     "user not found",
     "user_id_invalid",
     "peer_id_invalid",
@@ -69,7 +68,7 @@ class TelegramDeliveryError(RuntimeError):
         self.configuration = configuration
         self.retry_after = retry_after
         self.code = code
-        self.blocked = blocked or code == 403
+        self.blocked = blocked
         self.deactivation_reason = deactivation_reason or ("blocked" if self.blocked else None)
 
 
@@ -644,7 +643,7 @@ def html_to_plain_text(text: str) -> str:
 
 def _error_from_response(status: int, payload: dict) -> TelegramDeliveryError:
     description = str(payload.get("description") or f"HTTP {status}")
-    code = int(payload.get("error_code") or status)
+    code = status if status == 429 or status >= 500 else int(payload.get("error_code") or status)
     parameters = payload.get("parameters") or {}
     if code == 429:
         retry_after = parameters.get("retry_after")
@@ -654,7 +653,7 @@ def _error_from_response(status: int, payload: dict) -> TelegramDeliveryError:
             retry_after=int(retry_after) if isinstance(retry_after, int) else 1,
         )
     lowered = description.lower()
-    blocked = code == 403 or (code == 400 and any(hint in lowered for hint in _RECIPIENT_ERRORS))
+    blocked = code in {400, 403} and any(hint in lowered for hint in _RECIPIENT_ERRORS)
     reason: str | None = None
     if blocked:
         reason = "deleted_chat" if any(hint in lowered for hint in _DELETED_CHAT_HINTS) else "blocked"

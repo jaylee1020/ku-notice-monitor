@@ -372,6 +372,7 @@ def run_load_test(
         temp_dir = tempfile.TemporaryDirectory(prefix="ku-loadtest-")
         db_path = Path(temp_dir.name) / "loadtest.sqlite3"
 
+    db_path.touch(exist_ok=False)  # Never seed or drain an existing service database.
     conn = sqlite3.connect(db_path)
     try:
         db = SQLiteStorage(conn)

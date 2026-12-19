@@ -129,6 +129,7 @@ async def shared_facts(
             _inflight_analyses.pop(ver, None)
             if not fut.done():
                 fut.set_exception(exc)
+                fut.exception()  # The owner also propagates errors when there are no waiters.
         raise
     finally:
         for ver, fut in claimed.items():
@@ -137,7 +138,7 @@ async def shared_facts(
                 fut.set_result(None)
 
     for article, fut in waiting:
-        assessment = await fut
+        assessment = await asyncio.shield(fut)
         if assessment is not None:
             facts[article.key] = assessment
     return facts
@@ -241,7 +242,7 @@ def queue_for_user(
                 notice_ver,
                 f"notice:{i}",
                 payload,
-                due=mute_due,
+                quiet_until=mute_due,
                 board=match.article.board_id,
                 payload_json=encoded,
             )
@@ -258,7 +259,7 @@ def queue_for_user(
                     f"digest:{board}:{today}",
                     "digest:" + str(i),
                     html_payload(part),
-                    due=mute_due,
+                    quiet_until=mute_due,
                     board=board,
                 )
         state["pending_digest"] = []
@@ -283,9 +284,11 @@ def enqueue_followup(db: Storage, user: User, item: dict, due: float = 0) -> Non
         if prefix == "reminder" and ref:
             record = user.followups.get("tracked_notices", {}).get(ref, {})
             board = record.get("notice", {}).get("article", {}).get("board_id")
-            db.enqueue(user.chat_id, ref, "reminder:" + item["id"], payload, effective_due, board=board)
+            db.enqueue(
+                user.chat_id, ref, "reminder:" + item["id"], payload, due, board=board, quiet_until=effective_due
+            )
             return
-    db.enqueue(user.chat_id, item["id"], item["kind"], payload, effective_due)
+    db.enqueue(user.chat_id, item["id"], item["kind"], payload, due, quiet_until=effective_due)
 
 
 async def collect(db: Storage, config: dict, interval: int) -> None:
@@ -365,6 +368,8 @@ async def collect(db: Storage, config: dict, interval: int) -> None:
 async def distribute(db: Storage, config: dict) -> None:
     """Resume interrupted fan-out without storing a recipient list outside users."""
     batch = db.get("batch")
+    if not batch:
+        return
     changed = [Article.from_dict(item) for item in batch["articles"]]
     facts = {a.key: NoticeAssessment.model_validate(cached) for a in changed if (cached := db.analysis(version(a)))}
     fallback = {a.key: keyword_fallback(a, {}) for a in changed if a.key not in facts}
@@ -379,6 +384,8 @@ async def distribute(db: Storage, config: dict) -> None:
             users = db.users_batch(group)
             progress: list[tuple[int, float, dict]] = []
             for user in users:
+                if user.status != "active" or user.last_batch >= batch_at or user.consent_at > batch_at:
+                    continue
                 user.last_batch = batch_at
                 queue_for_user(
                     db,
@@ -398,7 +405,9 @@ async def distribute(db: Storage, config: dict) -> None:
             db.save_batch_progress(progress)
         await asyncio.sleep(0)
     with db.transaction():
-        db.put("batch", None)
+        current = db.get("batch")
+        if current and current["at"] == batch_at:
+            db.put("batch", None)
 
 
 async def run_service() -> None:

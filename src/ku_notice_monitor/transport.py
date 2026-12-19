@@ -9,7 +9,7 @@ from .bot import Bot
 from .notifier import TelegramDeliveryError, html_to_plain_text
 from .state import MAX_DELIVERY_ATTEMPTS
 from .storage import Storage
-from .util import now_kst
+from .util import next_unmuted_timestamp, now_kst
 
 
 class Transport:
@@ -104,6 +104,10 @@ class Transport:
                     self.cooldown(transient.chat_id)
 
     async def drain(self) -> None:
+        async with self.db.drain_lock:
+            await self._drain_locked()
+
+    async def _drain_locked(self) -> None:
         retry_after = float(self.db.get("retry_after", 0))
         self._next_send = float(self.db.get("next_send", 0))
         dirty_next_send = False
@@ -118,6 +122,12 @@ class Transport:
                     if item.ready > time.time() + 1 or not await self.slot(item.chat_id, item.ready):
                         return
                     with self.db.transaction():
+                        if item.quiet_start is not None:
+                            local_time = now_kst()
+                            until = next_unmuted_timestamp(local_time, item.quiet_start, item.quiet_end)
+                            if until:
+                                self.db.reschedule_quiet(item.chat_id, local_time.timestamp(), until)
+                                continue
                         if item.attempts >= MAX_DELIVERY_ATTEMPTS:
                             self.db.finish(item, time.time(), failed=True)
                             self.counts["failed"] += 1
