@@ -26,11 +26,12 @@ async def migrate_state(path: Path, db: Storage, config: dict) -> bool:
     if cid <= 0:
         raise ValueError("개인 대화 ID가 필요합니다.")
     profile = await resolve_profile_snapshot(config)
+    legacy_ids = {234, 235, 237, 238, 240, 247, 775, 4083}
     user = User(
         chat_id=cid,
         profile_text=config["profile_text"],
         profile=profile,
-        boards={feed["id"] for feed in config["feeds"].values() if feed["enabled"]},
+        boards={feed["id"] for feed in config["feeds"].values() if feed["enabled"] and feed["id"] in legacy_ids},
         followups={
             k: state[k]
             for k in (

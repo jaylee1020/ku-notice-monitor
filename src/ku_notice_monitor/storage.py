@@ -93,9 +93,11 @@ class Storage(Protocol):
     def stats(self) -> dict[str, int]: ...
     def admin_summary(self, *, now: float | None = None) -> dict[str, Any]: ...
     def record_run(self, counts: dict[str, int]) -> None: ...
+    def is_update_processed(self, update_id: int) -> bool: ...
+    def mark_update_processed(self, update_id: int, now: float | None = None) -> bool: ...
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -155,9 +157,18 @@ def _migrate_locked(db: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS deliveries_sent_at ON deliveries(status, sent_at);
         PRAGMA user_version=3;
         """)
-    # Also support databases created by the initial v3 load-test build.
-    if "original_due" not in {row[1] for row in db.execute("PRAGMA table_info(outbox)")}:
-        db.execute("ALTER TABLE outbox ADD COLUMN original_due REAL")
+        version = 3
+    if version == 3:
+        if "original_due" not in {row[1] for row in db.execute("PRAGMA table_info(outbox)")}:
+            db.execute("ALTER TABLE outbox ADD COLUMN original_due REAL")
+        apply("""
+        CREATE TABLE IF NOT EXISTS processed_updates (
+          update_id INTEGER PRIMARY KEY,
+          processed_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS processed_updates_at ON processed_updates(processed_at);
+        PRAGMA user_version=4;
+        """)
 
 
 @contextmanager
@@ -610,3 +621,19 @@ class SQLiteStorage:
         now = time.time()
         self.db.execute("DELETE FROM runs WHERE at < ?", (now - 30 * 86400,))
         self.db.execute("INSERT INTO runs VALUES(?,?)", (now, json.dumps(counts)))
+
+    def is_update_processed(self, update_id: int) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM processed_updates WHERE update_id=?",
+            (update_id,),
+        ).fetchone()
+        return row is not None
+
+    def mark_update_processed(self, update_id: int, now: float | None = None) -> bool:
+        ts = time.time() if now is None else now
+        self.db.execute("DELETE FROM processed_updates WHERE processed_at < ?", (ts - 7 * 86400,))
+        cursor = self.db.execute(
+            "INSERT INTO processed_updates(update_id, processed_at) VALUES(?, ?) ON CONFLICT DO NOTHING",
+            (update_id, ts),
+        )
+        return bool(cursor.rowcount)
