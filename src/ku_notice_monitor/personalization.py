@@ -4,6 +4,7 @@ from typing import Literal
 
 from .analysis_models import AudienceFit, InterestFit, NoticeAssessment
 from .classification import classify_assessment
+from .decision import Attributes, conflicts
 from .eligibility import apply_profile_eligibility
 from .matcher import keyword_fallback
 from .models import Article, ClassifiedNotice
@@ -26,7 +27,9 @@ def personalize(
     match_text: str | None = None,
     result_cache: dict[tuple[str, bool, bool], ClassifiedNotice] | None = None,
 ) -> ClassifiedNotice:
-    source: Literal["openai", "rules"] = "openai" if facts else "rules"
+    source: Literal["openai", "rules", "gemini"] = "openai" if facts else "rules"
+    if isinstance(facts, Attributes):
+        source = "gemini"
     shared = facts or fallback or keyword_fallback(article, {})
     hit = False
     excluded = False
@@ -46,6 +49,8 @@ def personalize(
                 for p in user.profile.preferences
                 if p.kind == PreferenceKind.EXCLUDE and p.statement.strip()
             )
+    if isinstance(shared, Attributes) and conflicts(user, shared):
+        hit = False
     if result_cache is not None and not shared.eligibility_paths:
         cache_key = (article.key, hit, excluded)
         cached = result_cache.get(cache_key)

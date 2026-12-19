@@ -8,6 +8,7 @@ from datetime import datetime
 from functools import partial
 from itertools import batched
 
+from . import decision
 from .analysis_models import NoticeAssessment
 from .bot import Bot
 from .config import load_config
@@ -83,10 +84,10 @@ async def shared_facts(
     loop = asyncio.get_running_loop()
 
     for article in articles:
-        ver = version(article)
+        ver = version(article) + decision.namespace()
         cached = db.analysis(ver)
         if cached:
-            facts[article.key] = NoticeAssessment.model_validate(cached)
+            facts[article.key] = restore(cached)
             continue
         inflight = _inflight_analyses.get(ver)
         if inflight is not None:
@@ -99,21 +100,23 @@ async def shared_facts(
 
     public_config = {k: config[k] for k in ("ai", "settings")}
     public_config["shared_analysis"] = True
-    analyze_kwargs: dict[str, object] = {}
-    if content_cache is not None:
-        analyze_kwargs["content_cache"] = content_cache
-    if rate_limiter is not None:
-        analyze_kwargs["rate_limiter"] = rate_limiter
-    if robots_checker is not None:
-        analyze_kwargs["robots_checker"] = robots_checker
+    if decision.enabled():
+        public_config["usage_db"] = db
     size = config["ai"]["max_concurrency"]
     try:
         for start in range(0, len(missing), size):
             group = missing[start : start + size]
-            results = await analyze_with_openai(group, public_config, **analyze_kwargs)  # type: ignore[arg-type]
+            engine: decision.Engine = decision.gemini if decision.enabled() else analyze_with_openai
+            results = await engine(
+                group,
+                public_config,
+                content_cache=content_cache,
+                rate_limiter=rate_limiter,
+                robots_checker=robots_checker,
+            )
             with db.transaction():
                 for article in group:
-                    ver = version(article)
+                    ver = version(article) + decision.namespace()
                     outcome = results.get(article.key)
                     assessment: NoticeAssessment | None = None
                     if outcome:
@@ -135,7 +138,7 @@ async def shared_facts(
         observe(db, "ai", "failed", requested=len(missing))
         raise
     else:
-        if missing and openai_configured():
+        if missing and (decision.enabled() or openai_configured()):
             failed = sum(article.key not in facts for article in missing)
             observe(db, "ai", "partial" if failed else "ok", requested=len(missing), failed=failed)
     finally:
@@ -171,6 +174,7 @@ def queue_for_user(
     personalize_cache: dict[tuple[str, bool, bool], ClassifiedNotice] | None = None,
     urgent_parts_cache: dict[tuple[str, str, str, tuple[str, ...]], list[str]] | None = None,
     payload_json_cache: dict[tuple[str, str | None], str] | None = None,
+    verdicts: dict[str, decision.Verdict] | None = None,
     persist: bool = True,
 ) -> None:
     now = now or now_kst()
@@ -202,6 +206,8 @@ def queue_for_user(
         for a in articles
         if a.board_id in user.boards
     ]
+    if verdicts:
+        matches = [verdicts[m.article.key].apply(m) if m.article.key in verdicts else m for m in matches]
     record_classification(
         state,
         now,
@@ -390,13 +396,72 @@ async def collect(db: Storage, config: dict, interval: int) -> None:
     await distribute(db, config)
 
 
+def restore(raw: dict) -> NoticeAssessment:
+    return decision.Attributes.model_validate(raw) if "targets" in raw else NoticeAssessment.model_validate(raw)
+
+
+async def personal_batch(
+    db: Storage, group: tuple[int, ...], articles: list[Article], facts: dict[str, NoticeAssessment], batch_at: float
+) -> dict[int, tuple[User, dict[str, decision.Verdict]]]:
+    results: dict[int, tuple[User, dict[str, decision.Verdict]]] = {}
+    cap = max(0, int(os.getenv("DECISION_DAILY_LIMIT", "10")))
+    size = max(1, min(10, int(os.getenv("DECISION_GROUP_SIZE", "10"))))
+    for a in articles:
+        f = facts.get(a.key)
+        if not isinstance(f, decision.Attributes):
+            continue
+        ids = [u.chat_id for u in db.users_batch(group) if decision.candidate(u, a, f)]
+        for chunk in batched(ids, size):
+            users = []
+            today = now_kst().date().isoformat()
+            with db.transaction():
+                for u in db.users_batch(chunk):
+                    if (
+                        u.status != "active"
+                        or u.last_batch >= batch_at
+                        or u.consent_at > batch_at
+                        or not decision.candidate(u, a, f)
+                    ):
+                        continue
+                    quota = u.followups.get("decision_quota", {})
+                    count = quota.get("count", 0) if quota.get("day") == today else 0
+                    if count >= cap:
+                        continue
+                    u.followups["decision_quota"] = {"day": today, "count": count + 1}
+                    users.append(u)
+                db.save_batch_progress([(u.chat_id, u.last_batch, u.followups) for u in users])
+            if not users:
+                continue
+            try:
+                answers = await decision.judge(db, users, a, f)
+            except decision.ERRORS:
+                continue
+            for u in users:
+                if u.chat_id in answers:
+                    original, verdicts = results.setdefault(u.chat_id, (u, {}))
+                    if same_profile(original, u):
+                        verdicts[a.key] = answers[u.chat_id]
+    return results
+
+
+def same_profile(a: User, b: User) -> bool:
+    return (
+        a.consent_at == b.consent_at
+        and a.profile_text == b.profile_text
+        and a.profile == b.profile
+        and a.keywords == b.keywords
+        and a.boards == b.boards
+        and a.followups.get("google_consent") == b.followups.get("google_consent")
+    )
+
+
 async def distribute(db: Storage, config: dict) -> None:
     """Resume interrupted fan-out without storing a recipient list outside users."""
     batch = db.get("batch")
     if not batch:
         return
     changed = [Article.from_dict(item) for item in batch["articles"]]
-    facts = {a.key: NoticeAssessment.model_validate(cached) for a in changed if (cached := db.analysis(version(a)))}
+    facts = {a.key: restore(cached) for a in changed if (cached := db.analysis(version(a) + decision.namespace()))}
     fallback = {a.key: keyword_fallback(a, {}) for a in changed if a.key not in facts}
     match_texts = {a.key: build_notice_match_text(a, facts.get(a.key) or fallback[a.key]) for a in changed}
     personalize_cache: dict[tuple[str, bool, bool], ClassifiedNotice] = {}
@@ -405,12 +470,16 @@ async def distribute(db: Storage, config: dict) -> None:
     now = now_kst()
     batch_at = batch["at"]
     for group in batched(db.active_ids(batch_at), 50):
+        decisions: dict[int, tuple[User, dict[str, decision.Verdict]]] = {}
+        if decision.enabled():
+            decisions = await personal_batch(db, group, changed, facts, batch_at)
         with db.transaction():
             users = db.users_batch(group)
             progress: list[tuple[int, float, dict]] = []
             for user in users:
                 if user.status != "active" or user.last_batch >= batch_at or user.consent_at > batch_at:
                     continue
+                original, verdicts = decisions.get(user.chat_id, (user, {}))
                 user.last_batch = batch_at
                 queue_for_user(
                     db,
@@ -424,6 +493,7 @@ async def distribute(db: Storage, config: dict) -> None:
                     personalize_cache=personalize_cache,
                     urgent_parts_cache=urgent_parts_cache,
                     payload_json_cache=payload_json_cache,
+                    verdicts=verdicts if same_profile(original, user) else None,
                     persist=False,
                 )
                 progress.append((user.chat_id, batch_at, user.followups))

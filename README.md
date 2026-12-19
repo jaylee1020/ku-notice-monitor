@@ -78,3 +78,14 @@ uv run --no-sync pytest --cov=ku_notice_monitor --cov-branch --cov-report=term-m
 ```
 
 CI는 Python 3.12·3.13에서 분기를 포함한 80% 기준을 적용합니다. [분류 원칙](docs/classification-design.md)과 [서비스 설계](docs/multi-user-design.md)를 참고하세요.
+
+### Telegram 개인화 판단 실험
+
+기본값은 기존 엔진이다. 서비스에서만 `NOTICE_ENGINE=gemini`와 환경변수 `GEMINI_API_KEY`를 함께 설정한다. 무료 운영에는 결제가 연결되지 않은 전용 AI Studio 프로젝트를 쓴다. 무료 등급에서는 입력이 제품 개선에 사용될 수 있다. 공개 공지 제목과 본문만 공유 분석하며 첨부는 분석하지 않는다.
+
+- `decision.profile_for(User) → DecisionProfile(major, year, status, interests, sentence)`는 기존 명시적 사실, 키워드·우선 관심사, 프로필 원문을 읽는다. 누락값은 빈 문자열 또는 빈 튜플이다. 예시 신분은 재학, 휴학, 군휴학, 졸업예정이다.
+- 프로필 담당 코드가 Google 묶음 전송 동의를 확인해 `User.followups["google_consent"]`를 true로 제공해야 한다. 이 브랜치는 동의를 등록하지 않는다. 동의가 없으면 개인별 외부 요청을 생략한다. 채팅 ID는 보내지 않는다. 공지 하나에 대한 독립 질문에 각 사람의 프로필을 넣으며 서로 다른 프로필이 한 요청에 포함된다.
+- 결과는 기존 `ClassifiedNotice.summary`와 `reason`으로 제공한다. 요약 실패 시 제목을 쓴다. 수신 이유는 선택형 응답을 한국어 한 줄로 변환한다. 기존 긴급·검토 판단은 보호한다. 프로필 등록, 미리보기, 메시지 화면은 변경하지 않는다.
+- 기본 설정은 `DECISION_THRESHOLD=0.65`, `DECISION_GROUP_SIZE=10`(1~10), `DECISION_DAILY_LIMIT=10`(개인별 후보 수, 한국 날짜), `GEMINI_DAILY_LIMIT=9000`(두 모델 합산, 미국 태평양 날짜), `GEMINI_MONTHLY_USD=10`(무료 요청도 유료 단가로 환산한 월 한도)이다. 0달러로 설정하면 모든 Gemini 요청을 막는다. 실패한 시도도 예약량에서 차감한다. 60초간 180요청, 추정 입력 48,000토큰, 요약 5건으로 제한한다. 초과분은 대기 없이 규칙을 적용한다.
+- 기존 checkpoint에 요청 전 UTF-8 JSON 바이트 수 + 256을 입력 토큰으로 보수적으로 추정하고 요약 출력은 256토큰으로 예약한다. 실제 청구액과 다르며 다른 프로그램의 사용량은 포함하지 않는다. 결제 차단은 Google 프로젝트에서 관리한다.
+- `uv run python -m scripts.compare_decisions --demo`는 모의 예시다. 실제 비교는 키를 환경에 주입한 뒤 `uv run python -m scripts.compare_decisions`로 실행한다. 공개 픽스처 3건과 가상 사용자 3명만 쓰며 운영 DB와 별도의 메모리 한도를 쓴다. 기준선은 로컬 키워드 규칙이다. 분류는 픽스처의 category를 기준으로 채점하고, 개인별 정답이 없는 발송 여부는 추가·제외·유지로 표시한다.
