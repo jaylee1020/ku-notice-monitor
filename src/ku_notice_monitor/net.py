@@ -150,6 +150,11 @@ def allowed_hosts_from_config(config: dict) -> set[str]:
             for feed in config.get("feeds", {}).values()
             if isinstance(feed, dict)
         ),
+        *(
+            feed.get("list_url", "")
+            for feed in config.get("feeds", {}).values()
+            if isinstance(feed, dict)
+        ),
     ):
         hostname = urlsplit(str(url)).hostname
         if hostname:

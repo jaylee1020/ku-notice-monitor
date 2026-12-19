@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 from ku_notice_monitor import service
 from ku_notice_monitor.analysis_models import NoticeAssessment
+from ku_notice_monitor.boards import default_board_ids
 from ku_notice_monitor.config import load_config
 from ku_notice_monitor.matcher import keyword_fallback
 from ku_notice_monitor.models import Article
@@ -266,6 +267,7 @@ def _seed_fake_users(
     *,
     num_users: int,
     board_ids: list[int],
+    core_board_ids: list[int] | None = None,
     seed: int,
     base_time: float,
     blocked_ratio: float,
@@ -274,6 +276,8 @@ def _seed_fake_users(
     paused_ratio: float,
 ) -> tuple[set[int], set[int]]:
     rng = random.Random(seed)
+    core_pool = core_board_ids or board_ids
+    dept_pool = [bid for bid in board_ids if bid not in set(core_pool)] or board_ids
     keyword_pool = ["장학", "취업", "인턴", "교환학생", "근로", "졸업", "수강신청", "현장실습", "도서관"]
     departments = ["컴퓨터공학부", "경영학과", "전자공학부", "경제학과", "기계항공공학부"]
     years = ["1학년", "2학년", "3학년", "4학년"]
@@ -295,8 +299,11 @@ def _seed_fake_users(
 
     with db.transaction():
         for cid in range(1, num_users + 1):
-            k = rng.randint(1, min(4, len(board_ids)))
-            chosen_boards = set(rng.sample(board_ids, k))
+            k_core = rng.randint(min(2, len(core_pool)), min(5, len(core_pool)))
+            chosen_boards = set(rng.sample(core_pool, k_core))
+            k_dept = rng.randint(0, min(2, len(dept_pool)))
+            if k_dept:
+                chosen_boards.update(rng.sample(dept_pool, k_dept))
             if cid % 2 == 0:
                 chosen_boards.add(234)  # Ensure realistic subscription concentration on 학사공지
             kw_count = rng.randint(0, 3)
@@ -360,6 +367,7 @@ def run_load_test(
 
     boards = {item["id"]: name for name, item in config["feeds"].items() if item["enabled"]}
     board_ids = sorted(boards.keys())
+    core_board_ids = sorted(default_board_ids(config["feeds"]))
     articles = _sample_articles(boards)
 
     run_dt = datetime(2026, 12, 19, 10, 0, tzinfo=KST)
@@ -388,6 +396,7 @@ def run_load_test(
             db,
             num_users=num_users,
             board_ids=board_ids,
+            core_board_ids=core_board_ids,
             seed=seed,
             base_time=base_ts,
             blocked_ratio=blocked_ratio,

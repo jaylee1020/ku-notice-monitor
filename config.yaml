@@ -1,47 +1,9 @@
 # 건국대학교 공지 모니터링 에이전트 설정
 
-# === RSS 피드 설정 ===
-feeds:
-  학사공지:
-    id: 234
-    enabled: true
-  장학공지:
-    id: 235
-    enabled: true
-  # 2026-09 점검 결과 글이 0건인 빈 게시판. 취업 공지는 대학일자리플러스(4083)로 옮겨졌다.
-  취창업공지:
-    id: 236
-    enabled: false
-  국제교류:
-    id: 237
-    enabled: true
-  학생생활:
-    id: 238
-    enabled: true
-  입찰공고공지:
-    id: 239
-    enabled: false
-  일반공지:
-    id: 240
-    enabled: true
-  # 교직원(계약직·행정직) 채용 게시판이라 학생 알림 대상이 아니다.
-  채용공지:
-    id: 243
-    enabled: false
-  학사서식공지:
-    id: 247
-    enabled: true
-  대학일자리플러스:
-    id: 4083
-    enabled: true
-    rss_url: "https://kuinc.konkuk.ac.kr/bbs/job/4083/rssList.do"
-  # 학과 공지도 별도로 구독할 수 있다.
-  # 다른 학과라면 학과 홈페이지 공지 글 주소(/bbs/{사이트}/{게시판ID}/...)에서
-  # 사이트와 게시판 ID를 찾아 바꾸고 scripts/check_feeds.py로 확인하세요.
-  컴퓨터공학부:
-    id: 775
-    enabled: true
-    rss_url: "https://cse.konkuk.ac.kr/bbs/cse/775/rssList.do"
+# === 게시판 정의 파일 ===
+# 학교 본부·단과대학·학과 게시판 목록은 별도 데이터 파일(boards.yaml 또는 JSON)에서 관리합니다.
+# 필요하면 이 파일에 feeds: 항목을 추가해 개별 게시판 설정을 덮어쓸 수 있습니다.
+boards_file: "boards.yaml"
 
 # === AI 분석 설정 ===
 ai:

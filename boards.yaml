@@ -1,0 +1,588 @@
+# 건국대학교 공지 게시판 카탈로그
+#
+# - source_type: "rss" (K2Web RSS 2.0) 또는 "html" (HTML 목록 페이지 파싱)
+# - parser: "k2web_rss" | "k2web_list" | "itsp_list"
+# - category: "university" (대학 공통) | "college" (단과대학) | "department" (학과/학부)
+# - default_selected: 신규 사용자가 온보딩 시작 시 기본으로 체크할지 여부
+# - enabled: false인 게시판은 반드시 disabled_reason을 함께 기록한다.
+
+version: 1
+
+boards:
+  # === 대학 공통 ===
+  - name: 학사공지
+    id: 234
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do
+    list_url: https://www.konkuk.ac.kr/bbs/konkuk/234/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 장학공지
+    id: 235
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/235/rssList.do
+    list_url: https://www.konkuk.ac.kr/bbs/konkuk/235/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 취창업공지
+    id: 236
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/236/rssList.do
+    enabled: false
+    default_selected: false
+    disabled_reason: "게시물이 0건인 빈 게시판 (취업 공지는 대학일자리플러스 4083으로 이전)"
+
+  - name: 국제교류
+    id: 237
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/237/rssList.do
+    list_url: https://www.konkuk.ac.kr/bbs/konkuk/237/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 학생생활
+    id: 238
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/238/rssList.do
+    list_url: https://www.konkuk.ac.kr/bbs/konkuk/238/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 입찰공고공지
+    id: 239
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/239/rssList.do
+    enabled: false
+    default_selected: false
+    disabled_reason: "입찰 행정 공고로 학생 공지 알림 대상 아님"
+
+  - name: 일반공지
+    id: 240
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/240/rssList.do
+    list_url: https://www.konkuk.ac.kr/bbs/konkuk/240/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 채용공지
+    id: 243
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/243/rssList.do
+    enabled: false
+    default_selected: false
+    disabled_reason: "교직원(계약직·행정직) 채용 게시판으로 학생 공지 알림 대상 아님"
+
+  - name: 학사서식공지
+    id: 247
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://www.konkuk.ac.kr/bbs/konkuk/247/rssList.do
+    list_url: https://www.konkuk.ac.kr/bbs/konkuk/247/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 대학일자리플러스
+    id: 4083
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://kuinc.konkuk.ac.kr/bbs/job/4083/rssList.do
+    list_url: https://kuinc.konkuk.ac.kr/bbs/job/4083/artclList.do
+    enabled: true
+    default_selected: true
+
+  - name: 교수학습센터
+    id: 593
+    college: 대학 공통
+    category: university
+    source_type: html
+    parser: k2web_list
+    rss_url: https://ctl.konkuk.ac.kr/bbs/ctl/593/rssList.do
+    list_url: https://ctl.konkuk.ac.kr/bbs/ctl/593/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 일반대학원
+    id: 262
+    college: 대학 공통
+    category: university
+    source_type: html
+    parser: k2web_list
+    rss_url: https://grad.konkuk.ac.kr/bbs/grad/262/rssList.do
+    list_url: https://grad.konkuk.ac.kr/bbs/grad/262/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 언어교육원
+    id: 6192
+    college: 대학 공통
+    category: university
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://kli.konkuk.ac.kr/bbs/kli/6192/rssList.do
+    list_url: https://kli.konkuk.ac.kr/bbs/kli/6192/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 학생상담센터
+    id: 533
+    college: 대학 공통
+    category: university
+    source_type: html
+    parser: k2web_list
+    rss_url: https://counsel.konkuk.ac.kr/bbs/counsel/533/rssList.do
+    list_url: https://counsel.konkuk.ac.kr/bbs/counsel/533/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 창업지원본부
+    id: 51095
+    college: 대학 공통
+    category: university
+    source_type: html
+    parser: itsp_list
+    list_url: https://startup.konkuk.ac.kr/BoardList.do?menuSeq=46652&configSeq=51095
+    enabled: true
+    default_selected: false
+
+  - name: 상허기념도서관
+    id: 9001
+    college: 대학 공통
+    category: university
+    source_type: html
+    list_url: https://library.konkuk.ac.kr/
+    enabled: false
+    default_selected: false
+    disabled_reason: "클라이언트 렌더링(Angular SPA) 사이트로 정적 HTML 목록이나 RSS를 제공하지 않음"
+
+  # === 문과대학 ===
+  - name: 국어국문학과
+    id: 330
+    college: 문과대학
+    department: 국어국문학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://korea.konkuk.ac.kr/bbs/korea/330/rssList.do
+    list_url: https://korea.konkuk.ac.kr/bbs/korea/330/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 영어영문학과
+    id: 347
+    college: 문과대학
+    department: 영어영문학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://english.konkuk.ac.kr/bbs/english/347/rssList.do
+    list_url: https://english.konkuk.ac.kr/bbs/english/347/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 미디어커뮤니케이션학과
+    id: 375
+    college: 문과대학
+    department: 미디어커뮤니케이션학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://comm.konkuk.ac.kr/bbs/comm/375/rssList.do
+    list_url: https://comm.konkuk.ac.kr/bbs/comm/375/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 이과대학 ===
+  - name: 수학과
+    id: 727
+    college: 이과대학
+    department: 수학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://math.konkuk.ac.kr/bbs/math/727/rssList.do
+    list_url: https://math.konkuk.ac.kr/bbs/math/727/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 화학과
+    id: 739
+    college: 이과대학
+    department: 화학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://chemi.konkuk.ac.kr/bbs/chemi/739/rssList.do
+    list_url: https://chemi.konkuk.ac.kr/bbs/chemi/739/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 물리학과
+    id: 393
+    college: 이과대학
+    department: 물리학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://phys.konkuk.ac.kr/bbs/phys/393/rssList.do
+    list_url: https://phys.konkuk.ac.kr/bbs/phys/393/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 건축대학 ===
+  - name: 건축학부
+    id: 397
+    college: 건축대학
+    department: 건축학부
+    category: college
+    source_type: html
+    parser: k2web_list
+    rss_url: https://caku.konkuk.ac.kr/bbs/caku/397/rssList.do
+    list_url: https://caku.konkuk.ac.kr/bbs/caku/397/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 공과대학 ===
+  - name: 공과대학
+    id: 755
+    college: 공과대학
+    category: college
+    source_type: html
+    parser: k2web_list
+    rss_url: https://engr.konkuk.ac.kr/bbs/engr/755/rssList.do
+    list_url: https://engr.konkuk.ac.kr/bbs/engr/755/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 사회환경공학부
+    id: 401
+    college: 공과대학
+    department: 사회환경공학부
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://cee.konkuk.ac.kr/bbs/cee/401/rssList.do
+    list_url: https://cee.konkuk.ac.kr/bbs/cee/401/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 기계항공공학부
+    id: 405
+    college: 공과대학
+    department: 기계항공공학부
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://mae.konkuk.ac.kr/bbs/mae/405/rssList.do
+    list_url: https://mae.konkuk.ac.kr/bbs/mae/405/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 전기전자공학부
+    id: 407
+    college: 공과대학
+    department: 전기전자공학부
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://ee.konkuk.ac.kr/bbs/ee/407/rssList.do
+    list_url: https://ee.konkuk.ac.kr/bbs/ee/407/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 화학공학부
+    id: 409
+    college: 공과대학
+    department: 화학공학부
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://chemeng.konkuk.ac.kr/bbs/chemeng/409/rssList.do
+    list_url: https://chemeng.konkuk.ac.kr/bbs/chemeng/409/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 컴퓨터공학부
+    id: 775
+    college: 공과대학
+    department: 컴퓨터공학부
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://cse.konkuk.ac.kr/bbs/cse/775/rssList.do
+    list_url: https://cse.konkuk.ac.kr/bbs/cse/775/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 산업공학과
+    id: 413
+    college: 공과대학
+    department: 산업공학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://kies.konkuk.ac.kr/bbs/kies/413/rssList.do
+    list_url: https://kies.konkuk.ac.kr/bbs/kies/413/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 생물공학과
+    id: 790
+    college: 공과대학
+    department: 생물공학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://microbio.konkuk.ac.kr/bbs/microbio/790/rssList.do
+    list_url: https://microbio.konkuk.ac.kr/bbs/microbio/790/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 사회과학대학 ===
+  - name: 정치외교학과
+    id: 803
+    college: 사회과학대학
+    department: 정치외교학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://kupol.konkuk.ac.kr/bbs/kupol/803/rssList.do
+    list_url: https://kupol.konkuk.ac.kr/bbs/kupol/803/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 경제학과
+    id: 423
+    college: 사회과학대학
+    department: 경제학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://econ.konkuk.ac.kr/bbs/econ/423/rssList.do
+    list_url: https://econ.konkuk.ac.kr/bbs/econ/423/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 행정학과
+    id: 427
+    college: 사회과학대학
+    department: 행정학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://kupa.konkuk.ac.kr/bbs/kupa/427/rssList.do
+    list_url: https://kupa.konkuk.ac.kr/bbs/kupa/427/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 국제무역학과
+    id: 429
+    college: 사회과학대학
+    department: 국제무역학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://itrade.konkuk.ac.kr/bbs/itrade/429/rssList.do
+    list_url: https://itrade.konkuk.ac.kr/bbs/itrade/429/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 응용통계학과
+    id: 431
+    college: 사회과학대학
+    department: 응용통계학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://stat.konkuk.ac.kr/bbs/stat/431/rssList.do
+    list_url: https://stat.konkuk.ac.kr/bbs/stat/431/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 경영대학 ===
+  - name: 경영대학
+    id: 437
+    college: 경영대학
+    category: college
+    source_type: html
+    parser: k2web_list
+    rss_url: https://kbs.konkuk.ac.kr/bbs/kbs/437/rssList.do
+    list_url: https://kbs.konkuk.ac.kr/bbs/kbs/437/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 부동산과학원 ===
+  - name: 부동산과학원
+    id: 9002
+    college: 부동산과학원
+    category: college
+    source_type: html
+    list_url: https://www.konkuk.ac.kr/kure/index.do
+    enabled: false
+    default_selected: false
+    disabled_reason: "홈페이지 진입 시 비암호화 HTTP 리디렉션이 발생해 HTTPS 전용 수집 정책과 호환되지 않음"
+
+  # === 융합과학기술원 ===
+  - name: 미래에너지공학과
+    id: 451
+    college: 융합과학기술원
+    department: 미래에너지공학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://energy.konkuk.ac.kr/bbs/energy/451/rssList.do
+    list_url: https://energy.konkuk.ac.kr/bbs/energy/451/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 스마트ICT융합공학과
+    id: 455
+    college: 융합과학기술원
+    department: 스마트ICT융합공학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://sicte.konkuk.ac.kr/bbs/sicte/455/rssList.do
+    list_url: https://sicte.konkuk.ac.kr/bbs/sicte/455/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 시스템생명공학과
+    id: 887
+    college: 융합과학기술원
+    department: 시스템생명공학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://kusysbt.konkuk.ac.kr/bbs/kusysbt/887/rssList.do
+    list_url: https://kusysbt.konkuk.ac.kr/bbs/kusysbt/887/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 생명과학대학 ===
+  - name: 생명과학특성학과
+    id: 909
+    college: 생명과학대학
+    department: 생명과학특성학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://biology.konkuk.ac.kr/bbs/biology/909/rssList.do
+    list_url: https://biology.konkuk.ac.kr/bbs/biology/909/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 수의과대학 ===
+  - name: 수의학과
+    id: 948
+    college: 수의과대학
+    department: 수의학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://vet.konkuk.ac.kr/bbs/vet/948/rssList.do
+    list_url: https://vet.konkuk.ac.kr/bbs/vet/948/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 예술디자인대학 ===
+  - name: 커뮤니케이션디자인학과
+    id: 483
+    college: 예술디자인대학
+    department: 커뮤니케이션디자인학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://kucd.konkuk.ac.kr/bbs/kucd/483/rssList.do
+    list_url: https://kucd.konkuk.ac.kr/bbs/kucd/483/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 산업디자인학과
+    id: 4017
+    college: 예술디자인대학
+    department: 산업디자인학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://designid.konkuk.ac.kr/bbs/designid/4017/rssList.do
+    list_url: https://designid.konkuk.ac.kr/bbs/designid/4017/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 사범대학 ===
+  - name: 사범대학
+    id: 495
+    college: 사범대학
+    category: college
+    source_type: html
+    parser: k2web_list
+    rss_url: https://college-of-education.konkuk.ac.kr/bbs/college-of-education/495/rssList.do
+    list_url: https://college-of-education.konkuk.ac.kr/bbs/college-of-education/495/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 교육공학과
+    id: 4092
+    college: 사범대학
+    department: 교육공학과
+    category: department
+    source_type: rss
+    parser: k2web_rss
+    rss_url: https://edutech.konkuk.ac.kr/bbs/edutech/4092/rssList.do
+    list_url: https://edutech.konkuk.ac.kr/bbs/edutech/4092/artclList.do
+    enabled: true
+    default_selected: false
+
+  - name: 교육학과
+    id: 507
+    college: 사범대학
+    department: 교육학과
+    category: department
+    source_type: html
+    parser: k2web_list
+    rss_url: https://edu.konkuk.ac.kr/bbs/edu/507/rssList.do
+    list_url: https://edu.konkuk.ac.kr/bbs/edu/507/artclList.do
+    enabled: true
+    default_selected: false
+
+  # === 상허교양대학 ===
+  - name: 상허교양대학
+    id: 509
+    college: 상허교양대학
+    category: college
+    source_type: html
+    parser: k2web_list
+    rss_url: https://sgedu.konkuk.ac.kr/bbs/sgedu/509/rssList.do
+    list_url: https://sgedu.konkuk.ac.kr/bbs/sgedu/509/artclList.do
+    enabled: true
+    default_selected: false

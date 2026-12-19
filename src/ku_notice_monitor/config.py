@@ -19,12 +19,16 @@ from pydantic import (
     StrictInt,
     ValidationError,
     field_validator,
+    model_validator,
 )
+
+from .boards import DEFAULT_BOARDS_FILE, DEFAULT_COLLEGE_NAME, load_boards_file
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
+BOARDS_PATH = PROJECT_ROOT / DEFAULT_BOARDS_FILE
 
 
 class _Section(BaseModel):
@@ -36,6 +40,39 @@ class FeedConfig(_Section):
     id: StrictInt
     enabled: StrictBool = True
     rss_url: str | None = None
+    list_url: str | None = None
+    source_type: Literal["rss", "html"] = "rss"
+    parser: Literal["k2web_rss", "k2web_list", "itsp_list"] | None = None
+    college: str = DEFAULT_COLLEGE_NAME
+    department: str | None = None
+    category: Literal["university", "college", "department"] = "university"
+    default_selected: StrictBool | None = None
+    disabled_reason: str | None = None
+
+    @field_validator("college")
+    @classmethod
+    def _college_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("college는 비어 있을 수 없습니다")
+        return value.strip()
+
+    @field_validator("rss_url", "list_url")
+    @classmethod
+    def _optional_http_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not cleaned.startswith(("http://", "https://")):
+            raise ValueError("http(s) URL이어야 합니다")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "FeedConfig":
+        if self.enabled and self.source_type == "html" and not self.list_url:
+            raise ValueError("source_type='html'인 활성 게시판은 list_url이 필요합니다")
+        return self
 
 
 class AIConfig(_Section):
@@ -123,11 +160,22 @@ class RuntimeConfig(_Section):
 
 class AppConfig(_Section):
     profile_text: str = Field(default="", max_length=12_000)
+    boards_file: str | None = None
     feeds: dict[str, FeedConfig]
     ai: AIConfig
     classification: ClassificationConfig
     notifications: NotificationConfig
     settings: RuntimeConfig
+
+    @field_validator("feeds")
+    @classmethod
+    def _unique_board_ids(cls, value: dict[str, FeedConfig]) -> dict[str, FeedConfig]:
+        seen: dict[int, str] = {}
+        for name, feed in value.items():
+            if feed.id in seen:
+                raise ValueError(f"중복된 게시판 ID({feed.id})가 있습니다: {seen[feed.id]}, {name}")
+            seen[feed.id] = name
+        return value
 
 
 def _load_text_env(var_name: str, fallback: str = "") -> str:
@@ -165,20 +213,47 @@ def _warn_runtime_environment(config: AppConfig) -> None:
         logger.warning("활성화된 RSS 피드가 없습니다. config.yaml의 feeds 설정을 확인하세요.")
 
 
+def _resolve_boards_into_config(raw: dict[str, Any], *, base_dir: Path = PROJECT_ROOT) -> dict[str, Any]:
+    """boards_file이 지정되었거나 feeds가 비어 있으면 게시판 데이터 파일을 읽어 병합한다."""
+    data = dict(raw)
+    boards_file = data.get("boards_file")
+    inline_feeds = data.get("feeds")
+
+    if boards_file is None and inline_feeds is None and (base_dir / DEFAULT_BOARDS_FILE).is_file():
+        boards_file = DEFAULT_BOARDS_FILE
+
+    if boards_file:
+        path = Path(str(boards_file))
+        if not path.is_absolute():
+            path = base_dir / path
+        loaded_boards = load_boards_file(path)
+        if isinstance(inline_feeds, dict):
+            for name, override in inline_feeds.items():
+                if name in loaded_boards and isinstance(override, dict):
+                    loaded_boards[name] = {**loaded_boards[name], **override}
+                elif isinstance(override, dict):
+                    loaded_boards[name] = dict(override)
+        data["feeds"] = loaded_boards
+
+    return data
+
+
 def load_config() -> AppConfig:
-    """config.yaml을 로드한 뒤 환경변수로 개인정보를 오버라이드한다."""
+    """config.yaml과 게시판 데이터 파일(boards.yaml)을 로드한 뒤 환경변수로 개인정보를 오버라이드한다."""
     load_dotenv(PROJECT_ROOT / ".env.local")
     load_dotenv(PROJECT_ROOT / ".env")
     with open(CONFIG_PATH, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
+    raw = _resolve_boards_into_config(raw, base_dir=PROJECT_ROOT)
     raw["profile_text"] = _load_text_env("PROFILE_TEXT", str(raw.get("profile_text") or ""))
 
     config = validate_config(raw)
     _warn_runtime_environment(config)
     logger.info(
-        "설정 로드 완료: 활성 피드 %d개, OpenAI 모델: %s, 행동 알림 창: %d일",
+        "설정 로드 완료: 활성 게시판 %d개(전체 %d개), OpenAI 모델: %s, 행동 알림 창: %d일",
         sum(feed.enabled for feed in config.feeds.values()),
+        len(config.feeds),
         config.ai.model,
         config.classification.action_window_days,
     )

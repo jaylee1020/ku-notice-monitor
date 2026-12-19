@@ -17,7 +17,7 @@ from datetime import datetime
 from html import unescape
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 import feedparser
@@ -326,9 +326,13 @@ _ARTICLE_ID_PATTERN = re.compile(r"/bbs/[^/]+/\d+/(\d+)/artclView")
 
 
 def parse_pub_date(date_str: str) -> datetime:
-    """건국대 RSS의 비표준 날짜 포맷 파싱: 'YYYY-MM-DD HH:MM:SS.mmm'"""
-    base = date_str.split(".")[0]
-    return datetime.strptime(base, "%Y-%m-%d %H:%M:%S")
+    """건국대 RSS('YYYY-MM-DD HH:MM:SS.mmm') 및 HTML 목록 날짜('YYYY.MM.DD', 'YYYY-MM-DD') 파싱."""
+    cleaned = date_str.strip()
+    base = cleaned.split(".")[0]
+    if " " in base or "T" in base:
+        return datetime.strptime(base.replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    normalized = cleaned.replace(".", "-").replace("/", "-").rstrip("-")
+    return datetime.strptime(normalized, "%Y-%m-%d")
 
 
 def _safe_pub_date_string(entry) -> str:
@@ -436,7 +440,275 @@ def _parse_entry(entry, board_name: str, board_id: int, base_url: str) -> Articl
 
 
 # ---------------------------------------------------------------------------
-# RSS 피드 수집
+# HTML 게시판 목록 파싱 (K2Web artclList.do, ITSP BoardList.do)
+# ---------------------------------------------------------------------------
+
+_DATE_YMD_RE = re.compile(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})")
+_EMPTY_BOARD_MARKERS = ("등록된 게시물이 없습니다", "게시물이 없습니다", "등록된 글이 없습니다")
+_BADGE_SPAN_CLASSES = ("new", "blind", "sr-only", "ico-new", "ico_new")
+
+
+def resolve_board_url(feed_config: dict[str, Any], config: dict[str, Any]) -> tuple[str, str]:
+    """게시판 설정에서 ``(source_type, url)`` 쌍을 해석한다."""
+    source_type = str(feed_config.get("source_type") or "rss")
+    if source_type == "html":
+        url = str(feed_config.get("list_url") or "").strip()
+        if not url:
+            raise FeedParseError("HTML 게시판의 list_url이 설정되지 않았습니다")
+        return "html", url
+    board_id = int(feed_config["id"])
+    url = str(
+        feed_config.get("rss_url")
+        or config["settings"]["rss_url_template"].format(board_id=board_id)
+    ).strip()
+    return "rss", url
+
+
+def _normalize_list_date(raw: str) -> str:
+    """HTML 목록의 '2026.12.18'·'2026-12-18' 날짜를 'YYYY-MM-DD 00:00:00'으로 정규화한다."""
+    cleaned = raw.strip()
+    match = _DATE_YMD_RE.search(cleaned)
+    if not match:
+        return cleaned
+    year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    return f"{year:04d}-{month:02d}-{day:02d} 00:00:00"
+
+
+def _extract_k2web_title(a_tag) -> str:
+    """K2Web 목록 링크에서 '새글' 같은 상태 배지를 제외하고 제목 텍스트를 추출한다."""
+    clone = BeautifulSoup(str(a_tag), "lxml")
+    for span in clone.find_all("span"):
+        classes = [str(c).lower() for c in (span.get("class") or [])]
+        text = span.get_text(strip=True)
+        if any(cls in _BADGE_SPAN_CLASSES or cls.startswith("ico") for cls in classes) or text == "새글":
+            span.decompose()
+    return re.sub(r"\s+", " ", clone.get_text(" ", strip=True)).strip()
+
+
+def _extract_k2web_attachment_count(td_file) -> int:
+    if td_file is None:
+        return 0
+    file_n = td_file.find(class_="file-n")
+    file_y = td_file.find(class_="file-y")
+    if file_y is not None:
+        count = _to_int(re.sub(r"\D", "", file_y.get_text(" ", strip=True)), 0)
+        return max(1, count)
+    if file_n is not None:
+        return 0
+    digits = re.sub(r"\D", "", td_file.get_text(" ", strip=True))
+    if digits:
+        return _to_int(digits, 0)
+    if td_file.find(["img", "a", "i"]) is not None or td_file.find(class_=re.compile(r"file|atch", re.I)):
+        return 1
+    return 0
+
+
+def parse_k2web_list_html(
+    html: str,
+    *,
+    board_name: str,
+    board_id: int,
+    base_url: str,
+) -> list[Article]:
+    """건국대 K2Web 게시판 목록 HTML(``artclList.do``)을 ``Article`` 리스트로 파싱한다."""
+    soup = BeautifulSoup(html, "lxml")
+    table = soup.find("table", class_=re.compile(r"\bboard-table\b"))
+    if table is None:
+        for candidate in soup.find_all("table"):
+            if candidate.find("a", href=re.compile(r"artclView\.do")):
+                table = candidate
+                break
+
+    if table is None:
+        page_text = soup.get_text(" ", strip=True)
+        if any(marker in page_text for marker in _EMPTY_BOARD_MARKERS):
+            return []
+        raise FeedParseError("K2Web HTML 게시판 목록 테이블을 찾을 수 없음")
+
+    tbody = table.find("tbody") or table
+    rows = tbody.find_all("tr")
+
+    by_id: dict[str, Article] = {}
+    order: list[str] = []
+    saw_empty_marker = False
+
+    for tr in rows:
+        if tr.find("th") and not tr.find("td"):
+            continue
+        row_text = tr.get_text(" ", strip=True)
+        if tr.find("td", class_=re.compile(r"no[-_]?data|empty", re.I)) or any(
+            marker in row_text for marker in _EMPTY_BOARD_MARKERS
+        ):
+            saw_empty_marker = True
+            continue
+
+        subject_td = tr.find("td", class_=re.compile(r"td-subject|subject|title", re.I))
+        a_tag = (
+            subject_td.find("a", href=re.compile(r"artclView\.do"))
+            if subject_td is not None
+            else None
+        ) or tr.find("a", href=re.compile(r"artclView\.do"))
+        if a_tag is None:
+            continue
+
+        href = str(a_tag.get("href") or "").strip()
+        if not href:
+            continue
+        article_id = extract_article_id(href)
+        link = normalize_link(href, base_url)
+        title = _extract_k2web_title(a_tag)
+
+        row_classes = {str(c).lower() for c in (tr.get("class") or [])}
+        num_td = tr.find("td", class_=re.compile(r"td-num|num", re.I))
+        num_text = num_td.get_text(" ", strip=True) if num_td is not None else ""
+        is_pinned = "notice" in row_classes or "공지" in num_text
+
+        if article_id in by_id:
+            if is_pinned:
+                by_id[article_id].is_pinned = True
+            continue
+
+        write_td = tr.find("td", class_=re.compile(r"td-write|writer|author", re.I))
+        date_td = tr.find("td", class_=re.compile(r"td-date|date", re.I))
+        access_td = tr.find("td", class_=re.compile(r"td-acc?ess|hit|view", re.I))
+        file_td = tr.find("td", class_=re.compile(r"td-file|file|atch", re.I))
+
+        author = re.sub(r"\s+", " ", write_td.get_text(" ", strip=True)).strip() if write_td else ""
+        pub_date = _normalize_list_date(date_td.get_text(" ", strip=True)) if date_td else ""
+        view_count = _to_int(re.sub(r"\D", "", access_td.get_text(" ", strip=True)), 0) if access_td else 0
+        attachment_count = _extract_k2web_attachment_count(file_td)
+
+        article = Article(
+            id=article_id,
+            title=title,
+            link=link,
+            pub_date=pub_date,
+            author=author,
+            description="",
+            board_name=board_name,
+            board_id=board_id,
+            view_count=view_count,
+            is_pinned=is_pinned,
+            attachment_count=attachment_count,
+        )
+        by_id[article_id] = article
+        order.append(article_id)
+
+    if not order and not saw_empty_marker and rows:
+        raise FeedParseError("K2Web HTML 게시판 목록에서 게시물 링크를 찾지 못함")
+    return [by_id[aid] for aid in order]
+
+
+def parse_itsp_list_html(
+    html: str,
+    *,
+    board_name: str,
+    board_id: int,
+    base_url: str,
+    list_url: str,
+) -> list[Article]:
+    """건국대 창업지원본부 등 ITSP 게시판 목록 HTML(``BoardList.do``)을 파싱한다."""
+    soup = BeautifulSoup(html, "lxml")
+    items = soup.select("div.post_list_item")
+    if not items:
+        page_text = soup.get_text(" ", strip=True)
+        if any(marker in page_text for marker in _EMPTY_BOARD_MARKERS):
+            return []
+        raise FeedParseError("ITSP HTML 게시판 목록 구조(div.post_list_item)를 찾을 수 없음")
+
+    list_parts = urlsplit(list_url)
+    base_params = [
+        (k, v)
+        for k, v in parse_qsl(list_parts.query, keep_blank_values=False)
+        if k in {"menuSeq", "configSeq"}
+    ]
+
+    by_id: dict[str, Article] = {}
+    order: list[str] = []
+
+    for item in items:
+        a_tag = item.select_one("a.subject_click[data-itsp-view-link]")
+        if a_tag is None:
+            continue
+        seq = str(a_tag.get("data-itsp-view-link") or "").strip()
+        if not seq:
+            continue
+        title = re.sub(r"\s+", " ", a_tag.get_text(" ", strip=True)).strip()
+        parent_tr = item.find_parent("tr")
+        is_pinned = parent_tr is not None and parent_tr.find("td", class_="list_head") is not None
+
+        if seq in by_id:
+            if is_pinned:
+                by_id[seq].is_pinned = True
+            continue
+
+        query = urlencode([*base_params, ("seq", seq)])
+        link = urljoin(base_url.rstrip("/") + "/", f"/BoardView.do?{query}")
+
+        write_name = item.select_one("span.write_name")
+        write_date = item.select_one("span.write_date")
+        author = re.sub(r"\s+", " ", write_name.get_text(" ", strip=True)).strip() if write_name else ""
+        pub_date = _normalize_list_date(write_date.get_text(" ", strip=True)) if write_date else ""
+
+        attachment_count = 0
+        ico_add = item.select_one("span.ico_add")
+        if ico_add is not None:
+            parent_li = ico_add.find_parent("li")
+            style = str(parent_li.get("style", "") if parent_li is not None else "").replace(" ", "").lower()
+            if "visibility:hidden" not in style and "display:none" not in style:
+                attachment_count = 1
+
+        article = Article(
+            id=seq,
+            title=title,
+            link=link,
+            pub_date=pub_date,
+            author=author,
+            description="",
+            board_name=board_name,
+            board_id=board_id,
+            view_count=0,
+            is_pinned=is_pinned,
+            attachment_count=attachment_count,
+        )
+        by_id[seq] = article
+        order.append(seq)
+
+    if not order:
+        raise FeedParseError("ITSP HTML 게시판 목록에서 게시물 항목을 추출하지 못함")
+    return [by_id[aid] for aid in order]
+
+
+def parse_html_board_list(
+    html: str,
+    *,
+    parser: str,
+    board_name: str,
+    board_id: int,
+    base_url: str,
+    list_url: str,
+) -> list[Article]:
+    """파서 이름에 따라 HTML 목록 페이지를 ``Article`` 리스트로 변환한다."""
+    if parser == "k2web_list":
+        return parse_k2web_list_html(
+            html,
+            board_name=board_name,
+            board_id=board_id,
+            base_url=base_url,
+        )
+    if parser == "itsp_list":
+        return parse_itsp_list_html(
+            html,
+            board_name=board_name,
+            board_id=board_id,
+            base_url=base_url,
+            list_url=list_url,
+        )
+    raise FeedParseError(f"지원하지 않는 HTML 게시판 파서입니다: {parser}")
+
+
+# ---------------------------------------------------------------------------
+# RSS/HTML 피드 수집
 # ---------------------------------------------------------------------------
 
 
@@ -490,12 +762,12 @@ async def _fetch_feed_async(
     meta = response_meta if response_meta is not None else (ctx.response_meta if ctx else {})
     event_sink = events if events is not None else (ctx.events if ctx else None)
 
-    url = feed_config.get("rss_url") or config["settings"]["rss_url_template"].format(board_id=board_id)
+    source_type, url = resolve_board_url(feed_config, config)
     # 상대 링크는 해당 피드가 서빙되는 호스트 기준으로 해석해야 한다.
     # (예: kuinc.konkuk.ac.kr 피드의 링크를 www.konkuk.ac.kr로 잘못 연결하지 않도록)
     base_url = base_url_of(url) or config["settings"]["base_url"]
 
-    xml_data = await download_bytes(
+    raw_data = await download_bytes(
         session,
         url,
         ssl_context=ssl_context,
@@ -511,9 +783,49 @@ async def _fetch_feed_async(
     if meta.get("not_modified"):
         logger.debug("%s: 304 Not Modified (조건부 요청 적중)", board_name)
         return []
-    if xml_data is None:
-        raise FeedParseError("RSS 응답이 비어 있음")
+    if raw_data is None:
+        raise FeedParseError("응답이 비어 있음")
 
+    if source_type == "html":
+        html = raw_data.decode("utf-8", errors="replace")
+        parser_name = str(feed_config.get("parser") or "k2web_list")
+        html_articles = parse_html_board_list(
+            html,
+            parser=parser_name,
+            board_name=board_name,
+            board_id=board_id,
+            base_url=base_url,
+            list_url=url,
+        )
+        if event_sink is not None:
+            if not html_articles:
+                event_sink.append(
+                    CrawlerEvent(
+                        kind="empty_feed",
+                        board_name=board_name,
+                        board_id=board_id,
+                        url=url,
+                        message=f"{board_name} HTML 목록에 수집된 게시물이 없습니다.",
+                        severity="warning",
+                        details={"parser": parser_name},
+                    )
+                )
+            elif all(not article.title for article in html_articles):
+                event_sink.append(
+                    CrawlerEvent(
+                        kind="structure_changed",
+                        board_name=board_name,
+                        board_id=board_id,
+                        url=url,
+                        message=f"{board_name} HTML 목록 제목 구조 변경이 의심됩니다.",
+                        severity="warning",
+                        details={"parser": parser_name, "article_count": len(html_articles)},
+                    )
+                )
+        logger.debug("%s (HTML:%s): %d건 수집", board_name, parser_name, len(html_articles))
+        return html_articles
+
+    xml_data = raw_data
     if b"<rss" not in xml_data.lower():
         # 점검 안내·오류 페이지를 '글 0건'으로 받아들이면 게시판을 못 읽고 있는데도
         # 성공으로 집계된다. 실패로 올려 수집 성공률과 실패 원인에 반영한다.
@@ -626,7 +938,10 @@ async def fetch_all_feeds_detailed(
         feed: dict,
     ) -> tuple[list[Article], FeedStatus, list[CrawlerEvent]]:
         board_id = int(feed["id"])
-        url = feed.get("rss_url") or config["settings"]["rss_url_template"].format(board_id=board_id)
+        try:
+            _, url = resolve_board_url(feed, config)
+        except FeedParseError:
+            url = str(feed.get("list_url") or feed.get("rss_url") or "")
         board_key = str(board_id)
         board_state = store.get_board_state(board_key)
         board_events: list[CrawlerEvent] = []
@@ -1021,7 +1336,7 @@ class ArticlePage:
 
 
 # 공지 본문을 감싸는 것으로 알려진 영역. 한글 웹 에디터로 쓴 글은 첫 번째 영역에 담긴다.
-_BODY_SELECTORS = ("div.artclView", "div.view-con", "div.board-view-content")
+_BODY_SELECTORS = ("div.artclView", "div.view-con", "div.board-view-content", "div.post_view_body")
 # 표 칸(td)은 제외한다. 한글 문서를 옮긴 본문은 표로 되어 있어 첫 칸만 본문으로 잡힌다.
 _BODY_BLOCK_TAGS = ["div", "article", "section", "main"]
 _HIDDEN_MARKERS = ("share", "sns")
