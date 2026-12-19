@@ -3,6 +3,7 @@ import hashlib
 import re
 import sqlite3
 import time
+from datetime import date
 from functools import cache as cached
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -15,6 +16,8 @@ from bs4 import BeautifulSoup, Tag
 from .select import Facts, Notice, analyze, publish
 
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
+STALE_DAYS = 30
+MAX_REVISIONS = 2
 
 
 @cached
@@ -154,6 +157,13 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         n.body = content.get_text("\n", strip=True)
 
 
+def _day(published: str) -> date | None:
+    try:
+        return date.fromisoformat(published[:10])
+    except ValueError:
+        return None
+
+
 async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
     url = listing(b)
     cache = db.execute("select etag,modified from cache where url=?", (url,)).fetchone()
@@ -161,7 +171,10 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
     data, etag, modified = await reader.fetch(url, headers)
     if data is None:
         return
-    for n in reversed(parse(b, data)):
+    notices = parse(b, data)
+    days = [d for n in notices if (d := _day(n.published))]
+    newest = max(days) if days else None
+    for n in reversed(notices):
         fp = fingerprint(n)
         existing = db.execute("select fingerprint from posts where key=?", (n.key,)).fetchone()
         if existing is not None:
@@ -177,14 +190,19 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
             if not cache:
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"
-            if db.execute("select 1 from posts where key=?", (rev_key,)).fetchone():
+            revisions = db.execute(
+                "select count(*) from posts where key like ?", (n.key + "#rev:%",)
+            ).fetchone()[0]
+            if revisions >= MAX_REVISIONS or db.execute("select 1 from posts where key=?", (rev_key,)).fetchone():
                 continue
             await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
             rev = Notice(rev_key, rev_title, n.board, n.published, n.url, n.body, n.college)
             publish(db, rev, await analyze(db, reader.http, rev), fingerprint=fp)
             continue
-        if not cache:
+        day = _day(n.published)
+        if not cache or (newest and day and (newest - day).days > STALE_DAYS):
+            # First crawl of a board, or an old pinned notice we never recorded: remember, do not send.
             publish(db, n, Facts(""), True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)

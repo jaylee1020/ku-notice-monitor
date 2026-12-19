@@ -395,7 +395,7 @@ def test_collect(db, monkeypatch):
     detail = (fixtures / "itsp_detail_startup.html").read_bytes()
     reader.fetch.side_effect = [
         (data, "one", "date"),
-        (data.replace(b"332275", b"332276"), "two", ""),
+        (data.replace(b"332275", b"332276").replace(b"2024-12-17", b"2026-03-25"), "two", ""),
         (detail, "", ""),
         (None, "", ""),
     ]
@@ -635,3 +635,131 @@ def test_dialog_and_delivery_edge_cases(db, monkeypatch):
     reader.next.clear()
     data, _, _ = asyncio.run(reader.fetch("https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do", {}))
     assert data is not None
+
+
+def test_stale_pinned_notice_and_revision_cap(db, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    me = json.dumps(profile | dict(interests=["수강신청"]))
+    with db:
+        db.execute("insert into people(chat,profile) values(1,?)", (me,))
+    rss = (fixtures / "k2web_rss.xml").read_bytes()
+    # An old pinned notice we never recorded (published >30 days before the newest item) must not be sent.
+    stale = rss.replace(b"1214900", b"1214999").replace(b"2026-12-15 09:00", b"2026-10-01 09:00")
+    fresh = rss.replace(b"1214900", b"1214998")
+    edits = [
+        fresh.replace("본수강신청 안내".encode(), f"본수강신청 안내 {i}차 수정".encode()) for i in range(1, 5)
+    ]
+    reader = AsyncMock()
+    reader.fetch.side_effect = [(rss, "e", ""), (stale, "e", ""), (fresh, "e", ""), *[(e, "e", "") for e in edits]]
+    for _ in range(3):
+        asyncio.run(crawl.collect(db, reader, boards[234]))
+    keys = [r[0] for r in db.execute("select p.key from mail m join posts p on p.id=m.post")]
+    assert keys == ["234:1214998"]
+    assert db.execute("select 1 from posts where key='234:1214999'").fetchone() is not None
+    for _ in edits:
+        asyncio.run(crawl.collect(db, reader, boards[234]))
+    # Repeated edits produce at most MAX_REVISIONS resends per notice.
+    assert db.execute("select count(*) from mail").fetchone()[0] == 1 + crawl.MAX_REVISIONS
+
+
+def test_poll_skips_poison_update_and_legacy_payloads(db, monkeypatch):
+    api = AsyncMock()
+    api.call.return_value = [{"update_id": 7, "message": {"chat": {"type": "private", "id": 5}, "text": "/help"}}]
+    monkeypatch.setattr("ku_notice_monitor.__main__.handle", MagicMock(side_effect=KeyError("boom")))
+    asyncio.run(poll(db, api))
+    assert db.execute("select offset from cursor_state").fetchone()[0] == 8
+    assert api.call.await_count == 1
+
+    with db:
+        db.execute("insert into people(chat,profile) values(9,'{}')")
+        db.execute("insert into posts(id,key) values(1,'legacy:delivery:1'),(2,'legacy:delivery:2')")
+        db.execute(
+            "insert into mail(chat,post,reason,payload) values(9,1,'',?),(9,2,'',?)",
+            (json.dumps({"chat_id": 123, "text": "대기"}), json.dumps({"message_id": 4, "text": "수정"})),
+        )
+    api = AsyncMock()
+    while asyncio.run(drain(db, api)):
+        with db:
+            db.execute("update mail set due=0")
+    assert api.call.await_count == 1
+    assert api.call.call_args.kwargs == {"chat_id": 9, "text": "대기"}
+
+
+LEGACY_V4_DDL = """
+CREATE TABLE users (
+  chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL CHECK(status IN ('active','paused','blocked')),
+  profile_text TEXT NOT NULL, profile TEXT NOT NULL, boards TEXT NOT NULL, keywords TEXT NOT NULL,
+  awaiting_profile INTEGER NOT NULL, followups TEXT NOT NULL, consent_at REAL NOT NULL,
+  last_batch REAL NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  next_send REAL NOT NULL DEFAULT 0);
+CREATE TABLE notices (
+  version TEXT PRIMARY KEY, board INTEGER NOT NULL, url TEXT, title TEXT, hash TEXT, analysis TEXT NOT NULL);
+CREATE TABLE deliveries (
+  id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL REFERENCES users ON DELETE CASCADE,
+  notice TEXT NOT NULL, kind TEXT NOT NULL, board INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending', sent_at REAL, UNIQUE(chat_id, notice, kind));
+CREATE INDEX delivery_state ON deliveries(chat_id,status);
+CREATE TABLE outbox (
+  delivery_id INTEGER PRIMARY KEY REFERENCES deliveries ON DELETE CASCADE, payload TEXT NOT NULL,
+  due REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX ready ON outbox(due, delivery_id);
+CREATE TABLE checkpoint (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE runs (at REAL NOT NULL, counts TEXT NOT NULL);
+ALTER TABLE users ADD COLUMN quiet_start INTEGER;
+ALTER TABLE users ADD COLUMN quiet_end INTEGER;
+CREATE INDEX IF NOT EXISTS users_active_batch ON users(status, consent_at, last_batch);
+CREATE INDEX IF NOT EXISTS notices_board ON notices(board);
+CREATE INDEX IF NOT EXISTS deliveries_sent_at ON deliveries(status, sent_at);
+ALTER TABLE outbox ADD COLUMN original_due REAL;
+CREATE TABLE IF NOT EXISTS processed_updates (update_id INTEGER PRIMARY KEY, processed_at REAL NOT NULL);
+PRAGMA user_version=4;
+"""
+
+
+def test_migration_production_v4_schema_keeps_every_user_and_sent_row(tmp_path):
+    # DDL copied verbatim from legacy storage._migrate_locked (v0 -> v4), the schema production runs.
+    src, dst = tmp_path / "service.sqlite3", tmp_path / "v2.sqlite3"
+    old = sqlite3.connect(src)
+    old.execute("PRAGMA journal_mode=WAL")
+    old.executescript(LEGACY_V4_DDL)
+    states = ["active", "paused", "blocked"]
+    users = range(1000, 1060)
+    for i, chat in enumerate(users):
+        old.execute(
+            "insert into users values(?,?,?,?,?,?,0,'{}',1,1,1,1,0,?,?)",
+            (chat, states[i % 3], f"자기소개 {i}", "{}", "[234,235]", '["장학"]', 22 if i % 2 else None, 8),
+        )
+    sent = set()
+    did = 0
+    for chat in users:
+        for seq in range(5):
+            did += 1
+            token = f"23{4 + seq % 2}:{chat * 10 + seq}:hash{seq}"
+            kind = "notice:0" if seq < 4 else "digest:0"
+            old.execute(
+                "insert into deliveries values(?,?,?,?,?, 'sent', ?)", (did, chat, token, kind, 234, 1000.0 + did)
+            )
+            sent.add((chat, ":".join(token.split(":")[:2])))
+        # A failed delivery and a cancelled one must not become receipts.
+        did += 1
+        old.execute("insert into deliveries values(?,?,'234:9:x','notice:0',234,'failed',NULL)", (did, chat))
+    old.execute("insert into checkpoint values('offset','991')")
+    old.commit()
+    old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = src.read_bytes()
+    try:
+        assert migrate(src, dst) == (60, len(sent))
+        assert migrate(src, dst) == (60, len(sent))  # idempotent re-run
+    finally:
+        old.close()
+    assert src.read_bytes() == before
+    new = connect(str(dst))
+    people = {r["chat"]: r["state"] for r in new.execute("select chat,state from people")}
+    assert people == {chat: states[i % 3] for i, chat in enumerate(users)}
+    assert {(r["chat"], r["key"]) for r in new.execute("select chat,key from receipts")} == sent
+    assert new.execute("select offset from cursor_state").fetchone()[0] == 991
+    # A previously sent notice is never re-sent after cutover.
+    first = Notice("234:10000", "장학 안내", "학사공지", "2026-12-01", "https://www.konkuk.ac.kr/", "")
+    publish(new, first, Facts("요약"))
+    assert new.execute("select count(*) from mail where chat=1000").fetchone()[0] == 0
+    new.close()

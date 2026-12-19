@@ -56,7 +56,12 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
     for update in await api.call(
         "getUpdates", offset=offset, timeout=10, allowed_updates=["message", "callback_query"]
     ):
-        answer = handle(db, update)
+        try:
+            answer = handle(db, update)
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, IndexError) as error:
+            # A single malformed update must not wedge the poller on the same offset forever.
+            print("업데이트 처리 오류", type(error).__name__)
+            answer = None
         with db:
             db.execute("update cursor_state set offset=?", (update["update_id"] + 1,))
         if "callback_query" in update:
@@ -100,6 +105,11 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             body = json.loads(raw_payload)
         except ValueError:
             body = None
+        if isinstance(body, dict):
+            # Legacy outbox payloads: chat comes from the row; message edits cannot be replayed.
+            body.pop("chat_id", None)
+            if "message_id" in body:
+                body = None
     else:
         body = card(*(row[k] for k in ("post", "title", "board", "published", "url", "summary", "deadline", "reason")))
     if not isinstance(body, dict) or not body.get("text"):
@@ -152,8 +162,8 @@ async def run(db: sqlite3.Connection) -> None:
                 for board in boards:
                     try:
                         await collect(db, reader, board)
-                    except (aiohttp.ClientError, OSError, ValueError):
-                        print("수집 보류", board["id"])
+                    except (aiohttp.ClientError, OSError, ValueError, sqlite3.DatabaseError) as error:
+                        print("수집 보류", board["id"], type(error).__name__)
                 await asyncio.sleep(900)
 
         async def serve(action):
@@ -166,6 +176,10 @@ async def run(db: sqlite3.Connection) -> None:
                     if e.code == 401:
                         raise
                     await asyncio.sleep(max(3, e.retry))
+                except sqlite3.OperationalError as error:
+                    # e.g. "database is locked" during a backup or migration; retry instead of exiting.
+                    print("DB 일시 오류", type(error).__name__)
+                    await asyncio.sleep(5)
 
         await asyncio.gather(crawl(), serve(poll), serve(drain))
 
