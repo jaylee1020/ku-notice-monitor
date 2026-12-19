@@ -3,15 +3,13 @@
 import asyncio
 import os
 import time
+from datetime import datetime
 from functools import partial
 from itertools import batched
-from typing import Literal
 
-from .analysis_models import AudienceFit, InterestFit, NoticeAssessment
+from .analysis_models import NoticeAssessment
 from .bot import Bot
-from .classification import classify_assessment
 from .config import load_config
-from .eligibility import apply_profile_eligibility
 from .feeds import BoardFeedState, enrich_articles_with_body
 from .followups import keyboard_for, notice_ref, record_classification, track_notices
 from .main import (
@@ -30,11 +28,11 @@ from .models import Article, ClassifiedNotice
 from .net import ContentCache, FileContentCache, HostRateLimiter, MemoryContentCache, RobotsChecker
 from .notifier import build_digest_messages, build_urgent_messages, call_telegram, telegram_session
 from .openai_classifier import analyze_with_openai
-from .profile_models import PreferenceKind
+from .personalization import personalize
 from .state import enqueue_digest, filter_new_articles, get_pending_digest, mark_as_seen, prune_crawl, seed_new_boards
 from .storage import Storage, User, open_storage
 from .transport import Transport
-from .util import now_kst
+from .util import KST, next_unmuted_timestamp, now_kst
 
 
 class StorageFeedStateStore:
@@ -105,42 +103,6 @@ async def shared_facts(
     return facts
 
 
-def personalize(
-    article: Article,
-    facts: NoticeAssessment | None,
-    user: User,
-    config: dict,
-    *,
-    fallback: NoticeAssessment | None = None,
-) -> ClassifiedNotice:
-    source: Literal["openai", "rules"] = "openai" if facts else "rules"
-    shared = facts or fallback or keyword_fallback(article, {})
-    text = f"{article.title} {article.description} {shared.summary}".casefold()
-    interests = [
-        *user.keywords,
-        *(
-            p.statement.strip().casefold()
-            for p in user.profile.preferences
-            if p.kind == PreferenceKind.PRIORITY and p.statement.strip()
-        ),
-    ]
-    hit = any(word in text for word in interests)
-    excluded = any(
-        p.statement.strip().casefold() in text
-        for p in user.profile.preferences
-        if p.kind == PreferenceKind.EXCLUDE and p.statement.strip()
-    )
-    base = shared.model_copy(
-        update={
-            "audience_fit": AudienceFit.UNKNOWN,
-            "interest_fit": InterestFit.HIGH if hit and not excluded else InterestFit.LOW,
-            "interest_reason": "구독 키워드 또는 관심사 일치" if hit else "일치 없음",
-        }
-    )
-    matched = apply_profile_eligibility(base, user.profile)
-    return classify_assessment(article, matched, source=source, **config["classification"])
-
-
 def html_payload(text: str, markup: dict | None = None) -> dict:
     payload: dict = {"text": text, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
     if markup:
@@ -157,6 +119,7 @@ def queue_for_user(
     fallback: dict[str, NoticeAssessment],
 ) -> None:
     now = now_kst()
+    mute_due = next_unmuted_timestamp(now, user.quiet_start, user.quiet_end)
     settings = config["notifications"]
     state = user.followups
     tracked = state.get("tracked_notices", {})
@@ -197,6 +160,7 @@ def queue_for_user(
                 version(match.article),
                 f"notice:{i}",
                 html_payload(part, markup if i == len(parts) - 1 else None),
+                due=mute_due,
                 board=match.article.board_id,
             )
     # Keep boards separate so an unsubscribe can cancel only that board's queued summary.
@@ -208,7 +172,14 @@ def queue_for_user(
         for board, group in groups.items():
             parts = build_digest_messages(group, calendar_links=settings["calendar_links"])
             for i, part in enumerate(parts):
-                db.enqueue(user.chat_id, f"digest:{board}:{today}", "digest:" + str(i), html_payload(part), board=board)
+                db.enqueue(
+                    user.chat_id,
+                    f"digest:{board}:{today}",
+                    "digest:" + str(i),
+                    html_payload(part),
+                    due=mute_due,
+                    board=board,
+                )
         state["pending_digest"] = []
         state["last_digest_enqueued_date"] = today
     stats = _new_stats()
@@ -222,15 +193,17 @@ def queue_for_user(
 def enqueue_followup(db: Storage, user: User, item: dict, due: float = 0) -> None:
     """Use the same delivery keys for current and imported outbox entries."""
     payload = html_payload(item["text"], item.get("reply_markup"))
+    target_dt = datetime.fromtimestamp(due, KST) if due > 0 else now_kst()
+    effective_due = max(due, next_unmuted_timestamp(target_dt, user.quiet_start, user.quiet_end))
     if item["kind"] == "reminder":
         prefix, _, rest = str(item.get("dedup_key") or item.get("metadata", {}).get("group_id", "")).partition(":")
         ref, _, _ = rest.partition(":")
         if prefix == "reminder" and ref:
             record = user.followups.get("tracked_notices", {}).get(ref, {})
             board = record.get("notice", {}).get("article", {}).get("board_id")
-            db.enqueue(user.chat_id, ref, "reminder:" + item["id"], payload, due, board=board)
+            db.enqueue(user.chat_id, ref, "reminder:" + item["id"], payload, effective_due, board=board)
             return
-    db.enqueue(user.chat_id, item["id"], item["kind"], payload, due)
+    db.enqueue(user.chat_id, item["id"], item["kind"], payload, effective_due)
 
 
 async def collect(db: Storage, config: dict, interval: int) -> None:

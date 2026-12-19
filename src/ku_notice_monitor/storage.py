@@ -29,6 +29,8 @@ class User(BaseModel):
     followups: dict = Field(default_factory=dict)
     last_batch: float = 0
     consent_at: float = Field(default_factory=time.time)
+    quiet_start: int | None = None
+    quiet_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,10 @@ class Storage(Protocol):
     def delete(self, chat_id: int) -> None: ...
     def analysis(self, version: str) -> dict | None: ...
     def cache(self, version: str, article: Article, result: dict) -> None: ...
+    def recent_notices(
+        self, boards: set[int], board_names: dict[int, str], limit: int = 20
+    ) -> list[tuple[Article, dict]]: ...
+    def reschedule_quiet(self, chat_id: int, now: float, unmute_at: float) -> None: ...
     def enqueue(
         self, chat_id: int, notice: str, kind: str, payload: dict, due: float = 0, board: int | None = None
     ) -> bool: ...
@@ -69,7 +75,7 @@ class Storage(Protocol):
     def record_run(self, counts: dict[str, int]) -> None: ...
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -99,6 +105,15 @@ def migrate(db: sqlite3.Connection) -> None:
         CREATE TABLE checkpoint (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE runs (at REAL NOT NULL, counts TEXT NOT NULL);
         PRAGMA user_version=1;
+        COMMIT;
+        """)
+        version = 1
+    if version == 1:
+        db.executescript("""
+        BEGIN IMMEDIATE;
+        ALTER TABLE users ADD COLUMN quiet_start INTEGER;
+        ALTER TABLE users ADD COLUMN quiet_end INTEGER;
+        PRAGMA user_version=2;
         COMMIT;
         """)
 
@@ -161,12 +176,13 @@ class SQLiteStorage:
         self.db.execute(
             """
             INSERT INTO users(chat_id,status,profile_text,profile,boards,keywords,awaiting_profile,
-                              followups,consent_at,last_batch,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                              followups,consent_at,last_batch,created_at,updated_at,quiet_start,quiet_end)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(chat_id) DO UPDATE SET status=excluded.status,profile_text=excluded.profile_text,
                 profile=excluded.profile,boards=excluded.boards,keywords=excluded.keywords,
                 awaiting_profile=excluded.awaiting_profile,followups=excluded.followups,
-                last_batch=excluded.last_batch,updated_at=excluded.updated_at
+                last_batch=excluded.last_batch,updated_at=excluded.updated_at,
+                quiet_start=excluded.quiet_start,quiet_end=excluded.quiet_end
         """,
             (
                 user.chat_id,
@@ -181,6 +197,8 @@ class SQLiteStorage:
                 user.last_batch,
                 now,
                 now,
+                user.quiet_start,
+                user.quiet_end,
             ),
         )
         # Cancel stale notifications on pause/block or unsubscribe. Keep the deduplication record.
@@ -210,6 +228,78 @@ class SQLiteStorage:
             "INSERT OR REPLACE INTO notices VALUES(?,?,?,?,?,?)",
             (version, article.board_id, article.link, article.title, article.fingerprint, json.dumps(result)),
         )
+
+    def recent_notices(
+        self, boards: set[int], board_names: dict[int, str], limit: int = 20
+    ) -> list[tuple[Article, dict]]:
+        if not boards or limit <= 0:
+            return []
+        placeholders = ",".join("?" for _ in boards)
+        rows = self.db.execute(
+            f"""
+            SELECT version, board, url, title, analysis
+            FROM notices
+            WHERE board IN ({placeholders})
+            ORDER BY rowid DESC
+            LIMIT ?
+            """,
+            (*sorted(boards), limit * 3),
+        ).fetchall()
+        results: list[tuple[Article, dict]] = []
+        seen_keys: set[tuple[int, str]] = set()
+        for row in rows:
+            board_id = int(row["board"])
+            version_str = str(row["version"])
+            parts = version_str.split(":", 2)
+            article_id = parts[1] if len(parts) >= 2 else version_str
+            dedup_key = (board_id, article_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            article = Article(
+                id=article_id,
+                title=str(row["title"] or ""),
+                link=str(row["url"] or ""),
+                pub_date="",
+                author="",
+                description="",
+                board_name=board_names.get(board_id, f"게시판 {board_id}"),
+                board_id=board_id,
+                view_count=0,
+                is_pinned=False,
+                attachment_count=0,
+            )
+            results.append((article, json.loads(row["analysis"])))
+            if len(results) >= limit:
+                break
+        return results
+
+    def reschedule_quiet(self, chat_id: int, now: float, unmute_at: float) -> None:
+        if unmute_at > now:
+            self.db.execute(
+                """
+                UPDATE outbox
+                SET due = max(due, ?)
+                WHERE delivery_id IN (
+                    SELECT id FROM deliveries
+                    WHERE chat_id=? AND status='pending' AND kind != 'reply'
+                )
+                """,
+                (unmute_at, chat_id),
+            )
+        else:
+            self.db.execute(
+                """
+                UPDATE outbox
+                SET due = ?
+                WHERE due > ? AND delivery_id IN (
+                    SELECT id FROM deliveries
+                    WHERE chat_id=? AND status='pending'
+                      AND (kind LIKE 'notice:%' OR kind LIKE 'digest:%' OR kind = 'broadcast')
+                )
+                """,
+                (now, now, chat_id),
+            )
 
     def enqueue(
         self, chat_id: int, notice: str, kind: str, payload: dict, due: float = 0, board: int | None = None

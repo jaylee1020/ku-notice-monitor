@@ -20,8 +20,28 @@ _ITEM_SEPARATOR = "\n\n"
 _TELEGRAM_API = "https://api.telegram.org"
 _TELEGRAM_TIMEOUT_SECONDS = 20
 _RECIPIENT_ERRORS = (
-    "chat not found", "user is deactivated", "bot was blocked", "not enough rights",
-    "user not found", "user_id_invalid", "peer_id_invalid", "bot can't initiate conversation",
+    "chat not found",
+    "user is deactivated",
+    "bot was blocked",
+    "bot was kicked",
+    "not enough rights",
+    "user not found",
+    "user_id_invalid",
+    "peer_id_invalid",
+    "bot can't initiate conversation",
+    "chat was deleted",
+    "chat is deactivated",
+    "group chat was deactivated",
+    "account is deleted",
+)
+_DELETED_CHAT_HINTS = (
+    "chat not found",
+    "user is deactivated",
+    "user not found",
+    "chat was deleted",
+    "chat is deactivated",
+    "group chat was deactivated",
+    "account is deleted",
 )
 
 
@@ -42,6 +62,7 @@ class TelegramDeliveryError(RuntimeError):
         retry_after: int | None = None,
         code: int | None = None,
         blocked: bool = False,
+        deactivation_reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.permanent = permanent
@@ -49,6 +70,7 @@ class TelegramDeliveryError(RuntimeError):
         self.retry_after = retry_after
         self.code = code
         self.blocked = blocked or code == 403
+        self.deactivation_reason = deactivation_reason or ("blocked" if self.blocked else None)
 
 
 class TelegramNotConfiguredError(TelegramDeliveryError):
@@ -633,12 +655,16 @@ def _error_from_response(status: int, payload: dict) -> TelegramDeliveryError:
         )
     lowered = description.lower()
     blocked = code == 403 or (code == 400 and any(hint in lowered for hint in _RECIPIENT_ERRORS))
+    reason: str | None = None
+    if blocked:
+        reason = "deleted_chat" if any(hint in lowered for hint in _DELETED_CHAT_HINTS) else "blocked"
     return TelegramDeliveryError(
         f"텔레그램 API 오류 {code}: {description}",
         code=code,
         permanent=code == 400 and not blocked,
         configuration=code in {401, 404},
         blocked=blocked,
+        deactivation_reason=reason,
     )
 
 

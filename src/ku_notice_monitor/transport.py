@@ -9,6 +9,7 @@ from .bot import Bot
 from .notifier import TelegramDeliveryError, html_to_plain_text
 from .state import MAX_DELIVERY_ATTEMPTS
 from .storage import Storage
+from .util import now_kst
 
 
 class Transport:
@@ -39,6 +40,15 @@ class Transport:
         self.next_chat[cid] = now + 1
         self.db.put("next_send", now + max(0.04, delay))
 
+    def _deactivate_recipient(self, chat_id: int, error: TelegramDeliveryError) -> None:
+        user = self.db.user(chat_id)
+        if user:
+            user.status = "blocked"
+            user.followups["deactivated_reason"] = error.deactivation_reason or "blocked"
+            user.followups["deactivated_at"] = now_kst().isoformat()
+            self.db.save(user)
+        self.counts["blocked"] += 1
+
     async def poll(self, bot: Bot) -> None:
         if time.time() < self.db.get("retry_after", 0):
             return
@@ -68,6 +78,10 @@ class Transport:
                 try:
                     await self.api("answerCallbackQuery", {"callback_query_id": transient.callback})
                 except TelegramDeliveryError as error:
+                    if error.blocked:
+                        with self.db.transaction():
+                            self._deactivate_recipient(transient.chat_id, error)
+                        continue
                     if error.retry_after:
                         with self.db.transaction():
                             self.db.put("retry_after", time.time() + error.retry_after)
@@ -77,7 +91,9 @@ class Transport:
                     try:
                         await self.send(transient.chat_id, transient.payload)
                     except TelegramDeliveryError as error:
-                        if error.retry_after:
+                        if error.blocked:
+                            self._deactivate_recipient(transient.chat_id, error)
+                        elif error.retry_after:
                             self.db.put("retry_after", time.time() + error.retry_after)
                             break
                     self.cooldown(transient.chat_id)
@@ -97,11 +113,7 @@ class Transport:
                 except TelegramDeliveryError as error:
                     self.cooldown(item.chat_id)
                     if error.blocked:
-                        user = self.db.user(item.chat_id)
-                        if user:
-                            user.status = "blocked"
-                            self.db.save(user)
-                        self.counts["blocked"] += 1
+                        self._deactivate_recipient(item.chat_id, error)
                         continue
                     if error.permanent and "message is not modified" in str(error).lower():
                         self.db.finish(item, time.time())
