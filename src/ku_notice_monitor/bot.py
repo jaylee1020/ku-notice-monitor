@@ -9,9 +9,26 @@ from typing import Literal
 
 from .analysis_models import NoticeAssessment
 from .boards import CollegeGroup, default_board_ids, group_boards_by_college
+from .delivery import (
+    DEFAULT_DIGEST_HOUR_KST,
+    DIGEST_HOUR_PRESETS,
+    effective_digest_hour,
+    format_delivery_mode,
+    next_digest_datetime,
+    parse_digest_hour,
+    sync_digest_schedule,
+)
 from .followups import apply_button_press, keyboard_for
 from .personalization import personalize
 from .profile import ProfileResolutionError, resolve_profile_snapshot
+from .search import (
+    SearchQuery,
+    execute_search,
+    parse_search_query,
+    render_search_response,
+    resolve_period_preset,
+    search_help_payload,
+)
 from .storage import Storage, User
 from .util import KST, format_quiet_hours, next_unmuted_timestamp, now_kst, parse_quiet_hours
 
@@ -19,22 +36,26 @@ INTRO = (
     "안녕하세요! 건국대학교 공지 알리미입니다.\n"
     "구독한 게시판과 내 조건(키워드·프로필)에 맞는 공지만 골라 텔레그램으로 알려드립니다.\n\n"
     "시작 전 개인정보 안내:\n"
-    "· 동의하면 채팅 ID, 프로필 원문과 분석 결과, 구독 설정, 방해금지 시간, 동의 시각, "
-    "알림·피드백 기록을 탈퇴 시까지 운영 DB에 저장합니다.\n"
+    "· 동의하면 채팅 ID, 프로필 원문과 분석 결과, 구독 설정, 알림 방식·요약 시각, 조용한 시간(방해금지), "
+    "동의 시각, 알림·피드백 기록을 탈퇴 시까지 운영 DB에 저장합니다.\n"
     "· 프로필을 입력하면 구조화를 위해 OpenAI에 원문을 전송합니다. 이름·학번·연락처는 적지 마세요.\n"
     "· 언제든 /stop 명령으로 모든 저장 데이터를 즉시 삭제할 수 있습니다. (텔레그램 대화는 별도 삭제)"
 )
 
 HELP = (
     "건국대 공지 알리미 명령어 안내\n\n"
+    "공지 검색\n"
+    "· /search — 저장된 공지 검색 (키워드 · 게시판 · 기간)\n"
+    "  예: /search 장학금 · /search 수강신청 게시판:학사공지 · /search 인턴 기간:30일\n\n"
     "시작 및 설정\n"
     "· /start — 처음 설정 마법사 실행 (게시판 · 키워드/프로필 · 미리보기)\n"
-    "· /settings — 구독 설정 한눈에 보기 및 변경\n"
+    "· /settings — 구독·요약·조용한 시간 설정 한눈에 보기 및 변경\n"
     "· /boards — 구독 게시판 선택\n"
     "· /keywords — 관심 키워드 관리 (+추가 / -삭제)\n"
     "· /profile — 학과·학년·재학 여부·관심사 설정\n\n"
-    "알림 제어\n"
-    "· /mute — 방해금지 시간 설정 (예: /mute 23 07, /mute off)\n"
+    "알림 방식 및 제어\n"
+    "· /digest — 알림 방식 설정 (즉시 알림 / 하루 요약 시각, 예: /digest 09, /digest 21:00, /digest off)\n"
+    "· /mute — 조용한 시간(방해금지) 설정 (종료 후 한 번에 수신, 예: /mute 23 07, /mute off)\n"
     "· /pause — 알림 일시정지 · /resume — 알림 재개\n"
     "· /status — 현재 구독 상태 확인\n\n"
     "기타\n"
@@ -92,7 +113,12 @@ def board_choices(user: User, boards: dict[int, str], *, with_back: bool = False
     )
 
 
-def _format_user_summary(user: User, boards: dict[int, str]) -> str:
+def _format_user_summary(
+    user: User,
+    boards: dict[int, str],
+    *,
+    default_digest_hour: int = DEFAULT_DIGEST_HOUR_KST,
+) -> str:
     board_names = [name for key, name in boards.items() if key in user.boards]
     if len(board_names) > 12:
         board_text = ", ".join(board_names[:12]) + f" 외 {len(board_names) - 12}개"
@@ -100,14 +126,20 @@ def _format_user_summary(user: User, boards: dict[int, str]) -> str:
         board_text = ", ".join(board_names) if board_names else "없음"
     kw_text = ", ".join(user.keywords) if user.keywords else "없음"
     profile_text = user.profile.summary or ("등록됨" if user.profile_text else "미등록")
+    delivery_text = format_delivery_mode(
+        user.delivery_mode,
+        user.digest_hour,
+        default_hour=default_digest_hour,
+    )
     quiet_text = format_quiet_hours(user.quiet_start, user.quiet_end)
     status_text = _STATUS_LABELS.get(user.status, user.status)
     return (
         f"· 상태: {status_text}\n"
+        f"· 알림 방식: {delivery_text}\n"
+        f"· 조용한 시간(방해금지): {quiet_text}\n"
         f"· 게시판 ({len(board_names)}개): {board_text}\n"
         f"· 키워드 ({len(user.keywords)}개): {kw_text}\n"
-        f"· 프로필: {profile_text}\n"
-        f"· 방해금지: {quiet_text}"
+        f"· 프로필: {profile_text}"
     )
 
 
@@ -278,7 +310,7 @@ class Bot:
                 f"· 구독자: 구독 {summary.get('active', 0)} · 정지 {summary.get('paused', 0)} · "
                 f"차단 {summary.get('blocked', 0)} (전체 {summary['total_users']}명)",
                 f"· 설정: 프로필 {summary['with_profile']}명 · 키워드 {summary['with_keywords']}명 · "
-                f"방해금지 {summary['with_quiet_hours']}명",
+                f"방해금지 {summary['with_quiet_hours']}명 · 하루 요약 {summary.get('with_digest_mode', 0)}명",
                 f"· 발송 대기열: 대기 {summary.get('pending', 0)} · 지연 {summary['delayed']} · "
                 f"실패 대기 {summary.get('failed', 0)}",
                 f"· 최근 24시간: 발송 {summary['sent_24h']}건 · 실행 {summary['runs_24h']}회 "
@@ -573,7 +605,7 @@ class Bot:
             *self._build_preview_lines(user, limit=5),
             "",
             "현재 선택한 설정:",
-            _format_user_summary(user, self.boards),
+            _format_user_summary(user, self.boards, default_digest_hour=self._default_digest_hour()),
         ]
         rows = [
             [{"text": "✅ 이 설정으로 시작하기", "callback_data": "ob:confirm"}],
@@ -585,7 +617,11 @@ class Bot:
         return reply("\n".join(lines), rows)
 
     def _settings_home(self, user: User, *, notice: str | None = None) -> dict:
-        lines = ["⚙️ 구독 설정", "", _format_user_summary(user, self.boards)]
+        lines = [
+            "⚙️ 구독 설정",
+            "",
+            _format_user_summary(user, self.boards, default_digest_hour=self._default_digest_hour()),
+        ]
         if notice:
             lines.extend(["", notice])
         pause_btn = (
@@ -600,13 +636,16 @@ class Bot:
             ],
             [
                 {"text": "👤 프로필 수정", "callback_data": "settings:profile"},
-                {"text": "🌙 방해금지 설정", "callback_data": "settings:mute"},
+                {"text": "📬 알림 방식 · 요약", "callback_data": "settings:digest"},
+            ],
+            [
+                {"text": "🌙 조용한 시간", "callback_data": "settings:mute"},
+                {"text": "👀 공지 미리보기", "callback_data": "settings:preview"},
             ],
             [
                 pause_btn,
-                {"text": "👀 공지 미리보기", "callback_data": "settings:preview"},
+                {"text": "🔄 처음부터 다시 설정", "callback_data": "ob:step:boards"},
             ],
-            [{"text": "🔄 처음부터 다시 설정", "callback_data": "ob:step:boards"}],
         ]
         return reply("\n".join(lines), rows)
 
@@ -631,12 +670,83 @@ class Bot:
         rows.append([{"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:home"}])
         return reply("\n".join(lines), rows)
 
+    def _default_digest_hour(self) -> int:
+        return int(self.config.get("notifications", {}).get("digest_hour_kst", DEFAULT_DIGEST_HOUR_KST))
+
+    def _digest_menu(self, user: User, *, with_back: bool = False, notice: str | None = None) -> dict:
+        default_hour = self._default_digest_hour()
+        active_hour = effective_digest_hour(user, self.config)
+        mode_text = format_delivery_mode(user.delivery_mode, user.digest_hour, default_hour=default_hour)
+        lines = [
+            "📬 알림 방식 · 하루 요약 설정 (한국 시각 기준)",
+            f"현재 설정: {mode_text}",
+        ]
+        if user.delivery_mode == "digest":
+            next_dt = next_digest_datetime(now_kst(), active_hour, user)
+            day_label = "오늘" if next_dt.date() == now_kst().date() else "내일"
+            lines.append(f"다음 하루 요약 예정: {day_label} {next_dt:%H:%M} (KST)")
+        lines.extend(
+            [
+                "",
+                "· 즉시 알림: 중요 공지는 바로 받고, 일반 관심 공지는 정해진 시각에 요약으로 받습니다.",
+                "· 하루 요약: 모든 맞춤 공지를 하루 한 번, 선택한 시각에 한꺼번에 묶어 받습니다.",
+                "직접 입력 예: /digest 09 · /digest 21:00 · /digest off",
+            ]
+        )
+        if notice:
+            lines.extend(["", notice])
+
+        rows: list[list[dict[str, str]]] = [
+            [
+                {
+                    "text": ("✅ " if user.delivery_mode == "immediate" else "▫️ ") + "⚡ 즉시 알림",
+                    "callback_data": "digest:mode:immediate",
+                },
+                {
+                    "text": ("✅ " if user.delivery_mode == "digest" else "▫️ ") + "📬 하루 요약",
+                    "callback_data": "digest:mode:digest",
+                },
+            ]
+        ]
+        hour_buttons = [
+            {
+                "text": (("✅ " if active_hour == h else "") + f"{h:02d}:00"),
+                "callback_data": f"digest:hour:{h}",
+            }
+            for h in DIGEST_HOUR_PRESETS
+        ]
+        rows.extend(_chunk_buttons(hour_buttons, 3))
+        if with_back:
+            rows.append([{"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:home"}])
+        return reply("\n".join(lines), rows)
+
+    def _apply_digest(
+        self,
+        user: User,
+        mode: Literal["immediate", "digest"],
+        hour: int | None = None,
+    ) -> str:
+        user.delivery_mode = mode
+        if hour is not None:
+            user.digest_hour = hour
+        active_hour = effective_digest_hour(user, self.config)
+        now = now_kst()
+        sync_digest_schedule(user, now, active_hour)
+        if mode == "immediate":
+            return "알림 방식을 '즉시 알림'으로 변경했습니다. 중요 공지는 도착 즉시 알려드립니다."
+        next_dt = next_digest_datetime(now, active_hour, user)
+        day_label = "오늘" if next_dt.date() == now.date() else "내일"
+        return (
+            f"알림 방식을 '하루 요약 (매일 {active_hour:02d}:00 KST)'으로 설정했습니다.\n"
+            f"다음 요약은 {day_label} {next_dt:%H:%M} (KST)에 묶어 보내드립니다."
+        )
+
     def _mute_menu(self, user: User, *, with_back: bool = False, notice: str | None = None) -> dict:
         quiet_text = format_quiet_hours(user.quiet_start, user.quiet_end)
         lines = [
-            "🌙 방해금지 시간 설정 (한국 시각 기준)",
+            "🌙 조용한 시간(방해금지) 설정 (한국 시각 기준)",
             f"현재 설정: {quiet_text}",
-            "방해금지 시간 동안 도착한 공지는 해제 시각에 모아 보내드립니다.",
+            "조용한 시간 동안 도착한 알림은 종료 시각에 한 번에 모아 보내드립니다.",
             "직접 입력 예: /mute 23 07 · /mute 23:00-07:00 · /mute off",
         ]
         if notice:
@@ -650,7 +760,7 @@ class Bot:
         ]
         rows: list[list[dict[str, str]]] = [
             preset_buttons[:2],
-            [preset_buttons[2], {"text": "🔔 방해금지 해제", "callback_data": "mute:off"}],
+            [preset_buttons[2], {"text": "🔔 조용한 시간 해제", "callback_data": "mute:off"}],
         ]
         if with_back:
             rows.append([{"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:home"}])
@@ -663,8 +773,11 @@ class Bot:
         unmute_at = next_unmuted_timestamp(now, start, end)
         self.db.reschedule_quiet(user.chat_id, now.timestamp(), unmute_at)
         if start is None or end is None:
-            return "방해금지 시간을 해제했습니다. 알림이 즉시 전달됩니다."
-        return f"방해금지 시간을 {format_quiet_hours(start, end)}로 설정했습니다."
+            return "조용한 시간(방해금지)을 해제했습니다. 알림이 즉시 전달됩니다."
+        return (
+            f"조용한 시간(방해금지)을 {format_quiet_hours(start, end)}로 설정했습니다.\n"
+            "이 시간 동안 도착한 알림은 종료 시각에 한 번에 모아 보내드립니다."
+        )
 
     async def _handle_profile_text(self, user: User, value: str) -> dict:
         onboarding = _is_onboarding(user)
@@ -695,10 +808,81 @@ class Bot:
             return self._onboarding_interests(user, notice="✅ 프로필을 저장했습니다.")
         return reply("프로필을 저장했습니다.", [[{"text": "⚙️ 설정 보기", "callback_data": "settings:home"}]])
 
+    def _next_search_sid(self, user: User) -> str:
+        seq = int(user.followups.get("search_seq", 0)) + 1
+        user.followups["search_seq"] = seq
+        return format(seq, "x")
+
+    def _run_search(self, user: User, query: SearchQuery, *, page: int = 0) -> dict:
+        user.followups["last_search"] = query.to_dict()
+        result = execute_search(self.db, user, query, self.boards, page=page)
+        return render_search_response(
+            query,
+            result,
+            has_subscribed_boards=bool(user.boards & set(self.boards)),
+        )
+
+    def _handle_search_command(self, user: User, arg: str) -> dict:
+        sid = self._next_search_sid(user)
+        if not arg:
+            return search_help_payload(sid)
+        query, error = parse_search_query(arg, self.boards, now_kst(), sid=sid)
+        if error is not None:
+            return reply(error)
+        if query is None:
+            return search_help_payload(sid)
+        return self._run_search(user, query, page=0)
+
+    def _handle_search_callback(self, user: User, data: str, msg_id: int) -> dict:
+        if data == "srch:noop":
+            return {}
+        parts = data.split(":")
+        if len(parts) < 3:
+            return reply("만료되었거나 알 수 없는 검색 버튼입니다. /search 로 다시 검색해 주세요.")
+        action = parts[1]
+        sid = parts[2]
+        if action == "q" and len(parts) == 5:
+            scope_raw, period_code = parts[3], parts[4]
+            resolved = resolve_period_preset(period_code, now_kst())
+            if scope_raw not in {"my", "all"} or resolved is None:
+                return reply("만료되었거나 알 수 없는 검색 버튼입니다. /search 로 다시 검색해 주세요.")
+            code, label, since_ts, until_ts = resolved
+            query = SearchQuery(
+                sid=sid,
+                keywords=[],
+                scope="subscribed" if scope_raw == "my" else "all",
+                period_code=code,
+                period_label=label,
+                since_ts=since_ts,
+                until_ts=until_ts,
+            )
+            return {**self._run_search(user, query, page=0), "message_id": msg_id}
+
+        saved = SearchQuery.from_dict(user.followups.get("last_search"))
+        if saved is None or saved.sid != sid:
+            return reply("만료된 검색 결과입니다. /search 로 다시 검색해 주세요.")
+
+        if action == "p" and len(parts) == 4 and parts[3].isdecimal():
+            return {**self._run_search(user, saved, page=int(parts[3])), "message_id": msg_id}
+        if action == "f" and len(parts) == 4:
+            resolved = resolve_period_preset(parts[3], now_kst())
+            if resolved is None:
+                return reply("만료되었거나 알 수 없는 검색 버튼입니다. /search 로 다시 검색해 주세요.")
+            saved.period_code, saved.period_label, saved.since_ts, saved.until_ts = resolved
+            return {**self._run_search(user, saved, page=0), "message_id": msg_id}
+        if action == "s" and len(parts) == 4 and parts[3] in {"all", "my"}:
+            saved.board_ids = None
+            saved.board_label = None
+            saved.scope = "subscribed" if parts[3] == "my" else "all"
+            return {**self._run_search(user, saved, page=0), "message_id": msg_id}
+        return reply("만료되었거나 알 수 없는 검색 버튼입니다. /search 로 다시 검색해 주세요.")
+
     async def _handle_callback(self, user: User, data: str, message: dict) -> dict:
         msg_id = message["message_id"]
-        if data in {"ob:noop", "br:noop"}:
+        if data in {"ob:noop", "br:noop", "srch:noop"}:
             return {}
+        if data.startswith("srch:"):
+            return self._handle_search_callback(user, data, msg_id)
         if data == "consent":
             return self._onboarding_boards(user, notice="환영합니다! 간단한 3단계 설정을 시작합니다.")
         if data.startswith("ob:gp:") or data.startswith("br:gp:"):
@@ -846,8 +1030,8 @@ class Bot:
             user.status = "active"
             text = (
                 "🎉 설정이 완료되었습니다! 이제 맞춤 공지를 알려드릴게요.\n\n"
-                + _format_user_summary(user, self.boards)
-                + "\n\n언제든 /settings 로 설정을 바꾸거나 /mute 로 방해금지 시간을 지정할 수 있습니다."
+                + _format_user_summary(user, self.boards, default_digest_hour=self._default_digest_hour())
+                + "\n\n언제든 /settings 에서 하루 요약·조용한 시간을 설정하거나 /search 로 공지를 검색할 수 있습니다."
             )
             return {
                 **reply(text, [[{"text": "⚙️ 설정 보기", "callback_data": "settings:home"}]]),
@@ -892,6 +1076,21 @@ class Bot:
         if data == "settings:mute":
             _clear_input_modes(user)
             return {**self._mute_menu(user, with_back=True), "message_id": msg_id}
+        if data == "settings:digest":
+            _clear_input_modes(user)
+            return {**self._digest_menu(user, with_back=True), "message_id": msg_id}
+        if data in {"digest:mode:immediate", "digest:mode:digest"}:
+            target_mode: Literal["immediate", "digest"] = (
+                "digest" if data.endswith(":digest") else "immediate"
+            )
+            notice = self._apply_digest(user, target_mode)
+            return {**self._digest_menu(user, with_back=True, notice=notice), "message_id": msg_id}
+        if data.startswith("digest:hour:"):
+            raw_hour = data[len("digest:hour:") :]
+            if raw_hour.isdecimal() and 0 <= int(raw_hour) <= 23:
+                notice = self._apply_digest(user, "digest", int(raw_hour))
+                return {**self._digest_menu(user, with_back=True, notice=notice), "message_id": msg_id}
+            return reply("만료되었거나 올바르지 않은 요약 시각 버튼입니다. /digest 로 다시 설정해 주세요.")
         if data == "settings:toggle_pause":
             if user.status == "paused":
                 user.status = "active"
@@ -943,10 +1142,30 @@ class Bot:
     async def subscriber(self, user: User, command: str, arg: str, text: str, data: str, message: dict) -> dict:
         if data:
             return await self._handle_callback(user, data, message)
+        if command == "/search":
+            return self._handle_search_command(user, arg)
         if command == "/settings":
             return self._settings_home(user)
         if command == "/boards":
             return self._boards_menu(user)
+        if command == "/digest":
+            if not arg:
+                return self._digest_menu(user)
+            lowered = arg.casefold()
+            if lowered in {"off", "immediate", "즉시", "해제", "끄기"}:
+                notice = self._apply_digest(user, "immediate")
+                return self._digest_menu(user, notice=notice)
+            if lowered in {"on", "digest", "요약", "켜기"}:
+                notice = self._apply_digest(user, "digest")
+                return self._digest_menu(user, notice=notice)
+            parsed_hour = parse_digest_hour(arg)
+            if parsed_hour is None:
+                return self._digest_menu(
+                    user,
+                    notice="⚠️ 시각 형식을 인식하지 못했습니다. 예: /digest 09, /digest 21:00, /digest off",
+                )
+            notice = self._apply_digest(user, "digest", parsed_hour)
+            return self._digest_menu(user, notice=notice)
         if command == "/mute":
             if not arg:
                 return self._mute_menu(user)
@@ -1003,7 +1222,10 @@ class Bot:
             )
             return reply(text)
         if command == "/status":
-            return reply("📋 현재 구독 상태\n\n" + _format_user_summary(user, self.boards))
+            return reply(
+                "📋 현재 구독 상태\n\n"
+                + _format_user_summary(user, self.boards, default_digest_hour=self._default_digest_hour())
+            )
         if command.startswith("/"):
             return reply(
                 f"알 수 없는 명령어입니다: {command}\n"

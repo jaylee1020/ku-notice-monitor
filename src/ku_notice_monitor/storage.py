@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from .models import Article
 from .profile import empty_profile_snapshot
 from .profile_models import ProfileSnapshot
+from .util import parse_notice_timestamp
 
 
 class User(BaseModel):
@@ -32,6 +33,8 @@ class User(BaseModel):
     consent_at: float = Field(default_factory=time.time)
     quiet_start: int | None = None
     quiet_end: int | None = None
+    delivery_mode: Literal["immediate", "digest"] = "immediate"
+    digest_hour: int | None = Field(default=None, ge=0, le=23)
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,32 @@ class Pending:
     has_more: bool = True
     quiet_start: int | None = None
     quiet_end: int | None = None
+    kind: str = ""
+    quiet_deferred: bool = False
+
+
+@dataclass(frozen=True)
+class NoticeSearchHit:
+    version: str
+    board_id: int
+    board_name: str
+    article_id: str
+    title: str
+    url: str
+    pub_date: str
+    published_at: float | None
+    summary: str
+    deadline: str | None
+
+
+@dataclass(frozen=True)
+class NoticeSearchPage:
+    items: list[NoticeSearchHit]
+    total_matches: int
+    page: int
+    page_size: int
+    capped: bool
+    max_results: int
 
 
 class Storage(Protocol):
@@ -63,6 +92,18 @@ class Storage(Protocol):
     def recent_notices(
         self, boards: set[int], board_names: dict[int, str], limit: int = 20
     ) -> list[tuple[Article, dict]]: ...
+    def search_notices(
+        self,
+        *,
+        keywords: Sequence[str] = (),
+        board_ids: Sequence[int] | None = None,
+        board_names: dict[int, str] | None = None,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+        page: int = 0,
+        page_size: int = 5,
+        max_results: int = 50,
+    ) -> NoticeSearchPage: ...
     def reschedule_quiet(self, chat_id: int, now: float, unmute_at: float) -> None: ...
     def enqueue(
         self,
@@ -80,6 +121,9 @@ class Storage(Protocol):
     def cancel_reminders(self, chat_id: int, ref: str) -> None: ...
     def next_message(self) -> Pending | None: ...
     def next_messages(self, limit: int = 50, *, ready_before: float | None = None) -> list[Pending]: ...
+    def ready_quiet_deferred(
+        self, chat_id: int, *, ready_before: float, limit: int = 50
+    ) -> list[Pending]: ...
     def finish(
         self,
         item: Pending,
@@ -90,6 +134,14 @@ class Storage(Protocol):
         replacement: dict | None = None,
         update_remaining_due: bool = True,
     ) -> None: ...
+    def finish_batch(
+        self,
+        items: Sequence[Pending],
+        now: float,
+        retry: float | None = None,
+        *,
+        failed: bool = False,
+    ) -> None: ...
     def stats(self) -> dict[str, int]: ...
     def admin_summary(self, *, now: float | None = None) -> dict[str, Any]: ...
     def record_run(self, counts: dict[str, int]) -> None: ...
@@ -97,7 +149,16 @@ class Storage(Protocol):
     def mark_update_processed(self, update_id: int, now: float | None = None) -> bool: ...
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_search_text(title: str, summary: str, description: str = "") -> str:
+    parts = [part.strip() for part in (title, summary, description[:500]) if part and part.strip()]
+    return " ".join(parts)
 
 
 def migrate(db: sqlite3.Connection) -> None:
@@ -168,6 +229,52 @@ def _migrate_locked(db: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS processed_updates_at ON processed_updates(processed_at);
         PRAGMA user_version=4;
+        """)
+        version = 4
+    if version == 4:
+        user_cols = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+        if "delivery_mode" not in user_cols:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'immediate' "
+                "CHECK(delivery_mode IN ('immediate','digest'))"
+            )
+        if "digest_hour" not in user_cols:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN digest_hour INTEGER "
+                "CHECK(digest_hour IS NULL OR (digest_hour >= 0 AND digest_hour <= 23))"
+            )
+        notice_cols = {row[1] for row in db.execute("PRAGMA table_info(notices)")}
+        if "pub_date" not in notice_cols:
+            db.execute("ALTER TABLE notices ADD COLUMN pub_date TEXT NOT NULL DEFAULT ''")
+        if "published_at" not in notice_cols:
+            db.execute("ALTER TABLE notices ADD COLUMN published_at REAL")
+        if "cached_at" not in notice_cols:
+            db.execute("ALTER TABLE notices ADD COLUMN cached_at REAL")
+        if "search_text" not in notice_cols:
+            db.execute("ALTER TABLE notices ADD COLUMN search_text TEXT NOT NULL DEFAULT ''")
+        outbox_cols = {row[1] for row in db.execute("PRAGMA table_info(outbox)")}
+        if "quiet_deferred" not in outbox_cols:
+            db.execute("ALTER TABLE outbox ADD COLUMN quiet_deferred INTEGER NOT NULL DEFAULT 0")
+        cursor = db.execute("SELECT rowid, title, analysis FROM notices WHERE search_text = '' ORDER BY rowid")
+        while rows := cursor.fetchmany(512):
+            updates: list[tuple[str, int]] = []
+            for row_id, title, raw_analysis in rows:
+                summary = ""
+                try:
+                    parsed = json.loads(raw_analysis)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("summary"), str):
+                        summary = parsed["summary"]
+                except (TypeError, ValueError):
+                    pass
+                combined = _build_search_text(str(title or ""), summary)
+                if combined:
+                    updates.append((combined, row_id))
+            if updates:
+                db.executemany("UPDATE notices SET search_text=? WHERE rowid=?", updates)
+        apply("""
+        CREATE INDEX IF NOT EXISTS notices_board_published ON notices(board, published_at DESC);
+        CREATE INDEX IF NOT EXISTS notices_published_at ON notices(published_at DESC);
+        PRAGMA user_version=5;
         """)
 
 
@@ -246,6 +353,8 @@ class SQLiteStorage:
             consent_at=float(row["consent_at"]),
             quiet_start=row["quiet_start"],
             quiet_end=row["quiet_end"],
+            delivery_mode=row["delivery_mode"],
+            digest_hour=row["digest_hour"],
         )
 
     def user(self, chat_id: int) -> User | None:
@@ -292,13 +401,15 @@ class SQLiteStorage:
         self.db.execute(
             """
             INSERT INTO users(chat_id,status,profile_text,profile,boards,keywords,awaiting_profile,
-                              followups,consent_at,last_batch,created_at,updated_at,quiet_start,quiet_end)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                              followups,consent_at,last_batch,created_at,updated_at,quiet_start,quiet_end,
+                              delivery_mode,digest_hour)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(chat_id) DO UPDATE SET status=excluded.status,profile_text=excluded.profile_text,
                 profile=excluded.profile,boards=excluded.boards,keywords=excluded.keywords,
                 awaiting_profile=excluded.awaiting_profile,followups=excluded.followups,
                 last_batch=excluded.last_batch,updated_at=excluded.updated_at,
-                quiet_start=excluded.quiet_start,quiet_end=excluded.quiet_end
+                quiet_start=excluded.quiet_start,quiet_end=excluded.quiet_end,
+                delivery_mode=excluded.delivery_mode,digest_hour=excluded.digest_hour
         """,
             (
                 user.chat_id,
@@ -315,6 +426,8 @@ class SQLiteStorage:
                 now,
                 user.quiet_start,
                 user.quiet_end,
+                user.delivery_mode,
+                user.digest_hour,
             ),
         )
         # Cancel stale notifications on pause/block or unsubscribe. Keep the deduplication record.
@@ -340,9 +453,151 @@ class SQLiteStorage:
         return json.loads(row[0]) if row else None
 
     def cache(self, version: str, article: Article, result: dict) -> None:
+        now = time.time()
+        published_at = parse_notice_timestamp(article.pub_date)
+        summary = result.get("summary") if isinstance(result, dict) else ""
+        search_text = _build_search_text(
+            article.title,
+            summary if isinstance(summary, str) else "",
+            article.description,
+        )
         self.db.execute(
-            "INSERT OR REPLACE INTO notices VALUES(?,?,?,?,?,?)",
-            (version, article.board_id, article.link, article.title, article.fingerprint, json.dumps(result)),
+            """
+            INSERT OR REPLACE INTO notices(
+                version, board, url, title, hash, analysis, pub_date, published_at, cached_at, search_text
+            ) VALUES(?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                version,
+                article.board_id,
+                article.link,
+                article.title,
+                article.fingerprint,
+                json.dumps(result),
+                article.pub_date or "",
+                published_at if published_at is not None else now,
+                now,
+                search_text,
+            ),
+        )
+
+    def search_notices(
+        self,
+        *,
+        keywords: Sequence[str] = (),
+        board_ids: Sequence[int] | None = None,
+        board_names: dict[int, str] | None = None,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+        page: int = 0,
+        page_size: int = 5,
+        max_results: int = 50,
+    ) -> NoticeSearchPage:
+        safe_page_size = max(1, int(page_size))
+        safe_max = max(safe_page_size, int(max_results))
+        if board_ids is not None and not board_ids:
+            return NoticeSearchPage([], 0, 0, safe_page_size, False, safe_max)
+
+        where: list[str] = []
+        params: list[Any] = []
+
+        if board_ids is not None:
+            safe_boards = sorted({int(bid) for bid in board_ids})
+            placeholders = ",".join("?" for _ in safe_boards)
+            where.append(f"board IN ({placeholders})")
+            params.extend(safe_boards)
+
+        ts_expr = "COALESCE(published_at, cached_at)"
+        if since_ts is not None:
+            where.append(f"{ts_expr} IS NOT NULL AND {ts_expr} >= ?")
+            params.append(float(since_ts))
+        if until_ts is not None:
+            where.append(f"{ts_expr} IS NOT NULL AND {ts_expr} <= ?")
+            params.append(float(until_ts))
+
+        for raw_term in keywords:
+            term = raw_term.strip()
+            if not term:
+                continue
+            pattern = f"%{_escape_like(term.casefold())}%"
+            where.append(
+                "(LOWER(COALESCE(title, '')) LIKE ? ESCAPE '\\' "
+                "OR LOWER(COALESCE(search_text, '')) LIKE ? ESCAPE '\\')"
+            )
+            params.extend((pattern, pattern))
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        sql = (
+            "SELECT version, board, url, title, pub_date, published_at, cached_at, analysis "
+            f"FROM notices {where_sql} "
+            f"ORDER BY COALESCE(published_at, cached_at, 0) DESC, rowid DESC"
+        )
+        matches = self.db.execute(sql, tuple(params))
+
+        seen_keys: set[tuple[int, str]] = set()
+        kept: list[sqlite3.Row] = []
+        total_matches = 0
+        for row in matches:
+            board_id = int(row["board"])
+            version_str = str(row["version"])
+            parts = version_str.split(":", 2)
+            article_id = parts[1] if len(parts) >= 2 else version_str
+            dedup_key = (board_id, article_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            total_matches += 1
+            if len(kept) < safe_max:
+                kept.append(row)
+
+        if not kept:
+            return NoticeSearchPage([], 0, 0, safe_page_size, False, safe_max)
+
+        total_pages = max(1, (len(kept) + safe_page_size - 1) // safe_page_size)
+        clamped_page = max(0, min(int(page), total_pages - 1))
+        start = clamped_page * safe_page_size
+        page_rows = kept[start : start + safe_page_size]
+
+        names = board_names or {}
+        hits: list[NoticeSearchHit] = []
+        for row in page_rows:
+            board_id = int(row["board"])
+            version_str = str(row["version"])
+            parts = version_str.split(":", 2)
+            article_id = parts[1] if len(parts) >= 2 else version_str
+            summary = ""
+            deadline: str | None = None
+            try:
+                parsed = json.loads(row["analysis"])
+                if isinstance(parsed, dict):
+                    if isinstance(parsed.get("summary"), str):
+                        summary = parsed["summary"]
+                    if isinstance(parsed.get("deadline"), str) and parsed["deadline"].strip():
+                        deadline = parsed["deadline"].strip()
+            except (TypeError, ValueError):
+                pass
+            eff_ts = row["published_at"] if row["published_at"] is not None else row["cached_at"]
+            hits.append(
+                NoticeSearchHit(
+                    version=version_str,
+                    board_id=board_id,
+                    board_name=names.get(board_id, f"게시판 {board_id}"),
+                    article_id=article_id,
+                    title=str(row["title"] or ""),
+                    url=str(row["url"] or ""),
+                    pub_date=str(row["pub_date"] or ""),
+                    published_at=float(eff_ts) if eff_ts is not None else None,
+                    summary=summary,
+                    deadline=deadline,
+                )
+            )
+        return NoticeSearchPage(
+            items=hits,
+            total_matches=total_matches,
+            page=clamped_page,
+            page_size=safe_page_size,
+            capped=total_matches > safe_max,
+            max_results=safe_max,
         )
 
     def recent_notices(
@@ -395,12 +650,13 @@ class SQLiteStorage:
         self.db.execute(
             """
             UPDATE outbox SET original_due=coalesce(original_due,due),
-                due=max(coalesce(original_due,due),?,(SELECT next_send FROM users WHERE chat_id=?))
+                due=max(coalesce(original_due,due),?,(SELECT next_send FROM users WHERE chat_id=?)),
+                quiet_deferred=CASE WHEN ? > max(coalesce(original_due,due), ?) THEN 1 ELSE quiet_deferred END
             WHERE delivery_id IN (
                 SELECT id FROM deliveries WHERE chat_id=? AND status='pending' AND kind!='reply'
             )
             """,
-            (max(now, unmute_at), chat_id, chat_id),
+            (max(now, unmute_at), chat_id, unmute_at, now, chat_id),
         )
 
     def enqueue(
@@ -423,10 +679,11 @@ class SQLiteStorage:
         if not row.rowcount:
             return False
         encoded = payload_json if payload_json is not None else json.dumps(payload, ensure_ascii=False)
+        quiet_deferred = 1 if (kind != "reply" and quiet_until > max(due, 0)) else 0
         self.db.execute(
-            """INSERT INTO outbox(delivery_id,payload,due,original_due)
-            SELECT ?,?,max(?,?,next_send),? FROM users WHERE chat_id=?""",
-            (row.lastrowid, encoded, due, quiet_until, due, chat_id),
+            """INSERT INTO outbox(delivery_id,payload,due,original_due,quiet_deferred)
+            SELECT ?,?,max(?,?,next_send),?,? FROM users WHERE chat_id=?""",
+            (row.lastrowid, encoded, due, quiet_until, due, quiet_deferred, chat_id),
         )
         return True
 
@@ -447,12 +704,16 @@ class SQLiteStorage:
 
     def next_message(self) -> Pending | None:
         row = self.db.execute("""
-            SELECT d.id,d.chat_id,o.payload,o.attempts,o.due
+            SELECT d.id,d.chat_id,o.payload,o.attempts,o.due,d.kind,o.quiet_deferred
             FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
             WHERE u.status='active' OR (u.status='paused' AND d.kind='reply')
             ORDER BY o.due,o.delivery_id LIMIT 1
         """).fetchone()
-        return Pending(row[0], row[1], json.loads(row[2]), row[3], row[4]) if row else None
+        return (
+            Pending(row[0], row[1], json.loads(row[2]), row[3], row[4], kind=row[5], quiet_deferred=bool(row[6]))
+            if row
+            else None
+        )
 
     def next_messages(self, limit: int = 50, *, ready_before: float | None = None) -> list[Pending]:
         if limit <= 0:
@@ -461,7 +722,7 @@ class SQLiteStorage:
             rows = self.db.execute(
                 """
                 SELECT d.id,d.chat_id,o.payload,o.attempts,o.due,CASE WHEN d.kind!='reply' THEN u.quiet_start END,
-                       u.quiet_end
+                       u.quiet_end,d.kind,o.quiet_deferred
                 FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
                 WHERE u.status='active' OR (u.status='paused' AND d.kind='reply')
                 ORDER BY o.due,o.delivery_id LIMIT ?
@@ -472,7 +733,7 @@ class SQLiteStorage:
             rows = self.db.execute(
                 """
                 SELECT d.id,d.chat_id,o.payload,o.attempts,o.due,CASE WHEN d.kind!='reply' THEN u.quiet_start END,
-                       u.quiet_end
+                       u.quiet_end,d.kind,o.quiet_deferred
                 FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
                 WHERE o.due <= ? AND (u.status='active' OR (u.status='paused' AND d.kind='reply'))
                 ORDER BY o.due,o.delivery_id LIMIT ?
@@ -486,7 +747,20 @@ class SQLiteStorage:
             if cid in seen_chats:
                 continue
             seen_chats.add(cid)
-            items.append(Pending(row[0], cid, json.loads(row[2]), row[3], row[4], True, row[5], row[6]))
+            items.append(
+                Pending(
+                    row[0],
+                    cid,
+                    json.loads(row[2]),
+                    row[3],
+                    row[4],
+                    True,
+                    row[5],
+                    row[6],
+                    row[7],
+                    bool(row[8]),
+                )
+            )
         if not items:
             return items
         placeholders = ",".join("?" for _ in seen_chats)
@@ -511,8 +785,42 @@ class SQLiteStorage:
                 counts.get(item.chat_id, 1) > 1,
                 item.quiet_start,
                 item.quiet_end,
+                item.kind,
+                item.quiet_deferred,
             )
             for item in items
+        ]
+
+    def ready_quiet_deferred(
+        self, chat_id: int, *, ready_before: float, limit: int = 50
+    ) -> list[Pending]:
+        if limit <= 0:
+            return []
+        rows = self.db.execute(
+            """
+            SELECT d.id,d.chat_id,o.payload,o.attempts,o.due,u.quiet_start,u.quiet_end,d.kind,o.quiet_deferred
+            FROM outbox o JOIN deliveries d ON d.id=o.delivery_id JOIN users u USING(chat_id)
+            WHERE d.chat_id=? AND d.status='pending' AND d.kind!='reply'
+              AND o.quiet_deferred=1 AND o.attempts=0 AND o.due <= ?
+              AND u.status='active'
+            ORDER BY o.due,o.delivery_id LIMIT ?
+            """,
+            (chat_id, ready_before, limit),
+        ).fetchall()
+        return [
+            Pending(
+                row[0],
+                int(row[1]),
+                json.loads(row[2]),
+                row[3],
+                row[4],
+                len(rows) > 1,
+                row[5],
+                row[6],
+                row[7],
+                bool(row[8]),
+            )
+            for row in rows
         ]
 
     def finish(
@@ -545,6 +853,38 @@ class SQLiteStorage:
                 (now + 1, now + 1, item.chat_id),
             )
 
+    def finish_batch(
+        self,
+        items: Sequence[Pending],
+        now: float,
+        retry: float | None = None,
+        *,
+        failed: bool = False,
+    ) -> None:
+        if not items:
+            return
+        chat_id = items[0].chat_id
+        ids = [item.id for item in items]
+        placeholders = ",".join("?" for _ in ids)
+        self.db.execute("UPDATE users SET next_send=? WHERE chat_id=?", (now + 1, chat_id))
+        if retry is not None:
+            self.db.execute(
+                f"""UPDATE outbox SET attempts=attempts+1,original_due=NULL,due=?
+                WHERE delivery_id IN ({placeholders})""",
+                (max(now + 1, retry), *ids),
+            )
+        else:
+            self.db.execute(
+                f"UPDATE deliveries SET status=?,sent_at=? WHERE id IN ({placeholders})",
+                ("failed" if failed else "sent", None if failed else now, *ids),
+            )
+            self.db.execute(f"DELETE FROM outbox WHERE delivery_id IN ({placeholders})", tuple(ids))
+        self.db.execute(
+            """UPDATE outbox SET due=? WHERE due<? AND delivery_id IN
+            (SELECT id FROM deliveries WHERE chat_id=? AND status='pending')""",
+            (now + 1, now + 1, chat_id),
+        )
+
     def stats(self) -> dict[str, int]:
         counts = dict(self.db.execute("SELECT status,count(*) FROM users GROUP BY status"))
         pending, failed = self.db.execute(
@@ -562,7 +902,8 @@ class SQLiteStorage:
                 COUNT(*),
                 COUNT(CASE WHEN profile_text != '' THEN 1 END),
                 COUNT(CASE WHEN keywords != '[]' THEN 1 END),
-                COUNT(CASE WHEN quiet_start IS NOT NULL AND quiet_end IS NOT NULL THEN 1 END)
+                COUNT(CASE WHEN quiet_start IS NOT NULL AND quiet_end IS NOT NULL THEN 1 END),
+                COUNT(CASE WHEN delivery_mode = 'digest' THEN 1 END)
             FROM users
             """
         ).fetchone()
@@ -605,6 +946,7 @@ class SQLiteStorage:
             "with_profile": int(user_row[1]),
             "with_keywords": int(user_row[2]),
             "with_quiet_hours": int(user_row[3]),
+            "with_digest_mode": int(user_row[4]),
             "delayed": delayed,
             "sent_24h": sent_24h,
             "cached_notices": cached_notices,

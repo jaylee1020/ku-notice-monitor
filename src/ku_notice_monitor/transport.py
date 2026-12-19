@@ -6,9 +6,10 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from .bot import Bot
+from .delivery import bundle_quiet_items
 from .notifier import TelegramDeliveryError, html_to_plain_text
 from .state import MAX_DELIVERY_ATTEMPTS
-from .storage import Storage
+from .storage import Pending, Storage
 from .util import next_unmuted_timestamp, now_kst
 
 
@@ -138,8 +139,17 @@ class Transport:
                             self.db.finish(item, time.time(), failed=True)
                             self.counts["failed"] += 1
                             continue
+                        bundled_items: list[Pending] = [item]
+                        send_payload = item.payload
+                        if item.quiet_deferred and item.attempts == 0 and item.kind != "reply":
+                            candidates = self.db.ready_quiet_deferred(
+                                item.chat_id,
+                                ready_before=time.time() + 1.001,
+                            )
+                            if len(candidates) >= 2:
+                                send_payload, bundled_items = bundle_quiet_items(candidates)
                         try:
-                            await self.send(item.chat_id, item.payload)
+                            await self.send(item.chat_id, send_payload)
                         except TelegramDeliveryError as error:
                             self.cooldown(item.chat_id, persist=False)
                             dirty_next_send = True
@@ -154,7 +164,11 @@ class Transport:
                             if error.retry_after:
                                 retry_after = retry
                                 self.db.put("retry_after", retry)
-                            if item.attempts + 1 >= MAX_DELIVERY_ATTEMPTS:
+                            if len(bundled_items) > 1:
+                                # 묶음 전송 실패 시 개별 재시도로 안전하게 폴백해 손실을 막는다.
+                                fallback_due = retry if error.retry_after else (now + 1 if error.permanent else retry)
+                                self.db.finish_batch(bundled_items, now, fallback_due)
+                            elif item.attempts + 1 >= MAX_DELIVERY_ATTEMPTS:
                                 self.db.finish(item, now, failed=True)
                             elif (
                                 error.permanent
@@ -177,8 +191,12 @@ class Transport:
                         else:
                             self.cooldown(item.chat_id, persist=False)
                             dirty_next_send = True
-                            self.db.finish(item, time.time())
-                            self.counts["sent"] += 1
+                            if len(bundled_items) > 1:
+                                self.db.finish_batch(bundled_items, time.time())
+                                self.counts["sent"] += len(bundled_items)
+                            else:
+                                self.db.finish(item, time.time())
+                                self.counts["sent"] += 1
         finally:
             if dirty_next_send and self._next_send is not None:
                 with self.db.transaction():
