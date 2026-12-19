@@ -12,7 +12,7 @@ from .bot import Bot
 from .classification import classify_assessment
 from .config import load_config
 from .eligibility import apply_profile_eligibility
-from .feeds import enrich_articles_with_body
+from .feeds import BoardFeedState, enrich_articles_with_body
 from .followups import keyboard_for, notice_ref, record_classification, track_notices
 from .main import (
     FeedCollectionError,
@@ -27,6 +27,7 @@ from .main import (
 )
 from .matcher import keyword_fallback, validate_assessment_grounding
 from .models import Article, ClassifiedNotice
+from .net import ContentCache, FileContentCache, HostRateLimiter, MemoryContentCache, RobotsChecker
 from .notifier import build_digest_messages, build_urgent_messages, call_telegram, telegram_session
 from .openai_classifier import analyze_with_openai
 from .profile_models import PreferenceKind
@@ -36,11 +37,41 @@ from .transport import Transport
 from .util import now_kst
 
 
+class StorageFeedStateStore:
+    """Persist per-board ETag/Last-Modified and circuit-breaker state in Storage."""
+
+    def __init__(self, db: Storage):
+        self.db = db
+
+    def get_board_state(self, board_key: str) -> BoardFeedState:
+        raw = (self.db.get("feed_state") or {}).get(board_key)
+        return BoardFeedState.from_dict(raw) if isinstance(raw, dict) else BoardFeedState()
+
+    def save_board_state(self, board_key: str, state: BoardFeedState) -> None:
+        data = dict(self.db.get("feed_state") or {})
+        data[board_key] = state.to_dict()
+        with self.db.transaction():
+            self.db.put("feed_state", data)
+
+
+def _content_cache(db: Storage) -> ContentCache:
+    cache_dir = getattr(db, "cache_dir", None)
+    return FileContentCache(cache_dir) if cache_dir is not None else MemoryContentCache()
+
+
 def version(article: Article) -> str:
     return f"{article.key}:{article.fingerprint}"
 
 
-async def shared_facts(db: Storage, articles: list[Article], config: dict) -> dict[str, NoticeAssessment]:
+async def shared_facts(
+    db: Storage,
+    articles: list[Article],
+    config: dict,
+    *,
+    content_cache: ContentCache | None = None,
+    rate_limiter: HostRateLimiter | None = None,
+    robots_checker: RobotsChecker | None = None,
+) -> dict[str, NoticeAssessment]:
     facts: dict[str, NoticeAssessment] = {}
     missing = []
     for article in articles:
@@ -51,10 +82,17 @@ async def shared_facts(db: Storage, articles: list[Article], config: dict) -> di
             missing.append(article)
     public_config = {k: config[k] for k in ("ai", "settings")}
     public_config["shared_analysis"] = True
+    analyze_kwargs: dict[str, object] = {}
+    if content_cache is not None:
+        analyze_kwargs["content_cache"] = content_cache
+    if rate_limiter is not None:
+        analyze_kwargs["rate_limiter"] = rate_limiter
+    if robots_checker is not None:
+        analyze_kwargs["robots_checker"] = robots_checker
     size = config["ai"]["max_concurrency"]
     for start in range(0, len(missing), size):
         group = missing[start : start + size]
-        results = await analyze_with_openai(group, public_config)
+        results = await analyze_with_openai(group, public_config, **analyze_kwargs)  # type: ignore[arg-type]
         with db.transaction():
             for article in group:
                 outcome = results.get(article.key)
@@ -197,8 +235,19 @@ def enqueue_followup(db: Storage, user: User, item: dict, due: float = 0) -> Non
 
 async def collect(db: Storage, config: dict, interval: int) -> None:
     state = db.get("crawl", {"seen_ids": {}})
+    limiter = HostRateLimiter()
+    robots = RobotsChecker()
+    feed_store = StorageFeedStateStore(db)
+    content_cache = _content_cache(db)
     try:
-        batch = await _collect_feeds(config, _new_stats(), retry_in_run=False)
+        batch = await _collect_feeds(
+            config,
+            _new_stats(),
+            retry_in_run=False,
+            state_store=feed_store,
+            rate_limiter=limiter,
+            robots_checker=robots,
+        )
     except FeedCollectionError:
         delay = min(900, max(300, db.get("feed_backoff", 0) * 2))
         with db.transaction():
@@ -217,16 +266,37 @@ async def collect(db: Storage, config: dict, interval: int) -> None:
     if len(candidates) > limit:
         raise NewArticleFloodError()
     targets = candidates
+    refresh_keys = {a.key for a in candidates if a.key in state["seen_ids"]}
     if _detail_refresh_is_due(state, config):
-        targets = _unique_by_key(candidates, _select_detail_refresh_articles(all_articles, state, config))
+        refreshed = _select_detail_refresh_articles(all_articles, state, config)
+        refresh_keys.update(a.key for a in refreshed)
+        targets = _unique_by_key(candidates, refreshed)
         state["last_detail_refresh_at"] = now_kst().isoformat()
-    enriched = await enrich_articles_with_body(targets, config) if targets else set()
+    enriched = (
+        await enrich_articles_with_body(
+            targets,
+            config,
+            content_cache=content_cache,
+            refresh_keys=refresh_keys or None,
+            rate_limiter=limiter,
+            robots_checker=robots,
+        )
+        if targets
+        else set()
+    )
     body = {a.key: a.fingerprint for a in targets if a.key in enriched}
     changed = filter_new_articles(all_articles, state, source_fingerprints=rss, enriched_fingerprints=body)
     if len(changed) > limit:
         raise NewArticleFloodError()
     if db.active_ids():
-        await shared_facts(db, changed, config)
+        await shared_facts(
+            db,
+            changed,
+            config,
+            content_cache=content_cache,
+            rate_limiter=limiter,
+            robots_checker=robots,
+        )
     with db.transaction():
         mark_as_seen(all_articles, state, rss, body)
         prune_crawl(state)
