@@ -185,8 +185,8 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
                 continue
             if stored_fp == fp:
                 continue
-            with db:
-                db.execute("update posts set fingerprint=? where key=?", (fp, n.key))
+            # Keep the original fingerprint immutable. Revision posts record
+            # subsequent versions only after publish commits the queued mail.
             if not cache:
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"

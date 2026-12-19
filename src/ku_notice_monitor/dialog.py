@@ -9,6 +9,7 @@ COMMANDS = {
     "profile": "내 정보 확인과 수정",
     "settings": "수신과 방해 금지 설정",
     "preview": "알림 예시 보기",
+    "stop": "구독 해지 및 개인 데이터 삭제",
     "help": "사용 방법",
 }
 STEPS = {
@@ -71,10 +72,26 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     def save(field, value):
         db.execute(f"update people set {field}=? where chat=?", (value, uid))
 
+    if text == "/stop" and not button:
+        # A migrated DB also holds the original tables. Re-importing after
+        # deletion would restore the personal data from the offline snapshot.
+        tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+        if "users" in tables:
+            if "deliveries" in tables:
+                if "outbox" in tables:
+                    db.execute("delete from outbox where delivery_id in (select id from deliveries where chat_id=?)",
+                               (uid,))
+                db.execute("delete from deliveries where chat_id=?", (uid,))
+            db.execute("delete from users where chat_id=?", (uid,))
+        db.execute("create table if not exists legacy_import_closed (closed integer)")
+        db.execute("delete from mail where chat=?", (uid,))
+        db.execute("delete from receipts where chat=?", (uid,))
+        db.execute("delete from people where chat=?", (uid,))
+        return reply("구독을 해지하고 운영 DB에서 개인 데이터를 삭제했어요.")
     if text == "/help":
         return reply(
             "건대봇은 내 정보와 맞는 새 공지만 보내요. /start 로 시작하고 /profile 에서 수정하세요. "
-            "/settings 에서 잠시 쉴 수 있어요.",
+            "/settings 에서 잠시 쉴 수 있어요. /stop 으로 구독을 해지하고 개인 데이터를 삭제해요.",
             ("예시 보기", "/preview"),
         )
     if text == "/preview":
@@ -93,10 +110,10 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         changed = db.execute("update mail set vote=? where post=? and chat=? and sent is not null", (vote, post, uid))
         return reply("의견을 기록했어요. 고맙습니다!" if changed.rowcount else "예시이거나 만료된 알림이에요.")
     custom = re.fullmatch(r"/settings ([01]?\d|2[0-3])[- ]([01]?\d|2[0-3])", text)
-    if custom or text in ("/settings", "/stop", "pause", "resume", "night", "off"):
+    if custom or text in ("/settings", "pause", "resume", "night", "off"):
         state = user["state"]
         start, end = user["start"], user["end"]
-        if text in ("pause", "/stop", "resume"):
+        if text in ("pause", "resume"):
             state = "active" if text == "resume" else "paused"
             save("state", state)
         if custom:

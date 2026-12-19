@@ -56,6 +56,7 @@ def connect(path: str) -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout=5000")
     db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA secure_delete=ON")
     version = db.execute("pragma user_version").fetchone()[0]
     if version not in (0, 200) or (not version and db.execute("select 1 from sqlite_master").fetchone()):
         db.close()
@@ -308,7 +309,7 @@ def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[in
         # Carry over pending non-reply outbox deliveries without losing or duplicating queued items.
         if "deliveries" in tables and "outbox" in tables:
             pending_rows = src.execute(
-                """select d.id, d.chat_id, d.board, o.payload, o.due, o.attempts
+                """select d.id, d.chat_id, d.board, d.notice, d.kind, o.payload, o.due, o.attempts
                    from outbox o join deliveries d on d.id=o.delivery_id
                    where d.status='pending' and d.kind!='reply'"""
             ).fetchall()
@@ -321,6 +322,11 @@ def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[in
                     "values(?,'',?,'','','','','')",
                     (syn_key, board_name),
                 )
+                # A queued notice can outlive its crawl checkpoint. Seed the original
+                # key too, while keeping each multipart delivery independently sendable.
+                key = _normalize_receipt_key(str(p_row["notice"]))
+                if p_row["kind"].startswith("notice:") and re.fullmatch(r"\d+:\d+", key):
+                    dst.execute("insert or ignore into posts(key,board) values(?,?)", (key, board_name))
                 post_id = dst.execute("select id from posts where key=?", (syn_key,)).fetchone()[0]
                 dst.execute(
                     "insert or ignore into mail(chat,post,reason,due,attempts,payload) values(?,?,'',?,?,?)",
@@ -359,6 +365,8 @@ def migrate(source: Path, target: Path) -> tuple[int, int]:
                         raise ValueError("지원하지 않는 원본 버전")
                     dst_db.row_factory = sqlite3.Row
                     dst_tables = _table_names(dst_db)
+                    if "legacy_import_closed" in dst_tables:
+                        raise ValueError("탈퇴 처리 후에는 기존 DB를 재이관할 수 없습니다.")
                     required = {"people", "posts", "mail", "receipts", "cursor_state"}
                     if dst_db.execute("pragma user_version").fetchone()[0] != 200 or not required.issubset(dst_tables):
                         raise ValueError("기존 대상 파일이 v2 DB가 아닙니다.")

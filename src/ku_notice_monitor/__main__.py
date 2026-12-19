@@ -58,15 +58,16 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
     ):
         try:
             answer = handle(db, update)
-        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, IndexError) as error:
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             # A single malformed update must not wedge the poller on the same offset forever.
             print("업데이트 처리 오류", type(error).__name__)
             answer = None
         with db:
             db.execute("update cursor_state set offset=?", (update["update_id"] + 1,))
-        if "callback_query" in update:
+        callback = update.get("callback_query")
+        if isinstance(callback, dict) and callback.get("id"):
             try:
-                await api.call("answerCallbackQuery", callback_query_id=update["callback_query"]["id"])
+                await api.call("answerCallbackQuery", callback_query_id=callback["id"])
             except Failure:
                 pass
         if answer:

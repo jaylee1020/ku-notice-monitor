@@ -74,7 +74,8 @@ def _daily_limit() -> int:
     if raw is None or not raw.strip():
         return 50
     try:
-        return max(0, int(raw.strip()))
+        limit = int(raw.strip())
+        return limit if 0 < limit < 2**63 else 0
     except ValueError:
         return 0
 
@@ -87,7 +88,9 @@ def _monthly_micros() -> int:
         val = Decimal(raw.strip())
     except InvalidOperation:
         return 0
-    return max(0, int(val * 1_000_000))
+    if not val.is_finite() or not 0 < val <= 9_223_372_036_854:
+        return 0
+    return int(val * 1_000_000)
 
 
 def reserve(db: sqlite3.Connection, key: str, size: int) -> bool:

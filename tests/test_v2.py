@@ -533,6 +533,7 @@ def test_edited_notice_resend(db, monkeypatch):
         (rss_v2, "e2b", ""),
         (rss_v2_edited, "e3", ""),
         (rss_v2_edited, "e3b", ""),
+        (rss_v2, "rollback", ""),
     ]
     # 1) baseline
     asyncio.run(crawl.collect(db, reader, boards[234]))
@@ -547,7 +548,8 @@ def test_edited_notice_resend(db, monkeypatch):
     asyncio.run(crawl.collect(db, reader, boards[234]))
     titles = [r[0] for r in db.execute("select p.title from mail m join posts p on p.id=m.post order by m.rowid")]
     assert len(titles) == 2 and titles[1].startswith("[수정] ")
-    # 5) same edited content again -> not duplicated
+    # Same edit and a rollback to the original must not duplicate either version.
+    asyncio.run(crawl.collect(db, reader, boards[234]))
     asyncio.run(crawl.collect(db, reader, boards[234]))
     assert db.execute("select count(*) from mail").fetchone()[0] == 2
 
@@ -763,3 +765,100 @@ def test_migration_production_v4_schema_keeps_every_user_and_sent_row(tmp_path):
     publish(new, first, Facts("요약"))
     assert new.execute("select count(*) from mail where chat=1000").fetchone()[0] == 0
     new.close()
+
+
+def test_v4_wal_cutover_multipart_and_stop(tmp_path):
+    src, dst = tmp_path / "service.db", tmp_path / "cutover.db"
+    old = sqlite3.connect(src)
+    old.execute("pragma journal_mode=wal")
+    old.executescript(LEGACY_V4_DDL)
+    old.execute("pragma wal_checkpoint(truncate)")
+    before = src.read_bytes()
+    with old:
+        for chat in (7, 8):
+            old.execute(
+                """insert into users values(?, 'active','소개','{}','[234]','["장학"]',
+                0,'{}',1,1,1,1,0,null,null)""", (chat,)
+            )
+        old.executescript("""
+            insert into deliveries values(1,7,'234:11:a','notice:0',234,'sent',100);
+            insert into deliveries values(2,7,'234:11:a','notice:1',234,'sent',101);
+            insert into deliveries values(3,7,'234:10:b','notice:0',234,'pending',null);
+            insert into deliveries values(4,7,'234:10:b','notice:1',234,'pending',null);
+            insert into outbox values(3,'{"text":"A"}',0,1,0),(4,'{"text":"B"}',0,0,0);
+            insert into checkpoint values('crawl','{"known_boards":[234]}');
+        """)
+    assert src.read_bytes() == before
+    assert migrate(src, dst) == (2, 1)
+    assert src.read_bytes() == before
+    new = connect(str(dst))
+    for table in ("users", "deliveries", "outbox", "checkpoint"):
+        assert [tuple(r) for r in new.execute(f"select * from {table}")] == old.execute(
+            f"select * from {table}"
+        ).fetchall()
+    assert new.execute("pragma integrity_check").fetchone()[0] == "ok"
+    assert not new.execute("pragma foreign_key_check").fetchall()
+    assert publish(new, notice, facts) == 0
+    api = AsyncMock()
+    assert asyncio.run(drain(new, api))
+    new.close()
+    assert migrate(src, dst) == (2, 1)
+    new = connect(str(dst))
+    new.execute("update mail set due=0")
+    assert asyncio.run(drain(new, api))
+    assert not asyncio.run(drain(new, api))
+    assert [call.kwargs["text"] for call in api.call.await_args_list] == ["A", "B"]
+    assert "삭제" in handle(new, message("/stop", uid=7))[1]["text"]
+    for table in ("mail", "receipts", "outbox", "deliveries"):
+        assert not new.execute(f"select * from {table}").fetchall()
+    assert [r[0] for r in new.execute("select chat from people")] == [8]
+    assert [r[0] for r in new.execute("select chat_id from users")] == [8]
+    new.close()
+    with pytest.raises(ValueError, match="탈퇴"):
+        migrate(src, dst)
+    assert old.execute("select count(*) from users").fetchone()[0] == 2
+    old.close()
+
+
+def test_poll_retries_database_failure(db, monkeypatch):
+    api = AsyncMock()
+    api.call.return_value = [dict(update_id=9, **message("/stop"))]
+    monkeypatch.setattr("ku_notice_monitor.__main__.handle", MagicMock(side_effect=sqlite3.OperationalError("locked")))
+    with pytest.raises(sqlite3.OperationalError):
+        asyncio.run(poll(db, api))
+    assert db.execute("select offset from cursor_state").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("budget", ["Infinity", "NaN", "1e9999999", "5"])
+def test_budget_overflow_fails_closed(db, monkeypatch, budget):
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    monkeypatch.setenv("GEMINI_MONTHLY_USD", budget)
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "9" * 30 if budget == "5" else "10")
+    http = MagicMock()
+    assert asyncio.run(analyze(db, http, notice)).summary
+    http.post.assert_not_called()
+
+
+def test_api_timeouts_are_bounded(db, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "1")
+    monkeypatch.setenv("GEMINI_MONTHLY_USD", "5")
+    http = MagicMock()
+    http.post.side_effect = TimeoutError
+    for item in (notice, notice, Notice("234:2", "제목", "", "", "")):
+        assert asyncio.run(analyze(db, http, item)).summary == (item.body or item.title)
+    assert http.post.call_count == 1
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy")
+    http.reset_mock()
+    db.execute("insert into people(chat, profile) values(1,?)", (json.dumps(profile),))
+    assert publish(db, notice, facts) == 1
+    api = Telegram(http)
+    for attempt in range(1, 9):
+        db.execute("update mail set due=0")
+        assert asyncio.run(drain(db, api))
+        row = db.execute("select sent,attempts,due from mail").fetchone()
+        assert row["sent"] is None and row["attempts"] == attempt and row["due"] > 0
+    db.execute("update mail set due=0")
+    assert not asyncio.run(drain(db, api))
+    assert http.post.call_count == 8
