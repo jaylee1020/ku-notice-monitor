@@ -1,10 +1,13 @@
 """Private-chat update handler, independent of Telegram polling and HTTP."""
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 from .analysis_models import NoticeAssessment
+from .boards import CollegeGroup, default_board_ids, group_boards_by_college
 from .followups import apply_button_press, keyboard_for
 from .personalization import personalize
 from .profile import ProfileResolutionError, resolve_profile_snapshot
@@ -40,6 +43,8 @@ HELP = (
 
 PRESET_KEYWORDS = ("장학", "수강신청", "취업", "교환학생", "근로", "졸업")
 QUIET_PRESETS = ((22, 8), (23, 7), (0, 7))
+COLLEGES_PER_PAGE = 6
+BOARDS_PER_PAGE = 8
 _MAX_KEYWORDS = 30
 _MAX_KEYWORD_LEN = 40
 _KEYWORD_SPLIT_RE = re.compile(r"[,\n;]+")
@@ -88,7 +93,10 @@ def board_choices(user: User, boards: dict[int, str], *, with_back: bool = False
 
 def _format_user_summary(user: User, boards: dict[int, str]) -> str:
     board_names = [name for key, name in boards.items() if key in user.boards]
-    board_text = ", ".join(board_names) if board_names else "없음"
+    if len(board_names) > 12:
+        board_text = ", ".join(board_names[:12]) + f" 외 {len(board_names) - 12}개"
+    else:
+        board_text = ", ".join(board_names) if board_names else "없음"
     kw_text = ", ".join(user.keywords) if user.keywords else "없음"
     profile_text = user.profile.summary or ("등록됨" if user.profile_text else "미등록")
     quiet_text = format_quiet_hours(user.quiet_start, user.quiet_end)
@@ -108,6 +116,43 @@ def _toggle_board(user: User, key: int) -> None:
         user.followups["pending_digest"] = [
             m for m in user.followups.get("pending_digest", []) if m["article"]["board_id"] != key
         ]
+
+
+def _set_group_boards(user: User, board_ids: set[int], *, enabled: bool) -> None:
+    if enabled:
+        user.boards.update(board_ids)
+        return
+    user.boards.difference_update(board_ids)
+    user.followups["pending_digest"] = [
+        m for m in user.followups.get("pending_digest", []) if m["article"]["board_id"] not in board_ids
+    ]
+
+
+def _pagination_row(
+    page: int,
+    total_pages: int,
+    prev_cb: str,
+    next_cb: str,
+    noop_cb: str,
+) -> list[dict[str, str]]:
+    row: list[dict[str, str]] = []
+    if page > 0:
+        row.append({"text": "⬅️ 이전", "callback_data": prev_cb})
+    row.append({"text": f"{page + 1}/{total_pages}", "callback_data": noop_cb})
+    if page + 1 < total_pages:
+        row.append({"text": "다음 ➡️", "callback_data": next_cb})
+    return row
+
+
+def _parse_int_parts(parts: list[str], expected_len: int) -> list[int] | None:
+    if len(parts) != expected_len:
+        return None
+    values: list[int] = []
+    for raw in parts:
+        if not raw.isdigit():
+            return None
+        values.append(int(raw))
+    return values
 
 
 def _clear_input_modes(user: User) -> None:
@@ -149,11 +194,23 @@ class Bot:
         self.config = config
         self.admins = admins
         self.boards = {item["id"]: name for name, item in config["feeds"].items() if item["enabled"]}
+        self.default_boards = default_board_ids(config["feeds"])
+        self.college_groups: list[CollegeGroup] = group_boards_by_college(config["feeds"], enabled_only=True)
+        self._board_location: dict[int, tuple[int, int]] = {}
+        for group in self.college_groups:
+            for pos, info in enumerate(group.boards):
+                self._board_location[info.id] = (group.index, pos // BOARDS_PER_PAGE)
 
-    async def handle(self, update: dict) -> Response | None:
+    async def handle(self, update: dict, *, check_offset: bool = True) -> Response | None:
         """Consume once. Return only transient replies and callback acknowledgements."""
         uid = update["update_id"]
-        if uid < self.db.get("offset", 0):
+        current_offset = int(self.db.get("offset", 0))
+        if check_offset and uid < current_offset:
+            return None
+        if self.db.is_update_processed(uid):
+            if check_offset:
+                with self.db.transaction():
+                    self.db.put("offset", uid + 1)
             return None
         callback = update.get("callback_query", {})
         message = callback.get("message", {}) if callback else update.get("message", {})
@@ -161,8 +218,11 @@ class Bot:
         cid = chat.get("id")
         sender = (callback or message).get("from", {}).get("id")
         with self.db.transaction():
-            if chat.get("type") != "private" or not cid or cid != sender:
+            if not self.db.mark_update_processed(uid):
+                return None
+            if check_offset:
                 self.db.put("offset", uid + 1)
+            if chat.get("type") != "private" or not cid or cid != sender:
                 return None
             user = self.db.user(cid)
             data = callback.get("data", "")
@@ -171,7 +231,6 @@ class Bot:
             if (not callback and not text) or (
                 callback and (not message.get("message_id") or not isinstance(data, str))
             ):
-                self.db.put("offset", uid + 1)
                 return None
             parts = text.split(None, 1)
             command = parts[0].split("@", 1)[0].lower() if parts else ""
@@ -179,7 +238,7 @@ class Bot:
             if user and command.startswith("/") and command != "/profile":
                 _clear_input_modes(user)
             if data == "consent" and not user:
-                user = User(chat_id=cid, boards=set(self.boards))
+                user = User(chat_id=cid, boards=set(self.default_boards))
                 user.followups["onboarding"] = {"step": "boards", "done": False}
             if command == "/stop":
                 self.db.delete(cid)
@@ -197,12 +256,12 @@ class Bot:
                 payload = self._onboarding_boards(user, notice="현재 설정을 불러왔습니다. 단계별로 다시 설정해 보세요.")
             else:
                 payload = await self.subscriber(user, command, arg.strip(), text, data, message)
-            self.db.put("offset", uid + 1)
             if user:
                 if user.status == "blocked":
                     user.status = "paused"
                 self.db.save(user)
-                self.db.enqueue(cid, f"update:{uid}", "reply", payload)
+                if payload:
+                    self.db.enqueue(cid, f"update:{uid}", "reply", payload)
                 payload = {}
             if payload or callback:
                 return Response(cid, payload, callback.get("id"))
@@ -233,8 +292,7 @@ class Bot:
             board_counts: dict[int, int] = summary.get("board_subscribers", {})
             if board_counts:
                 top_boards = ", ".join(
-                    f"{self.boards.get(bid, f'게시판 {bid}')} {cnt}명"
-                    for bid, cnt in list(board_counts.items())[:5]
+                    f"{self.boards.get(bid, f'게시판 {bid}')} {cnt}명" for bid, cnt in list(board_counts.items())[:5]
                 )
                 lines.append(f"· 인기 게시판: {top_boards}")
             return reply("\n".join(lines))
@@ -245,25 +303,179 @@ class Bot:
             self.db.enqueue(recipient, f"broadcast:{uid}", "broadcast", reply("[운영 공지]\n" + arg))
         return reply(f"{len(ids)}명에게 발송 예약했습니다.")
 
-    def _onboarding_boards(self, user: User, *, notice: str | None = None) -> dict:
-        user.followups["onboarding"] = {"step": "boards", "done": False}
-        selected = len(user.boards & set(self.boards))
-        lines = [
-            "1/3단계 · 구독할 게시판을 선택하세요.",
-            "관심 있는 게시판을 여러 개 고를 수 있습니다.",
-            f"현재 {selected}/{len(self.boards)}개 선택됨",
-        ]
+    def _board_picker_overview(
+        self,
+        user: User,
+        *,
+        mode: Literal["ob", "br"],
+        page: int = 0,
+        with_back: bool = False,
+        notice: str | None = None,
+    ) -> dict:
+        if len(self.college_groups) <= 1:
+            return self._board_picker_group(
+                user,
+                mode=mode,
+                group_idx=0,
+                page=page,
+                with_back=with_back,
+                notice=notice,
+            )
+
+        selected_total = len(user.boards & set(self.boards))
+        total_pages = max(1, math.ceil(len(self.college_groups) / COLLEGES_PER_PAGE))
+        clamped_page = max(0, min(page, total_pages - 1))
+        start = clamped_page * COLLEGES_PER_PAGE
+        page_groups = self.college_groups[start : start + COLLEGES_PER_PAGE]
+
+        if mode == "ob":
+            user.followups["onboarding"] = {"step": "boards", "done": False}
+            lines = [
+                "1/3단계 · 단과대학·학과별 게시판을 선택하세요.",
+                "학교 공통 공지가 기본 선택되어 있으며, 본인 단과대학·학과를 추가할 수 있습니다.",
+                f"현재 총 {selected_total}/{len(self.boards)}개 선택됨 (페이지 {clamped_page + 1}/{total_pages})",
+            ]
+        else:
+            lines = [
+                "📋 구독 게시판 관리 · 단과대학·분류를 선택하세요.",
+                f"현재 총 {selected_total}/{len(self.boards)}개 선택됨 (페이지 {clamped_page + 1}/{total_pages})",
+            ]
+
+        selected_names = [name for key, name in self.boards.items() if key in user.boards]
+        if selected_names:
+            preview = ", ".join(selected_names[:6])
+            if len(selected_names) > 6:
+                preview += f" 외 {len(selected_names) - 6}개"
+            lines.append(f"선택 중: {preview}")
         if notice:
             lines.extend(["", notice])
-        rows = _board_rows(user, self.boards, "ob:board:")
-        rows.append(
-            [
-                {"text": "전체 선택", "callback_data": "ob:boards:all"},
-                {"text": "전체 해제", "callback_data": "ob:boards:none"},
-            ]
-        )
-        rows.append([{"text": "다음: 키워드·프로필 ➡️", "callback_data": "ob:step:interests"}])
+
+        buttons: list[dict[str, str]] = []
+        for group in page_groups:
+            sel = len(user.boards & group.board_ids)
+            prefix = "✅ " if sel > 0 else "▫️ "
+            buttons.append(
+                {
+                    "text": f"{prefix}{group.name} ({sel}/{len(group.boards)})",
+                    "callback_data": f"{mode}:g:{group.index}:0",
+                }
+            )
+        rows = _chunk_buttons(buttons, 2)
+
+        if total_pages > 1:
+            rows.append(
+                _pagination_row(
+                    clamped_page,
+                    total_pages,
+                    f"{mode}:gp:{clamped_page - 1}",
+                    f"{mode}:gp:{clamped_page + 1}",
+                    f"{mode}:noop",
+                )
+            )
+
+        if mode == "ob":
+            rows.append(
+                [
+                    {"text": "⭐ 기본 추천 선택", "callback_data": "ob:boards:default"},
+                    {"text": "전체 해제", "callback_data": "ob:boards:none"},
+                ]
+            )
+            rows.append([{"text": "다음: 키워드·프로필 ➡️", "callback_data": "ob:step:interests"}])
+        elif with_back:
+            rows.append([{"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:home"}])
+
         return reply("\n".join(lines), rows)
+
+    def _board_picker_group(
+        self,
+        user: User,
+        *,
+        mode: Literal["ob", "br"],
+        group_idx: int,
+        page: int = 0,
+        with_back: bool = False,
+        notice: str | None = None,
+    ) -> dict:
+        if not self.college_groups:
+            return board_choices(user, self.boards, with_back=with_back)
+        clamped_group = max(0, min(group_idx, len(self.college_groups) - 1))
+        group = self.college_groups[clamped_group]
+        total_pages = max(1, math.ceil(len(group.boards) / BOARDS_PER_PAGE))
+        clamped_page = max(0, min(page, total_pages - 1))
+        start = clamped_page * BOARDS_PER_PAGE
+        page_boards = group.boards[start : start + BOARDS_PER_PAGE]
+
+        selected_in_group = len(user.boards & group.board_ids)
+        selected_total = len(user.boards & set(self.boards))
+        if mode == "ob":
+            user.followups["onboarding"] = {"step": "boards", "done": False}
+            header = f"1/3단계 · {group.name} 게시판 선택"
+        else:
+            header = f"📋 {group.name} 게시판 선택"
+
+        lines = [
+            header,
+            f"이 분류 {selected_in_group}/{len(group.boards)}개 · 전체 {selected_total}/{len(self.boards)}개 선택됨",
+            "버튼을 눌러 여러 게시판을 켜거나 끌 수 있습니다.",
+        ]
+        if total_pages > 1:
+            lines.append(f"페이지 {clamped_page + 1}/{total_pages}")
+        if notice:
+            lines.extend(["", notice])
+
+        buttons = [
+            {
+                "text": ("✅ " if info.id in user.boards else "▫️ ") + info.name,
+                "callback_data": f"{mode}:bt:{group.index}:{clamped_page}:{info.id}",
+            }
+            for info in page_boards
+        ]
+        rows = _chunk_buttons(buttons, 2)
+
+        if total_pages > 1:
+            rows.append(
+                _pagination_row(
+                    clamped_page,
+                    total_pages,
+                    f"{mode}:g:{group.index}:{clamped_page - 1}",
+                    f"{mode}:g:{group.index}:{clamped_page + 1}",
+                    f"{mode}:noop",
+                )
+            )
+
+        if len(group.boards) > 1:
+            rows.append(
+                [
+                    {"text": "이 분류 전체 선택", "callback_data": f"{mode}:ga:{group.index}:{clamped_page}"},
+                    {"text": "이 분류 전체 해제", "callback_data": f"{mode}:gn:{group.index}:{clamped_page}"},
+                ]
+            )
+        elif mode == "ob" and len(self.college_groups) <= 1:
+            rows.append(
+                [
+                    {"text": "전체 선택", "callback_data": "ob:boards:all"},
+                    {"text": "전체 해제", "callback_data": "ob:boards:none"},
+                ]
+            )
+
+        nav_row: list[dict[str, str]] = []
+        if len(self.college_groups) > 1:
+            overview_page = group.index // COLLEGES_PER_PAGE
+            nav_row.append({"text": "◀️ 단과대학 목록", "callback_data": f"{mode}:gp:{overview_page}"})
+        if mode == "ob":
+            nav_row.append({"text": "다음: 키워드·프로필 ➡️", "callback_data": "ob:step:interests"})
+        elif with_back:
+            nav_row.append({"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:home"})
+        if nav_row:
+            rows.append(nav_row)
+
+        return reply("\n".join(lines), rows)
+
+    def _onboarding_boards(self, user: User, *, notice: str | None = None) -> dict:
+        return self._board_picker_overview(user, mode="ob", page=0, notice=notice)
+
+    def _boards_menu(self, user: User, *, with_back: bool = False, notice: str | None = None) -> dict:
+        return self._board_picker_overview(user, mode="br", page=0, with_back=with_back, notice=notice)
 
     def _onboarding_interests(self, user: User, *, notice: str | None = None) -> dict:
         user.followups["onboarding"] = {"step": "interests", "done": False}
@@ -327,8 +539,7 @@ class Bot:
                 lines.append(f"· [{item.article.board_name}] {item.article.title}")
             return lines
         lines = [
-            f"최근 공지 {len(recent)}건 중 {len(matched)}건이 내 조건과 일치합니다. "
-            f"(상위 {min(limit, len(matched))}건)"
+            f"최근 공지 {len(recent)}건 중 {len(matched)}건이 내 조건과 일치합니다. (상위 {min(limit, len(matched))}건)"
         ]
         for item in matched[:limit]:
             badge = _DELIVERY_BADGES.get(item.delivery, "📌 알림")
@@ -413,10 +624,7 @@ class Bot:
             lines.extend(["", notice])
         preset_buttons = [
             {
-                "text": (
-                    ("✅ " if (user.quiet_start, user.quiet_end) == (s, e) else "")
-                    + f"{s:02d}:00 ~ {e:02d}:00"
-                ),
+                "text": (("✅ " if (user.quiet_start, user.quiet_end) == (s, e) else "") + f"{s:02d}:00 ~ {e:02d}:00"),
                 "callback_data": f"mute:{s}:{e}",
             }
             for s, e in QUIET_PRESETS
@@ -460,11 +668,7 @@ class Bot:
             try:
                 profile = await resolve_profile_snapshot({"ai": self.config["ai"], "profile_text": value})
             except ProfileResolutionError:
-                rows = (
-                    [[{"text": "건너뛰고 미리보기 ➡️", "callback_data": "ob:step:preview"}]]
-                    if onboarding
-                    else None
-                )
+                rows = [[{"text": "건너뛰고 미리보기 ➡️", "callback_data": "ob:step:preview"}]] if onboarding else None
                 return reply("프로필 분석에 실패해 이전 설정을 유지했습니다. 다시 입력해 주세요.", rows)
             user.profile_text, user.profile = value, profile
         user.awaiting_profile = False
@@ -474,13 +678,92 @@ class Bot:
 
     async def _handle_callback(self, user: User, data: str, message: dict) -> dict:
         msg_id = message["message_id"]
+        if data in {"ob:noop", "br:noop"}:
+            return {}
         if data == "consent":
             return self._onboarding_boards(user, notice="환영합니다! 간단한 3단계 설정을 시작합니다.")
+        if data.startswith("ob:gp:") or data.startswith("br:gp:"):
+            mode: Literal["ob", "br"] = "ob" if data.startswith("ob:") else "br"
+            parsed_gp = _parse_int_parts(data.split(":")[2:], 1)
+            if parsed_gp is not None:
+                return {
+                    **self._board_picker_overview(user, mode=mode, page=parsed_gp[0], with_back=(mode == "br")),
+                    "message_id": msg_id,
+                }
+            return reply("만료되었거나 알 수 없는 버튼입니다. /boards 에서 다시 진행해 주세요.")
+        if data.startswith("ob:g:") or data.startswith("br:g:"):
+            mode = "ob" if data.startswith("ob:") else "br"
+            parsed_g = _parse_int_parts(data.split(":")[2:], 2)
+            if parsed_g is not None and 0 <= parsed_g[0] < len(self.college_groups):
+                return {
+                    **self._board_picker_group(
+                        user,
+                        mode=mode,
+                        group_idx=parsed_g[0],
+                        page=parsed_g[1],
+                        with_back=(mode == "br"),
+                    ),
+                    "message_id": msg_id,
+                }
+            return reply("만료되었거나 알 수 없는 버튼입니다. /boards 에서 다시 진행해 주세요.")
+        if data.startswith("ob:bt:") or data.startswith("br:bt:"):
+            mode = "ob" if data.startswith("ob:") else "br"
+            parsed_bt = _parse_int_parts(data.split(":")[2:], 3)
+            if parsed_bt is not None and 0 <= parsed_bt[0] < len(self.college_groups):
+                gidx, page, bid = parsed_bt
+                if bid in self.boards:
+                    _toggle_board(user, bid)
+                return {
+                    **self._board_picker_group(
+                        user,
+                        mode=mode,
+                        group_idx=gidx,
+                        page=page,
+                        with_back=(mode == "br"),
+                    ),
+                    "message_id": msg_id,
+                }
+            return reply("만료되었거나 알 수 없는 버튼입니다. /boards 에서 다시 진행해 주세요.")
+        if data.startswith(("ob:ga:", "ob:gn:", "br:ga:", "br:gn:")):
+            parts = data.split(":")
+            mode = "ob" if parts[0] == "ob" else "br"
+            parsed_bulk = _parse_int_parts(parts[2:], 2)
+            if parsed_bulk is not None and 0 <= parsed_bulk[0] < len(self.college_groups):
+                gidx, page = parsed_bulk
+                _set_group_boards(user, self.college_groups[gidx].board_ids, enabled=(parts[1] == "ga"))
+                return {
+                    **self._board_picker_group(
+                        user,
+                        mode=mode,
+                        group_idx=gidx,
+                        page=page,
+                        with_back=(mode == "br"),
+                    ),
+                    "message_id": msg_id,
+                }
+            return reply("만료되었거나 알 수 없는 버튼입니다. /boards 에서 다시 진행해 주세요.")
         if data.startswith("ob:board:"):
             key = next((k for k in self.boards if data == f"ob:board:{k}"), None)
             if key is not None:
                 _toggle_board(user, key)
+                if key in self._board_location:
+                    gidx, page = self._board_location[key]
+                    return {
+                        **self._board_picker_group(user, mode="ob", group_idx=gidx, page=page),
+                        "message_id": msg_id,
+                    }
             return {**self._onboarding_boards(user), "message_id": msg_id}
+        if data == "ob:boards:default":
+            removed = user.boards - self.default_boards
+            user.boards = set(self.default_boards)
+            if removed:
+                user.followups["pending_digest"] = [
+                    m for m in user.followups.get("pending_digest", []) if m["article"]["board_id"] not in removed
+                ]
+            return {
+                **self._onboarding_boards(user, notice="학교 기본 추천 게시판으로 설정했습니다."),
+                "message_id": msg_id,
+            }
         if data == "ob:boards:all":
             user.boards = set(self.boards)
             return {**self._onboarding_boards(user), "message_id": msg_id}
@@ -557,7 +840,7 @@ class Bot:
             return {**self._settings_home(user), "message_id": msg_id}
         if data == "settings:boards":
             _clear_input_modes(user)
-            return {**board_choices(user, self.boards, with_back=True), "message_id": msg_id}
+            return {**self._boards_menu(user, with_back=True), "message_id": msg_id}
         if data == "settings:keywords":
             _clear_input_modes(user)
             return {**self._settings_keywords(user), "message_id": msg_id}
@@ -573,8 +856,7 @@ class Bot:
             user.awaiting_profile = False
             user.followups["awaiting_keywords"] = "settings"
             return reply(
-                "추가할 키워드를 쉼표(,)로 구분해 입력해 주세요.\n"
-                "예: 장학, 인턴, 현장실습 (삭제는 -인턴)",
+                "추가할 키워드를 쉼표(,)로 구분해 입력해 주세요.\n예: 장학, 인턴, 현장실습 (삭제는 -인턴)",
                 [[{"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:keywords"}]],
             )
         if data == "settings:kw:clear":
@@ -585,8 +867,7 @@ class Bot:
             user.awaiting_profile = True
             current = user.profile.summary or ("등록됨" if user.profile_text else "미등록")
             return reply(
-                f"현재 프로필: {current}\n"
-                "새 프로필을 2천 자 이내로 입력해 주세요. (이름·학번·연락처 제외)",
+                f"현재 프로필: {current}\n새 프로필을 2천 자 이내로 입력해 주세요. (이름·학번·연락처 제외)",
                 [[{"text": "◀️ 설정으로 돌아가기", "callback_data": "settings:home"}]],
             )
         if data == "settings:mute":
@@ -612,7 +893,13 @@ class Bot:
             key = next((k for k in self.boards if data == f"board:{k}"), None)
             if key is not None:
                 _toggle_board(user, key)
-            return {**board_choices(user, self.boards, with_back=True), "message_id": msg_id}
+                if key in self._board_location:
+                    gidx, page = self._board_location[key]
+                    return {
+                        **self._board_picker_group(user, mode="br", group_idx=gidx, page=page, with_back=True),
+                        "message_id": msg_id,
+                    }
+            return {**self._boards_menu(user, with_back=True), "message_id": msg_id}
         if data == "mute:off":
             notice = self._apply_mute(user, None, None)
             return {**self._mute_menu(user, with_back=True, notice=notice), "message_id": msg_id}
@@ -640,7 +927,7 @@ class Bot:
         if command == "/settings":
             return self._settings_home(user)
         if command == "/boards":
-            return board_choices(user, self.boards)
+            return self._boards_menu(user)
         if command == "/mute":
             if not arg:
                 return self._mute_menu(user)

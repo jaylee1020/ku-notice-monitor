@@ -24,6 +24,7 @@ import feedparser
 import yaml
 from bs4 import BeautifulSoup
 
+from ku_notice_monitor.config import _resolve_boards_into_config
 from ku_notice_monitor.constants import (
     ARTICLE_BODY_TIMEOUT,
     EMPTY_FEED_SENTINEL,
@@ -32,9 +33,12 @@ from ku_notice_monitor.constants import (
     MAX_FEED_SIZE,
 )
 from ku_notice_monitor.feeds import (
+    FeedParseError,
     base_url_of,
     page_structure_hint,
     parse_article_page,
+    parse_html_board_list,
+    resolve_board_url,
 )
 from ku_notice_monitor.net import (
     DEFAULT_HEADERS,
@@ -55,19 +59,19 @@ MAX_SCAN_RANGE = 50
 
 
 def _load_raw_config() -> dict[str, Any]:
-    return yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    raw = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
+    return _resolve_boards_into_config(raw, base_dir=ROOT)
 
 
 def configured_feeds(config: dict[str, Any]) -> list[tuple[str, str, bool]]:
-    template = config["settings"]["rss_url_template"]
-    return [
-        (
-            name,
-            feed.get("rss_url") or template.format(board_id=feed["id"]),
-            bool(feed.get("enabled", True)),
-        )
-        for name, feed in config["feeds"].items()
-    ]
+    result: list[tuple[str, str, bool]] = []
+    for name, feed in config["feeds"].items():
+        try:
+            _, url = resolve_board_url(feed, config)
+        except FeedParseError:
+            url = str(feed.get("list_url") or feed.get("rss_url") or "")
+        result.append((name, url, bool(feed.get("enabled", True))))
+    return result
 
 
 def parse_scan_range(spec: str) -> tuple[int, int]:
@@ -176,6 +180,8 @@ async def probe_async(
     rate_limiter: HostRateLimiter,
     robots_checker: RobotsChecker,
     check_article: bool = True,
+    source_type: str = "rss",
+    parser: str | None = None,
 ) -> str:
     try:
         status, body = await fetch_async(
@@ -196,6 +202,40 @@ async def probe_async(
         return f"실패: {exc}"
     except Exception as exc:  # noqa: BLE001 - 점검 도구는 모든 실패를 보고한다.
         return f"실패: {describe_network_error(exc)}"
+
+    if source_type == "html":
+        html = body.decode("utf-8", errors="replace")
+        parser_name = parser or "k2web_list"
+        try:
+            articles = parse_html_board_list(
+                html,
+                parser=parser_name,
+                board_name="probe",
+                board_id=0,
+                base_url=base_url_of(url),
+                list_url=url,
+            )
+        except FeedParseError as exc:
+            return f"HTTP {status}, HTML 파싱 실패 ({exc})"
+        empty_note = " (빈 게시판)" if not articles else ""
+        lines = [f"HTTP {status}, HTML({parser_name}), 글 {len(articles)}건{empty_note}"]
+        for article in articles[:3]:
+            lines.append(f"    - {article.pub_date[:10]} {article.title[:70]}")
+            lines.append(f"      {article.link}")
+        if check_article and articles:
+            lines.append(
+                "    "
+                + await probe_article_async(
+                    session,
+                    articles[0].link,
+                    "",
+                    ssl_context=ssl_context,
+                    allowed_hosts=allowed_hosts,
+                    rate_limiter=rate_limiter,
+                    robots_checker=robots_checker,
+                )
+            )
+        return "\n".join(lines)
 
     if b"<rss" not in body.lower():
         return f"HTTP {status}, RSS 아님 ({len(body)} bytes)"
@@ -251,7 +291,9 @@ async def run_checks(
     async with aiohttp.ClientSession(headers=DEFAULT_HEADERS) as session:
         output.append("== 설정된 피드 ==")
         for name, url, enabled in configured_feeds(config):
-            state = "" if enabled else " (비활성)"
+            feed = config["feeds"][name]
+            reason = feed.get("disabled_reason")
+            state = "" if enabled else (f" (비활성: {reason})" if reason else " (비활성)")
             result = await probe_async(
                 session,
                 url,
@@ -259,6 +301,8 @@ async def run_checks(
                 allowed_hosts=allowed_hosts,
                 rate_limiter=limiter,
                 robots_checker=robots,
+                source_type=str(feed.get("source_type") or "rss"),
+                parser=feed.get("parser"),
             )
             output.append(f"[{name}{state}] {url}\n  {result}")
 
