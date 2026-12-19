@@ -200,7 +200,7 @@ def test_429_retry_after_and_403(db):
     asyncio.run(Transport(db, api, time.monotonic() + 5).drain())
     api.assert_awaited_once()
     db.put("retry_after", 0)
-    api.side_effect = _error_from_response(403, {})
+    api.side_effect = _error_from_response(403, {"description": "Forbidden: bot was blocked by the user"})
     asyncio.run(Transport(db, api, time.monotonic() + 2).drain())
     assert db.user(2).status == "blocked" and db.user(1).status == "active"
     assert db.stats()["pending"] == 1

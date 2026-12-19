@@ -1,17 +1,64 @@
 """여러 모듈이 공유하는 시간·텍스트 도우미."""
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 # GitHub Actions 러너는 UTC이므로 사용자 기준 날짜 판단은 항상 KST로 한다.
 KST = ZoneInfo("Asia/Seoul")
 
 _NON_WORD = re.compile(r"[^0-9a-z가-힣]+")
+_QUIET_HOURS_RE = re.compile(
+    r"^\s*(\d{1,2})(?::00|시)?\s*(?:[-~\s]+)\s*(\d{1,2})(?::00|시)?\s*$"
+)
 
 
 def now_kst() -> datetime:
     return datetime.now(KST)
+
+
+def is_quiet_now(now: datetime, quiet_start: int | None, quiet_end: int | None) -> bool:
+    """현재 시각(KST 기준)이 방해금지 시간대에 속하는지 판단한다."""
+    if quiet_start is None or quiet_end is None or quiet_start == quiet_end:
+        return False
+    local = now.astimezone(KST) if now.tzinfo else now.replace(tzinfo=KST)
+    hour = local.hour
+    if quiet_start > quiet_end:
+        return hour >= quiet_start or hour < quiet_end
+    return quiet_start <= hour < quiet_end
+
+
+def next_unmuted_timestamp(now: datetime, quiet_start: int | None, quiet_end: int | None) -> float:
+    """방해금지 시간 중이면 해제 시각(KST)의 Unix 타임스탬프를, 아니면 0.0을 반환한다."""
+    if quiet_start is None or quiet_end is None or quiet_start == quiet_end:
+        return 0.0
+    local = now.astimezone(KST) if now.tzinfo else now.replace(tzinfo=KST)
+    if not is_quiet_now(local, quiet_start, quiet_end):
+        return 0.0
+    end_today = local.replace(hour=quiet_end, minute=0, second=0, microsecond=0)
+    if quiet_start > quiet_end and local.hour >= quiet_start:
+        end_dt = end_today + timedelta(days=1)
+    else:
+        end_dt = end_today
+    return end_dt.timestamp()
+
+
+def format_quiet_hours(quiet_start: int | None, quiet_end: int | None) -> str:
+    """방해금지 시간을 사람이 읽기 좋은 문자열로 표현한다."""
+    if quiet_start is None or quiet_end is None or quiet_start == quiet_end:
+        return "꺼짐"
+    return f"{quiet_start:02d}:00 ~ {quiet_end:02d}:00 (KST)"
+
+
+def parse_quiet_hours(raw: str) -> tuple[int, int] | None:
+    """'23 07', '23-07', '23:00~07:00', '23시~7시' 형식을 (start, end) 시간으로 파싱한다."""
+    match = _QUIET_HOURS_RE.match(raw)
+    if not match:
+        return None
+    start, end = int(match.group(1)), int(match.group(2))
+    if not (0 <= start <= 23 and 0 <= end <= 23) or start == end:
+        return None
+    return start, end
 
 
 def parse_iso_date(value: object) -> date | None:

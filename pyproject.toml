@@ -46,6 +46,9 @@ select = ["E", "F", "W", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+markers = [
+    "slow: high-volume load or stress tests",
+]
 
 [tool.coverage.run]
 branch = true
