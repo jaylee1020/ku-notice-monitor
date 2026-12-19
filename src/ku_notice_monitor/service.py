@@ -421,22 +421,39 @@ async def run_service() -> None:
     with open_storage() as db:
         async with telegram_session() as session:
             transport = Transport(db, partial(call_telegram, session, token), time.monotonic() + budget)
+            bot = Bot(db, config, admins)
+            mode = os.getenv("TELEGRAM_MODE", "polling")
+            if mode == "webhook":
+                from .webhook import serve
+
+                await serve(transport, bot, lambda: _cycle(transport, config, interval, budget), budget)
+            elif mode == "polling":
+                await _cycle(transport, config, interval, budget, bot)
+            else:
+                raise ValueError("TELEGRAM_MODE must be polling or webhook")
+
+
+async def _cycle(transport: Transport, config: dict, interval: int, budget: int, bot: Bot | None = None) -> None:
+    db = transport.db
+    transport.deadline = time.monotonic() + budget
+    try:
+        async with asyncio.timeout(budget):
+            if bot is not None:
+                await transport.poll(bot)
             try:
-                async with asyncio.timeout(budget):
-                    await transport.poll(Bot(db, config, admins))
-                    try:
-                        if db.get("batch"):
-                            await distribute(db, config)
-                        elif time.time() >= db.get("next_feed", 0):
-                            # Leave room for commands and pending deliveries even during a source outage.
-                            async with asyncio.timeout(
-                                max(0, transport.deadline - time.monotonic() - min(5, budget / 4))
-                            ):
-                                await collect(db, config, interval)
-                    finally:
-                        await transport.drain()
-            except TimeoutError:
-                transport.counts["deferred"] = 1
+                if db.get("batch"):
+                    await distribute(db, config)
+                elif time.time() >= db.get("next_feed", 0):
+                    # Leave room for commands and pending deliveries even during a source outage.
+                    async with asyncio.timeout(max(0, transport.deadline - time.monotonic() - min(5, budget / 4))):
+                        await collect(db, config, interval)
             finally:
-                with db.transaction():
-                    db.record_run(transport.counts)
+                await transport.drain()
+    except TimeoutError:
+        transport.counts["deferred"] = 1
+    finally:
+        if bot is not None or any(transport.counts.values()):
+            with db.transaction():
+                db.record_run(transport.counts)
+        for key in transport.counts:
+            transport.counts[key] = 0

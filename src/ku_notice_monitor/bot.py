@@ -207,7 +207,10 @@ class Bot:
         current_offset = int(self.db.get("offset", 0))
         if check_offset and uid < current_offset:
             return None
-        if not check_offset and self.db.is_update_processed(uid):
+        if self.db.is_update_processed(uid):
+            if check_offset:
+                with self.db.transaction():
+                    self.db.put("offset", uid + 1)
             return None
         callback = update.get("callback_query", {})
         message = callback.get("message", {}) if callback else update.get("message", {})
@@ -215,13 +218,11 @@ class Bot:
         cid = chat.get("id")
         sender = (callback or message).get("from", {}).get("id")
         with self.db.transaction():
-            if not check_offset and not self.db.mark_update_processed(uid):
+            if not self.db.mark_update_processed(uid):
                 return None
-            next_offset = max(current_offset, uid + 1)
+            if check_offset:
+                self.db.put("offset", uid + 1)
             if chat.get("type") != "private" or not cid or cid != sender:
-                self.db.put("offset", next_offset)
-                if check_offset:
-                    self.db.mark_update_processed(uid)
                 return None
             user = self.db.user(cid)
             data = callback.get("data", "")
@@ -230,9 +231,6 @@ class Bot:
             if (not callback and not text) or (
                 callback and (not message.get("message_id") or not isinstance(data, str))
             ):
-                self.db.put("offset", next_offset)
-                if check_offset:
-                    self.db.mark_update_processed(uid)
                 return None
             parts = text.split(None, 1)
             command = parts[0].split("@", 1)[0].lower() if parts else ""
@@ -258,9 +256,6 @@ class Bot:
                 payload = self._onboarding_boards(user, notice="현재 설정을 불러왔습니다. 단계별로 다시 설정해 보세요.")
             else:
                 payload = await self.subscriber(user, command, arg.strip(), text, data, message)
-            self.db.put("offset", next_offset)
-            if check_offset:
-                self.db.mark_update_processed(uid)
             if user:
                 if user.status == "blocked":
                     user.status = "paused"

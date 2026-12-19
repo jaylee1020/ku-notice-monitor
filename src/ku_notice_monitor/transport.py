@@ -75,33 +75,39 @@ class Transport:
         for update in updates:
             if time.monotonic() >= self.deadline:
                 break
-            transient = await bot.handle(update)
-            self.counts["updates"] += 1
-            if not transient:
-                continue
-            if transient.callback:
+            if not await self.process_update(bot, update):
+                break
+
+    async def process_update(self, bot: Bot, update: dict, *, webhook: bool = False) -> bool:
+        """Dispatch one update. False tells the poller to stop after a rate limit."""
+        transient = await bot.handle(update, check_offset=False) if webhook else await bot.handle(update)
+        self.counts["updates"] += 1
+        if not transient:
+            return True
+        if transient.callback:
+            try:
+                await self.api("answerCallbackQuery", {"callback_query_id": transient.callback})
+            except TelegramDeliveryError as error:
+                if error.blocked:
+                    with self.db.transaction():
+                        self._deactivate_recipient(transient.chat_id, error)
+                    return True
+                if error.retry_after:
+                    with self.db.transaction():
+                        self.db.put("retry_after", time.time() + error.retry_after)
+                    return False
+        if transient.payload and await self.slot(transient.chat_id):
+            with self.db.transaction():
                 try:
-                    await self.api("answerCallbackQuery", {"callback_query_id": transient.callback})
+                    await self.send(transient.chat_id, transient.payload)
                 except TelegramDeliveryError as error:
                     if error.blocked:
-                        with self.db.transaction():
-                            self._deactivate_recipient(transient.chat_id, error)
-                        continue
-                    if error.retry_after:
-                        with self.db.transaction():
-                            self.db.put("retry_after", time.time() + error.retry_after)
-                        break
-            if transient.payload and await self.slot(transient.chat_id):
-                with self.db.transaction():
-                    try:
-                        await self.send(transient.chat_id, transient.payload)
-                    except TelegramDeliveryError as error:
-                        if error.blocked:
-                            self._deactivate_recipient(transient.chat_id, error)
-                        elif error.retry_after:
-                            self.db.put("retry_after", time.time() + error.retry_after)
-                            break
-                    self.cooldown(transient.chat_id)
+                        self._deactivate_recipient(transient.chat_id, error)
+                    elif error.retry_after:
+                        self.db.put("retry_after", time.time() + error.retry_after)
+                        return False
+                self.cooldown(transient.chat_id)
+        return True
 
     async def drain(self) -> None:
         async with self.db.drain_lock:
