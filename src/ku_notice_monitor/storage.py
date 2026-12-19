@@ -86,6 +86,7 @@ class Storage(Protocol):
         update_remaining_due: bool = True,
     ) -> None: ...
     def stats(self) -> dict[str, int]: ...
+    def admin_summary(self, *, now: float | None = None) -> dict[str, Any]: ...
     def record_run(self, counts: dict[str, int]) -> None: ...
 
 
@@ -171,8 +172,21 @@ class SQLiteStorage:
             db.execute("PRAGMA synchronous=NORMAL")
         migrate(db)
 
-    def transaction(self) -> sqlite3.Connection:
-        return self.db
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        if self.db.in_transaction:
+            yield self.db
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.db
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
+        else:
+            if self.db.in_transaction:
+                self.db.commit()
 
     def get(self, key: str, default: Any = None) -> Any:
         row = self.db.execute("SELECT value FROM checkpoint WHERE key=?", (key,)).fetchone()
@@ -516,6 +530,71 @@ class SQLiteStorage:
             "SELECT count(*),count(CASE WHEN attempts>0 THEN 1 END) FROM outbox"
         ).fetchone()
         return {**counts, "pending": pending, "failed": failed}
+
+    def admin_summary(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        cutoff = ts - 86400
+        base = self.stats()
+        user_row = self.db.execute(
+            """
+            SELECT
+                COUNT(*),
+                COUNT(CASE WHEN profile_text != '' THEN 1 END),
+                COUNT(CASE WHEN keywords != '[]' THEN 1 END),
+                COUNT(CASE WHEN quiet_start IS NOT NULL AND quiet_end IS NOT NULL THEN 1 END)
+            FROM users
+            """
+        ).fetchone()
+        delayed = int(self.db.execute("SELECT COUNT(*) FROM outbox WHERE due > ?", (ts + 1,)).fetchone()[0])
+        sent_24h = int(
+            self.db.execute(
+                "SELECT COUNT(*) FROM deliveries WHERE status='sent' AND sent_at >= ?",
+                (cutoff,),
+            ).fetchone()[0]
+        )
+        cached_notices = int(self.db.execute("SELECT COUNT(*) FROM notices").fetchone()[0])
+        board_rows = self.db.execute(
+            """
+            SELECT CAST(j.value AS INTEGER) AS board_id, COUNT(*) AS cnt
+            FROM users u, json_each(u.boards) j
+            WHERE u.status = 'active'
+            GROUP BY board_id
+            ORDER BY cnt DESC, board_id ASC
+            """
+        ).fetchall()
+        board_subscribers = {int(r[0]): int(r[1]) for r in board_rows}
+
+        run_rows = self.db.execute("SELECT at, counts FROM runs WHERE at >= ? ORDER BY at DESC", (cutoff,)).fetchall()
+        runs_sent = 0
+        runs_failed = 0
+        runs_blocked = 0
+        runs_deferred = 0
+        for row in run_rows:
+            data = json.loads(row[1])
+            runs_sent += int(data.get("sent", 0))
+            runs_failed += int(data.get("failed", 0))
+            runs_blocked += int(data.get("blocked", 0))
+            runs_deferred += int(data.get("deferred", 0))
+        last_run_row = self.db.execute("SELECT MAX(at) FROM runs").fetchone()
+        last_run_at = float(last_run_row[0]) if last_run_row and last_run_row[0] is not None else None
+
+        return {
+            **base,
+            "total_users": int(user_row[0]),
+            "with_profile": int(user_row[1]),
+            "with_keywords": int(user_row[2]),
+            "with_quiet_hours": int(user_row[3]),
+            "delayed": delayed,
+            "sent_24h": sent_24h,
+            "cached_notices": cached_notices,
+            "board_subscribers": board_subscribers,
+            "runs_24h": len(run_rows),
+            "runs_sent_24h": runs_sent,
+            "runs_failed_24h": runs_failed,
+            "runs_blocked_24h": runs_blocked,
+            "runs_deferred_24h": runs_deferred,
+            "last_run_at": last_run_at,
+        }
 
     def record_run(self, counts: dict[str, int]) -> None:
         now = time.time()

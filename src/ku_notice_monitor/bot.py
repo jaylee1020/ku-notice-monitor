@@ -2,13 +2,14 @@
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 
 from .analysis_models import NoticeAssessment
 from .followups import apply_button_press, keyboard_for
 from .personalization import personalize
 from .profile import ProfileResolutionError, resolve_profile_snapshot
 from .storage import Storage, User
-from .util import format_quiet_hours, next_unmuted_timestamp, now_kst, parse_quiet_hours
+from .util import KST, format_quiet_hours, next_unmuted_timestamp, now_kst, parse_quiet_hours
 
 INTRO = (
     "안녕하세요! 건국대학교 공지 알리미입니다.\n"
@@ -211,19 +212,32 @@ class Bot:
         if cid not in self.admins:
             return reply("운영자 전용 명령입니다.")
         if command == "/admin_stats":
-            counts = self.db.stats()
-            return reply(
-                " · ".join(
-                    f"{label} {counts.get(key, 0)}"
-                    for key, label in [
-                        ("active", "구독"),
-                        ("paused", "정지"),
-                        ("blocked", "차단"),
-                        ("pending", "대기"),
-                        ("failed", "실패 대기"),
-                    ]
+            summary = self.db.admin_summary()
+            lines = [
+                "📊 운영 현황",
+                f"· 구독자: 구독 {summary.get('active', 0)} · 정지 {summary.get('paused', 0)} · "
+                f"차단 {summary.get('blocked', 0)} (전체 {summary['total_users']}명)",
+                f"· 설정: 프로필 {summary['with_profile']}명 · 키워드 {summary['with_keywords']}명 · "
+                f"방해금지 {summary['with_quiet_hours']}명",
+                f"· 발송 대기열: 대기 {summary.get('pending', 0)} · 지연 {summary['delayed']} · "
+                f"실패 대기 {summary.get('failed', 0)}",
+                f"· 최근 24시간: 발송 {summary['sent_24h']}건 · 실행 {summary['runs_24h']}회 "
+                f"(차단 {summary['runs_blocked_24h']} · 실패 {summary['runs_failed_24h']} · "
+                f"시간초과 {summary['runs_deferred_24h']})",
+                f"· 캐시된 공지 분석: {summary['cached_notices']}건",
+            ]
+            last_run_at = summary.get("last_run_at")
+            if isinstance(last_run_at, (int, float)):
+                last_dt = datetime.fromtimestamp(last_run_at, KST)
+                lines.append(f"· 최근 실행: {last_dt.strftime('%Y-%m-%d %H:%M')} (KST)")
+            board_counts: dict[int, int] = summary.get("board_subscribers", {})
+            if board_counts:
+                top_boards = ", ".join(
+                    f"{self.boards.get(bid, f'게시판 {bid}')} {cnt}명"
+                    for bid, cnt in list(board_counts.items())[:5]
                 )
-            )
+                lines.append(f"· 인기 게시판: {top_boards}")
+            return reply("\n".join(lines))
         if not arg or len(arg.encode("utf-16-le")) // 2 > 3500:
             return reply("/broadcast 안내 문구 (최대 UTF-16 3500단위)")
         ids = self.db.active_ids()

@@ -58,6 +58,9 @@ def _content_cache(db: Storage) -> ContentCache:
     return FileContentCache(cache_dir) if cache_dir is not None else MemoryContentCache()
 
 
+_inflight_analyses: dict[str, asyncio.Future[NoticeAssessment | None]] = {}
+
+
 def version(article: Article) -> str:
     return f"{article.key}:{article.fingerprint}"
 
@@ -72,13 +75,26 @@ async def shared_facts(
     robots_checker: RobotsChecker | None = None,
 ) -> dict[str, NoticeAssessment]:
     facts: dict[str, NoticeAssessment] = {}
-    missing = []
+    missing: list[Article] = []
+    waiting: list[tuple[Article, asyncio.Future[NoticeAssessment | None]]] = []
+    claimed: dict[str, asyncio.Future[NoticeAssessment | None]] = {}
+    loop = asyncio.get_running_loop()
+
     for article in articles:
-        cached = db.analysis(version(article))
+        ver = version(article)
+        cached = db.analysis(ver)
         if cached:
             facts[article.key] = NoticeAssessment.model_validate(cached)
-        else:
-            missing.append(article)
+            continue
+        inflight = _inflight_analyses.get(ver)
+        if inflight is not None:
+            waiting.append((article, inflight))
+            continue
+        fut: asyncio.Future[NoticeAssessment | None] = loop.create_future()
+        _inflight_analyses[ver] = fut
+        claimed[ver] = fut
+        missing.append(article)
+
     public_config = {k: config[k] for k in ("ai", "settings")}
     public_config["shared_analysis"] = True
     analyze_kwargs: dict[str, object] = {}
@@ -89,18 +105,41 @@ async def shared_facts(
     if robots_checker is not None:
         analyze_kwargs["robots_checker"] = robots_checker
     size = config["ai"]["max_concurrency"]
-    for start in range(0, len(missing), size):
-        group = missing[start : start + size]
-        results = await analyze_with_openai(group, public_config, **analyze_kwargs)  # type: ignore[arg-type]
-        with db.transaction():
-            for article in group:
-                outcome = results.get(article.key)
-                if outcome:
-                    assessment = validate_assessment_grounding(
-                        article, outcome.assessment, attachment_text=outcome.attachment_text
-                    )
-                    facts[article.key] = assessment
-                    db.cache(version(article), article, assessment.model_dump(mode="json"))
+    try:
+        for start in range(0, len(missing), size):
+            group = missing[start : start + size]
+            results = await analyze_with_openai(group, public_config, **analyze_kwargs)  # type: ignore[arg-type]
+            with db.transaction():
+                for article in group:
+                    ver = version(article)
+                    outcome = results.get(article.key)
+                    assessment: NoticeAssessment | None = None
+                    if outcome:
+                        assessment = validate_assessment_grounding(
+                            article, outcome.assessment, attachment_text=outcome.attachment_text
+                        )
+                        facts[article.key] = assessment
+                        db.cache(ver, article, assessment.model_dump(mode="json"))
+                    claimed_fut = claimed.pop(ver, None)
+                    _inflight_analyses.pop(ver, None)
+                    if claimed_fut is not None and not claimed_fut.done():
+                        claimed_fut.set_result(assessment)
+    except BaseException as exc:
+        for ver, fut in claimed.items():
+            _inflight_analyses.pop(ver, None)
+            if not fut.done():
+                fut.set_exception(exc)
+        raise
+    finally:
+        for ver, fut in claimed.items():
+            _inflight_analyses.pop(ver, None)
+            if not fut.done():
+                fut.set_result(None)
+
+    for article, fut in waiting:
+        assessment = await fut
+        if assessment is not None:
+            facts[article.key] = assessment
     return facts
 
 
