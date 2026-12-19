@@ -4,26 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ku-notice-monitor"
-version = "1.0.0"
+version = "2.0.0"
 description = "건국대학교 공지사항 모니터링 에이전트"
 requires-python = ">=3.12"
 dependencies = [
-    "feedparser>=6.0",
-    "openai>=2.0",
-    "pydantic>=2.0",
-    "python-dotenv>=1.0",
     "pyyaml>=6.0",
     "beautifulsoup4>=4.12",
     "lxml>=5.0",
     "aiohttp>=3.9",
     "certifi>=2024.2",
-    "tenacity>=8.0",
-    "pdf-inspector==0.2.6",
-    "syhwp==0.0.7",
 ]
 
 [project.scripts]
-ku-notice-monitor = "ku_notice_monitor.main:main"
+ku-notice-monitor = "ku_notice_monitor.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -37,6 +30,7 @@ dev = [
 ]
 
 [tool.ruff]
+extend-exclude = ["legacy"]
 line-length = 120
 target-version = "py312"
 
