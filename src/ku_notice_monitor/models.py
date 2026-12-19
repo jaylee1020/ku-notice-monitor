@@ -101,7 +101,7 @@ class ClassifiedNotice:
     benefits: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
     uncertainties: list[str] = field(default_factory=list)
-    source: Literal["openai", "rules"] = "openai"
+    source: Literal["openai", "rules", "gemini"] = "openai"
 
     def to_dict(self) -> dict:
         return {

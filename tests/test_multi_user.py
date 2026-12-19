@@ -1144,3 +1144,83 @@ def test_ops_notify_concurrent_calls_dedup(db, tmp_path):
     finally:
         conn1.close()
         conn2.close()
+
+
+def test_decision_group_consent_cache_and_quota(db, config, make_article, monkeypatch):
+    from ku_notice_monitor import decision
+
+    monkeypatch.setenv("NOTICE_ENGINE", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    a = make_article(title="장학생 모집")
+    with patch.object(service, "analyze_with_openai", return_value={}) as old:
+        asyncio.run(service.shared_facts(db, [a], config))
+        old.assert_awaited_once()
+    monkeypatch.setenv("GEMINI_API_KEY", "mock")
+    monkeypatch.setenv("DECISION_DAILY_LIMIT", "1")
+    for i in range(1, 5):
+        year = "3학년" if i == 3 else "2학년"
+        profile = ProfileSnapshot.model_validate(
+            {
+                "summary": "학생",
+                "facts": [{"key": "academic_year", "value": year, "certainty": "explicit", "source_quote": year}],
+            }
+        )
+        add(db, i, keywords=["장학"], profile_text=f"학생{i}", profile=profile, followups={"google_consent": i != 4})
+
+    async def fake(db, path, body):
+        if path != "decisions":
+            return {"candidates": [{"content": {"parts": [{"text": "장학금 안내"}]}}]}
+        if "category" in body["questions"]:
+            assert "학생1" not in str(body)
+            return {
+                "answers": {
+                    k: {"choice": {"academic_year": "2학년", "category": "scholarship"}.get(k, "any"), "noul": 0.7}
+                    for k in body["questions"]
+                }
+            }
+        assert "학생1" in str(body) and "학생2" in str(body)
+        assert "학생3" not in str(body) and "학생4" not in str(body)
+        assert "학생1" not in body["input"]
+        return {
+            "answers": {
+                "reason0": {"choice": "year"},
+                "reason1": {"choice": "general"},
+                "notify0": {"noul": 0.99},
+                "importance0": {"score": 2},
+                "notify1": {"noul": 0.1},
+                "importance1": {"score": 1},
+            }
+        }
+
+    with patch.object(decision, "post", side_effect=fake) as post:
+        asyncio.run(service.shared_facts(db, [a], config))
+        facts = asyncio.run(service.shared_facts(db, [a], config))
+        args = (db, (1, 2, 3, 4), [a], facts, time.time() + 1)
+        results = asyncio.run(service.personal_batch(*args))
+        assert set(results) == {1, 2}
+        assert not asyncio.run(service.personal_batch(*args))
+        assert post.await_count == 3
+        from ku_notice_monitor.personalization import personalize
+
+        m = personalize(a, facts[a.key], db.user(1), config)
+        assert results[1][1][a.key].apply(m).delivery == "immediate"
+        assert results[2][1][a.key].apply(m).delivery == "suppress"
+        assert m.delivery == "digest"
+        assert not decision.candidate(db.user(4), a, facts[a.key])
+        assert "학년" in results[1][1][a.key].apply(m).reason
+        assert m.summary == "장학금 안내"
+        assert decision.profile_for(User(chat_id=5, boards=set())) == decision.DecisionProfile()
+
+
+def test_decision_budget(db, monkeypatch):
+    from ku_notice_monitor import decision
+
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "1")
+    decision.reserve(db, "decisions", {})
+    with pytest.raises(ValueError):
+        decision.reserve(db, "decisions", {})
+    monkeypatch.setenv("GEMINI_DAILY_LIMIT", "10")
+    monkeypatch.setenv("GEMINI_MONTHLY_USD", "0")
+    with pytest.raises(ValueError):
+        decision.reserve(db, "summary", {})
+    assert db.get("gemini_usage")["calls"] == 1
