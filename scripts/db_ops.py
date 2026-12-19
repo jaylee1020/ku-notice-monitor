@@ -22,6 +22,10 @@ def check(db: sqlite3.Connection) -> None:
     if version >= 4:
         tables.add("processed_updates")
         db.execute("SELECT original_due FROM outbox LIMIT 0")
+    if version >= 5:
+        db.execute("SELECT delivery_mode, digest_hour FROM users LIMIT 0")
+        db.execute("SELECT pub_date, published_at, cached_at, search_text FROM notices LIMIT 0")
+        db.execute("SELECT quiet_deferred FROM outbox LIMIT 0")
     if tables - {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
         raise ValueError("missing tables")
     if db.execute("SELECT 1 FROM users WHERE json_type(boards) IS NOT 'array' LIMIT 1").fetchone():
