@@ -1032,3 +1032,115 @@ def test_ops_legacy_pending_and_delivery_error_paths(db, monkeypatch):
         (2, False),
     ]
     assert not db.get("ops:crawl:pending") and not db.get("ops:ai:pending")
+
+
+def test_ops_queue_bounded_and_does_not_delay_user_delivery(db, config, monkeypatch):
+    from ku_notice_monitor.ops import MAX_PENDING_ALERTS, MAX_SENDS_PER_RUN, notify, observe
+
+    clock = [7000.0]
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    # 60 incident+recovery flaps (120 events) while no admin is configured must stay bounded.
+    for _ in range(60):
+        for status in ("failed", "failed", "failed", "ok"):
+            observe(db, "crawl", status)
+
+    queued = db.get("ops:crawl:pending")
+    assert len(queued) <= MAX_PENDING_ALERTS
+    assert queued[0]["kind"] == "incident"
+    assert queued[-1]["kind"] == "recovery"
+
+    # Enqueue a normal subscriber delivery, then register admin 999 and run one service cycle.
+    add(db, 101)
+    with db.transaction():
+        db.enqueue(101, "notice:urgent", "notice:0", {"text": "일반 공지"})
+        db.put("next_feed", clock[0] + 3600)
+
+    sent: list[tuple[int, float, str]] = []
+
+    async def api(method, data):
+        sent.append((data["chat_id"], clock[0], data["text"]))
+
+    start = clock[0]
+    asyncio.run(service._cycle(Transport(db, api, clock[0] + 120), config, 3600, 120, admins={999}))
+
+    # Normal user delivery runs first without waiting for accumulated admin alerts.
+    assert sent[0][0] == 101
+    assert sent[0][1] - start < 1.0
+    admin_first_run = [entry for entry in sent if entry[0] == 999]
+    assert len(admin_first_run) == MAX_SENDS_PER_RUN
+    assert db.get("ops:crawl:pending")
+
+    # Subsequent run drains the remaining bounded alerts with no duplicates.
+    asyncio.run(notify(Transport(db, api, clock[0] + 120), {999}))
+    admin_all = [text for cid, _, text in sent if cid == 999]
+    assert len(admin_all) == len(queued)
+    assert ["실패" in t for t in admin_all] == [i % 2 == 0 for i in range(len(queued))]
+    assert not db.get("ops:crawl:pending")
+
+    # Pre-existing oversized checkpoint (e.g. 120 entries from an older build) is also capped safely.
+    bloated = [
+        {"id": i, "kind": "incident" if i % 2 else "recovery", "done": []}
+        for i in range(1, 121)
+    ]
+    with db.transaction():
+        db.put("ops:ai:pending", bloated)
+    sent.clear()
+    asyncio.run(notify(Transport(db, api, clock[0] + 120), {999}))
+    assert len(sent) == MAX_SENDS_PER_RUN
+    assert len(db.get("ops:ai:pending")) <= MAX_PENDING_ALERTS - MAX_SENDS_PER_RUN
+
+
+def test_ops_notify_concurrent_calls_dedup(db, tmp_path):
+    from ku_notice_monitor.ops import notify, observe
+
+    for status in ("failed", "failed", "failed", "ok"):
+        observe(db, "crawl", status)
+
+    sent: list[tuple[int, str]] = []
+
+    async def slow_api(method, data):
+        await asyncio.sleep(0.02)
+        sent.append((data["chat_id"], data["text"]))
+
+    async def run_same_db():
+        t1 = Transport(db, slow_api, time.monotonic() + 10)
+        t2 = Transport(db, slow_api, time.monotonic() + 10)
+        await asyncio.gather(notify(t1, {1}), notify(t2, {1}))
+
+    asyncio.run(run_same_db())
+    assert len(sent) == 2
+    assert "3회 연속 실패" in sent[0][1]
+    assert "정상화" in sent[1][1]
+    assert not db.get("ops:crawl:pending")
+
+    # Separate SQLite connections to the same DB file also must not double-send.
+    db_path = tmp_path / "shared_ops.sqlite3"
+    conn1 = sqlite3.connect(db_path)
+    conn2 = sqlite3.connect(db_path)
+    try:
+        store1 = SQLiteStorage(conn1)
+        store2 = SQLiteStorage(conn2)
+        for status in ("failed", "failed", "failed", "ok"):
+            observe(store1, "delivery", status)
+        sent.clear()
+
+        async def run_two_connections():
+            t1 = Transport(store1, slow_api, time.monotonic() + 10)
+            t2 = Transport(store2, slow_api, time.monotonic() + 10)
+            await asyncio.gather(notify(t1, {1}), notify(t2, {1}))
+
+        asyncio.run(run_two_connections())
+        assert len(sent) == 2
+        assert "3회 연속 실패" in sent[0][1]
+        assert "정상화" in sent[1][1]
+        assert not store1.get("ops:delivery:pending")
+    finally:
+        conn1.close()
+        conn2.close()

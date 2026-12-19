@@ -481,8 +481,8 @@ async def _cycle(
                     async with asyncio.timeout(max(0, transport.deadline - time.monotonic() - min(5, budget / 4))):
                         await collect(db, config, interval)
             finally:
-                await notify(transport, bot.admins if bot else admins or set())
                 await transport.drain()
+                await notify(transport, bot.admins if bot else admins or set())
     except TimeoutError:
         transport.counts["deferred"] = 1
     finally:
