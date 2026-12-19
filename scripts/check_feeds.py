@@ -1,13 +1,18 @@
 import asyncio
+import ssl
 
 import aiohttp
+import certifi
 
 from ku_notice_monitor.crawl import Reader, catalog, listing, parse
 
 
 async def check():
     failed = 0
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=20),
+        connector=aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where())),
+    ) as http:
         reader = Reader(http)
         for board in catalog():
             try:

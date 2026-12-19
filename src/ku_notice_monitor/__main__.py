@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import json
 import os
 import sqlite3
 import ssl
@@ -27,20 +28,26 @@ class Telegram:
         self.lock = asyncio.Lock()
 
     async def call(self, method: str, **payload):
+        token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+        if not token:
+            raise Failure(401)
         if method != "getUpdates":
             async with self.lock:
                 await asyncio.sleep(max(0, self.after - time.monotonic()))
                 self.after = time.monotonic() + 0.06
-        url = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/" + method
+        url = "https://api.telegram.org/bot" + token + "/" + method
         try:
             async with self.http.post(url, json=payload, allow_redirects=False) as response:
                 data = await response.json()
+                if not isinstance(data, dict) or "ok" not in data:
+                    raise Failure(503)
                 if not data["ok"]:
-                    retry = data.get("parameters", {}).get("retry_after", 0)
+                    params = data.get("parameters")
+                    retry = params.get("retry_after", 0) if isinstance(params, dict) else 0
                     self.after = max(self.after, time.monotonic() + retry)
-                    raise Failure(data["error_code"], retry)
+                    raise Failure(int(data["error_code"]), int(retry or 0))
                 return data["result"]
-        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError):
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
             raise Failure(503) from None
 
 
@@ -58,17 +65,27 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
             except Failure:
                 pass
         if answer:
-            await api.call("sendMessage", chat_id=answer[0], **answer[1])
+            try:
+                await api.call("sendMessage", chat_id=answer[0], **answer[1])
+            except Failure as e:
+                if e.code == 401:
+                    raise
+                if e.code == 403:
+                    with db:
+                        db.execute("update people set state='blocked' where chat=?", (answer[0],))
+                print("응답 전송 오류", e.code)
 
 
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
     hour = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul")).hour
     row = db.execute(
-        """select m.*,p.* from mail m join people u using(chat) join posts p on p.id=m.post
- where sent is null and due<=? and state='active' and attempts<8
- and (start is null or (? - start +24)%24 >= (end-start+24)%24)
- order by due,m.rowid limit 1""",
+        """select m.chat,m.post,m.reason,m.attempts,m.payload,
+ p.title,p.board,p.published,p.url,p.summary,p.deadline
+ from mail m join people u using(chat) join posts p on p.id=m.post
+ where m.sent is null and m.due<=? and u.state='active' and m.attempts<8
+ and (u.start is null or u.end is null or u.start=u.end or (? - u.start +24)%24 >= (u.end-u.start+24)%24)
+ order by m.due,m.rowid limit 1""",
         (now, hour),
     ).fetchone()
     if not row:
@@ -76,12 +93,21 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     chat = row["chat"]
     sent = None
     delay = 1
+    next_attempts = row["attempts"] + 1
+    raw_payload = row["payload"]
+    if raw_payload:
+        try:
+            body = json.loads(raw_payload)
+        except ValueError:
+            body = None
+    else:
+        body = card(*(row[k] for k in ("post", "title", "board", "published", "url", "summary", "deadline", "reason")))
+    if not isinstance(body, dict) or not body.get("text"):
+        with db:
+            db.execute("update mail set attempts=8 where chat=? and post=?", (chat, row["post"]))
+        return True
     try:
-        await api.call(
-            "sendMessage",
-            chat_id=chat,
-            **card(*(row[k] for k in ("post", "title", "board", "published", "url", "summary", "deadline", "reason"))),
-        )
+        await api.call("sendMessage", chat_id=chat, **body)
         sent = time.time()
     except Failure as e:
         if e.code == 401:
@@ -89,11 +115,14 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
         if e.code == 403:
             with db:
                 db.execute("update people set state='blocked' where chat=?", (chat,))
+            next_attempts = 8
+        elif e.code == 400:
+            next_attempts = 8
         delay = max(e.retry, 2 ** (row["attempts"] + 1))
     with db:
         db.execute(
-            "update mail set sent=?, attempts=attempts+1,due=? where chat=? and post=?",
-            (sent, time.time() + delay, chat, row["post"]),
+            "update mail set sent=?, attempts=?,due=? where chat=? and post=?",
+            (sent, next_attempts, time.time() + delay, chat, row["post"]),
         )
         db.execute("update mail set due=max(due,?) where chat=? and sent is null", (time.time() + 1, chat))
     return True
@@ -107,10 +136,16 @@ async def run(db: sqlite3.Connection) -> None:
     ) as http:
         api = Telegram(http)
         reader = Reader(http)
-        await api.call("setMyCommands", commands=[dict(command=k, description=v) for k, v in COMMANDS.items()])
-        await api.call(
-            "setMyDescription", description="건국대학교 맞춤 공지 알림입니다. /start 로 학과와 관심사를 등록해 보세요."
-        )
+        try:
+            await api.call("setMyCommands", commands=[dict(command=k, description=v) for k, v in COMMANDS.items()])
+            await api.call(
+                "setMyDescription",
+                description="건국대학교 맞춤 공지 알림입니다. /start 로 학과와 관심사를 등록해 보세요.",
+            )
+        except Failure as e:
+            if e.code == 401:
+                raise
+            print("봇 정보 갱신 보류", e.code)
 
         async def crawl():
             while True:
@@ -137,6 +172,8 @@ async def run(db: sqlite3.Connection) -> None:
 
 def main():
     os.umask(0o077)
+    if not (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip():
+        raise SystemExit("실행 중단 · TELEGRAM_BOT_TOKEN 미설정")
     path = os.getenv("DATABASE_PATH", "ku-v2.sqlite3")
     with open(path + ".lockfile", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -35,24 +35,30 @@ def reply(text: str, *options: tuple[str, str]) -> dict:
 
 def card(post: int, title: str, board: str, published: str, url: str, summary: str, deadline: str, reason: str) -> dict:
     due = f"\n⏰ 마감 · {deadline}" if deadline else ""
+    options: list[tuple[str, str]] = []
+    if url.startswith("https://"):
+        options.append(("원문 보기 ↗", url))
+    options.extend((("👍", f"up:{post}"), ("👎", f"down:{post}")))
     return reply(
         f"📌 {title[:240]}\n{board} · {published or '날짜 미상'}{due}\n\n{summary}\n\n왜 나에게? {reason}",
-        ("원문 보기 ↗", url),
-        ("👍", f"up:{post}"),
-        ("👎", f"down:{post}"),
+        *options,
     )
 
 
 def handle(db: sqlite3.Connection, update: dict) -> tuple[int, dict] | None:
-    callback = update.get("callback_query", {})
-    msg = callback.get("message", update.get("message", {}))
-    chat = msg.get("chat", {})
-    if chat.get("type") != "private" or callback.get("from", chat)["id"] != chat["id"]:
+    callback = update.get("callback_query") or {}
+    msg = callback.get("message") or update.get("message") or {}
+    chat = msg.get("chat") or {}
+    uid = chat.get("id")
+    sender = (callback.get("from") or chat).get("id")
+    if chat.get("type") != "private" or not isinstance(uid, int) or sender != uid:
         return None
-    uid = chat["id"]
-    text = callback.get("data", msg.get("text", "")).strip()
+    raw_text = callback.get("data") if callback else msg.get("text")
+    text = str(raw_text or "").strip()
     if not text:
         return None
+    if not callback:
+        text = re.sub(r"^(/[a-z]+)@[A-Za-z0-9_]+(?=$|\s)", r"\1", text)
     with db:
         db.execute("insert or ignore into people(chat) values(?)", (uid,))
         user = db.execute("select * from people where chat=?", (uid,)).fetchone()
@@ -112,10 +118,19 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
             ("방해 금지 끄기", "off"),
         )
     if text in ("/start", "/profile"):
+        if user["state"] == "blocked" and text == "/start":
+            save("state", "active")
         p = json.loads(user["profile"] or "{}")
         if p:
-            info = f"{p['major']} · {p['year']} · {p['status']}\n{', '.join(p['interests'])}\n{p['bio']}"
-            return reply(info.strip() or "등록된 정보가 없어요.", ("정보 수정", "edit"), ("알림 설정", "/settings"))
+            header = " · ".join(x for x in (p.get("major"), p.get("year"), p.get("status")) if x)
+            interests = ", ".join(p.get("interests") or [])
+            bio = str(p.get("bio") or "").strip()
+            lines = [line for line in (header, interests, bio) if line]
+            if not lines and isinstance(p.get("boards"), list) and p["boards"]:
+                lines.append(f"구독 게시판 {len(p['boards'])}개 (정보 수정에서 학과와 관심사를 입력해 주세요)")
+            if lines:
+                save("draft", None)
+                return reply("\n".join(lines), ("정보 수정", "edit"), ("알림 설정", "/settings"))
         return reply(
             "안녕하세요! 학과와 관심사에 맞는 새 공지를 찾아드려요. 입력한 정보는 봇 DB에 저장하고 매칭에만 써요.",
             ("동의하고 시작", "edit"),
@@ -140,9 +155,12 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         else:
             draft[field] = "" if text in ("해당 없음", "건너뛰기", "미정") else text
         if field == "bio":
-            draft["college"] = next((b["college"] for b in catalog() if b["name"] == draft["major"]), "")
-            save("profile", json.dumps(draft))
+            majors = [m.strip() for m in re.split(r"[,，/]", draft.get("major", "")) if m.strip()]
+            draft["college"] = next((b["college"] for m in majors for b in catalog() if b["name"] == m), "")
+            save("profile", json.dumps(draft, ensure_ascii=False))
             save("draft", None)
+            if user["state"] == "blocked":
+                save("state", "active")
             return reply("저장했어요! 새 공지부터 적용돼요.", ("예시 보기", "/preview"), ("알림 설정", "/settings"))
     else:
         return reply("/start 로 시작하거나 /help 를 확인해 주세요.")

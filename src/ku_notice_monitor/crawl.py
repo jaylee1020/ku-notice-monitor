@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import re
 import sqlite3
 import time
@@ -18,16 +19,24 @@ AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
 
 @cached
 def catalog() -> list[dict]:
-    return [b for b in yaml.safe_load(Path("boards.yaml").read_text())["boards"] if b["enabled"]]
+    path = Path("boards.yaml")
+    if not path.is_file():
+        path = Path(__file__).resolve().parents[2] / "boards.yaml"
+    return [b for b in yaml.safe_load(path.read_text(encoding="utf-8"))["boards"] if b["enabled"]]
 
 
 def listing(b: dict) -> str:
     return b["rss_url"] if b["parser"] == "k2web_rss" else b["list_url"]
 
 
+def fingerprint(n: Notice) -> str:
+    raw = f"{n.title.strip()}\n{n.published.strip()}\n{n.body.strip()}".encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
 def parse(b: dict, data: bytes) -> list[Notice]:
     rss = b["parser"] == "k2web_rss"
-    doc = BeautifulSoup(data.decode("utf-8-sig"), "xml" if rss else "html.parser")
+    doc = BeautifulSoup(data.decode("utf-8-sig", errors="replace"), "xml" if rss else "html.parser")
     result = {}
     base = listing(b)
 
@@ -60,7 +69,7 @@ def parse(b: dict, data: bytes) -> list[Notice]:
             title = read(a, "strong") or a.get_text(" ", strip=True)
             date = read(row, ".td-date")
         if b["parser"] != "itsp_list":
-            found = re.fullmatch(rf"/bbs/[\w-]+/{b['id']}/(\d+)/artclView.do", urlsplit(urljoin(base, link)).path)
+            found = re.fullmatch(rf"/bbs/[\w-]+/{b['id']}/(\d+)/artclView\.do", urlsplit(urljoin(base, link)).path)
             if not found:
                 continue
             seq = found[1]
@@ -95,7 +104,7 @@ class Reader:
             if host not in self.rules or self.rules[host][0] < time.monotonic():
                 data, _, _ = await self.fetch("https://" + host + "/robots.txt", {}, True)
                 policy = RobotFileParser()
-                policy.parse((data or b"").decode().splitlines())
+                policy.parse((data or b"").decode("utf-8", errors="replace").splitlines())
                 self.rules[host] = (time.monotonic() + 3600, policy)
             if not self.rules[host][1].can_fetch(AGENT, url):
                 raise PermissionError
@@ -108,7 +117,7 @@ class Reader:
         self.next[host] = time.monotonic() + int(delay)
         try:
             async with self.http.get(url, headers={"User-Agent": AGENT, **headers}, allow_redirects=False) as r:
-                if robots and r.status == 404:
+                if robots and 400 <= r.status < 500:
                     return b"", "", ""
                 if r.status == 304 and not robots:
                     return None, "", ""
@@ -130,6 +139,21 @@ class Reader:
             raise
 
 
+async def _enrich_body(reader: Reader, n: Notice) -> None:
+    if n.body:
+        return
+    try:
+        detail, _, _ = await reader.fetch(n.url, {})
+    except (aiohttp.ClientError, OSError, ValueError):
+        # One unavailable detail page must not starve the entire board.
+        detail = None
+    content = BeautifulSoup((detail or b"").decode("utf-8-sig", errors="replace"), "html.parser").select_one(
+        ".artclView,.view-con,.board-view-content,.post_view_body"
+    )
+    if content:
+        n.body = content.get_text("\n", strip=True)
+
+
 async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
     url = listing(b)
     cache = db.execute("select etag,modified from cache where url=?", (url,)).fetchone()
@@ -138,22 +162,32 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
     if data is None:
         return
     for n in reversed(parse(b, data)):
-        if db.execute("select 1 from posts where key=?", (n.key,)).fetchone():
+        fp = fingerprint(n)
+        existing = db.execute("select fingerprint from posts where key=?", (n.key,)).fetchone()
+        if existing is not None:
+            stored_fp = str(existing["fingerprint"] or "")
+            if not stored_fp:
+                with db:
+                    db.execute("update posts set fingerprint=? where key=?", (fp, n.key))
+                continue
+            if stored_fp == fp:
+                continue
+            with db:
+                db.execute("update posts set fingerprint=? where key=?", (fp, n.key))
+            if not cache:
+                continue
+            rev_key = f"{n.key}#rev:{fp[:12]}"
+            if db.execute("select 1 from posts where key=?", (rev_key,)).fetchone():
+                continue
+            await _enrich_body(reader, n)
+            rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
+            rev = Notice(rev_key, rev_title, n.board, n.published, n.url, n.body, n.college)
+            publish(db, rev, await analyze(db, reader.http, rev), fingerprint=fp)
             continue
         if not cache:
-            publish(db, n, Facts(""), True)
+            publish(db, n, Facts(""), True, fingerprint=fp)
             continue
-        if not n.body:
-            try:
-                detail, _, _ = await reader.fetch(n.url, {})
-            except (aiohttp.ClientError, OSError, ValueError):
-                # One unavailable detail page must not starve the entire board.
-                detail = None
-            content = BeautifulSoup(detail or b"", "html.parser").select_one(
-                ".artclView,.view-con,.board-view-content,.post_view_body"
-            )
-            if content:
-                n.body = content.get_text("\n", strip=True)
-        publish(db, n, await analyze(db, reader.http, n))
+        await _enrich_body(reader, n)
+        publish(db, n, await analyze(db, reader.http, n), fingerprint=fp)
     with db:
         db.execute("insert or replace into cache values(?,?,?)", (url, etag, modified))
