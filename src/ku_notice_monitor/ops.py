@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+from contextlib import closing
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+KST = ZoneInfo("Asia/Seoul")
+PT = ZoneInfo("America/Los_Angeles")
+REQUIRED_V2_TABLES = frozenset({"people", "posts", "mail", "receipts", "cursor_state"})
+MIN_V2_SCHEMA_VERSION = 200
+DEFAULT_MAX_STALE_SEC = 2400
+DEFAULT_BACKUP_KEEP = 7
+
+_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+_API_KEY_HEADER_RE = re.compile(r"(?i)(x-goog-api-key['\"]?\s*[:=]\s*['\"]?)([^\s'\",;}]+)")
+
+_STANDARD_RECORD_ATTRS = frozenset(
+    {
+        "args",
+        "asctime",
+        "created",
+        "exc_info",
+        "exc_text",
+        "filename",
+        "funcName",
+        "levelname",
+        "levelno",
+        "lineno",
+        "module",
+        "msecs",
+        "message",
+        "msg",
+        "name",
+        "pathname",
+        "process",
+        "processName",
+        "relativeCreated",
+        "stack_info",
+        "taskName",
+        "thread",
+        "threadName",
+    }
+)
+
+
+def _secret_env_values() -> tuple[str, ...]:
+    values: list[str] = []
+    for name in ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY"):
+        raw = (os.getenv(name) or "").strip()
+        if len(raw) >= 4:
+            values.append(raw)
+    values.sort(key=len, reverse=True)
+    return tuple(values)
+
+
+def redact_secrets(text: str) -> str:
+    cleaned = _BOT_TOKEN_RE.sub("bot[REDACTED]", text)
+    cleaned = _API_KEY_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    for secret in _secret_env_values():
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        return {str(k): _redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_value(v) for v in value]
+    return value
+
+
+def _extract_extras(record: logging.LogRecord) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in record.__dict__.items()
+        if key not in _STANDARD_RECORD_ATTRS and not key.startswith("_")
+    }
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Filter that strips bot tokens and API keys from log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        record.msg = redact_secrets(message)
+        record.args = ()
+        if isinstance(record.exc_text, str):
+            record.exc_text = redact_secrets(record.exc_text)
+        for key in list(record.__dict__):
+            if key in _STANDARD_RECORD_ATTRS or key.startswith("_"):
+                continue
+            val = record.__dict__[key]
+            if isinstance(val, (str, dict, list, tuple)):
+                record.__dict__[key] = _redact_value(val)
+        return True
+
+
+class _TextFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.fromtimestamp(record.created, KST).isoformat(timespec="seconds")
+        msg = redact_secrets(record.getMessage())
+        extras = _extract_extras(record)
+        suffix = ""
+        if extras:
+            parts = [f"{k}={_redact_value(v)}" for k, v in extras.items()]
+            suffix = " " + " ".join(parts)
+        line = f"{ts} {record.levelname} {record.name}: {msg}{suffix}"
+        if record.exc_info:
+            line += "\n" + redact_secrets(self.formatException(record.exc_info))
+        if record.stack_info:
+            line += "\n" + redact_secrets(self.formatStack(record.stack_info))
+        return line
+
+
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "ts": datetime.fromtimestamp(record.created, KST).isoformat(timespec="seconds"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": redact_secrets(record.getMessage()),
+        }
+        extras = _extract_extras(record)
+        if extras:
+            payload.update({k: _redact_value(v) for k, v in extras.items()})
+        if record.exc_info:
+            payload["exc"] = redact_secrets(self.formatException(record.exc_info))
+        if record.stack_info:
+            payload["stack"] = redact_secrets(self.formatStack(record.stack_info))
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def setup_logging(level: str | None = None, fmt: str | None = None) -> logging.Logger:
+    """Configure structured KST logging with secret redaction."""
+    raw_level = (level if level is not None else os.getenv("LOG_LEVEL", "INFO")).strip().upper()
+    resolved_level = getattr(logging, raw_level, logging.INFO)
+    if not isinstance(resolved_level, int):
+        resolved_level = logging.INFO
+
+    raw_fmt = (fmt if fmt is not None else os.getenv("LOG_FORMAT", "text")).strip().lower()
+    formatter: logging.Formatter = _JsonFormatter() if raw_fmt == "json" else _TextFormatter()
+
+    logger = logging.getLogger("ku_notice_monitor")
+    logger.setLevel(resolved_level)
+    logger.propagate = False
+    for existing in list(logger.handlers):
+        logger.removeHandler(existing)
+
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setLevel(resolved_level)
+    handler.setFormatter(formatter)
+    handler.addFilter(SecretRedactingFilter())
+    logger.addHandler(handler)
+    return logger
+
+
+def _remove_sidecars(path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+
+
+def _open_readonly(path: Path) -> sqlite3.Connection:
+    resolved = path.resolve()
+    try:
+        conn = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(resolved)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _table_names(db: sqlite3.Connection) -> set[str]:
+    return {str(row[0]) for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _backup_sort_key(path: Path, stem: str) -> tuple[int, str, int]:
+    """Sort backup files chronologically, handling same-second collision suffixes."""
+    mtime_ns = path.stat().st_mtime_ns
+    name = path.name
+    prefix = f"{stem}-"
+    rest = name[len(prefix) : -len(".sqlite3")] if name.startswith(prefix) and name.endswith(".sqlite3") else name
+    match = re.fullmatch(r"(\d{8}-\d{6})(?:-(\d+))?", rest)
+    if match:
+        stamp = match.group(1)
+        seq = int(match.group(2)) if match.group(2) is not None else 0
+        return (mtime_ns, stamp, seq)
+    return (mtime_ns, rest, 0)
+
+
+def _unique_timestamp_path(folder: Path, prefix: str, suffix: str = ".sqlite3") -> Path:
+    stamp = datetime.now(KST).strftime("%Y%m%d-%H%M%S")
+    candidate = folder / f"{prefix}-{stamp}{suffix}"
+    if not candidate.exists():
+        return candidate
+    idx = 1
+    while True:
+        candidate = folder / f"{prefix}-{stamp}-{idx:02d}{suffix}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
+
+
+def _write_verified_backup(source_db: sqlite3.Connection, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with closing(sqlite3.connect(tmp_path)) as dst:
+            source_db.backup(dst)
+            check = dst.execute("PRAGMA integrity_check").fetchone()
+            if not check or str(check[0]).lower() != "ok":
+                raise ValueError(f"백업 무결성 검사 실패: {check[0] if check else 'unknown'}")
+        os.chmod(tmp_path, 0o600)
+        _remove_sidecars(tmp_path)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        _remove_sidecars(tmp_path)
+        raise
+
+
+def backup_db(
+    source: Path,
+    dest: Path | None = None,
+    *,
+    backup_dir: Path | None = None,
+    keep: int = DEFAULT_BACKUP_KEEP,
+) -> Path:
+    """Safely back up a live WAL-mode SQLite DB using SQLite's online backup API."""
+    source_path = Path(source)
+    if not source_path.exists():
+        raise FileNotFoundError(f"원본 DB 파일이 없습니다: {source_path}")
+
+    if dest is not None:
+        target = Path(dest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        folder: Path | None = None
+    else:
+        folder = Path(backup_dir) if backup_dir is not None else source_path.parent / "backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = _unique_timestamp_path(folder, source_path.stem)
+
+    with closing(_open_readonly(source_path)) as src:
+        _write_verified_backup(src, target)
+
+    if dest is None and folder is not None and keep > 0:
+        matches = [p for p in folder.glob(f"{source_path.stem}-*.sqlite3") if p.is_file()]
+        matches.sort(key=lambda p: _backup_sort_key(p, source_path.stem))
+        excess = len(matches) - keep
+        for old in matches[: max(0, excess)]:
+            old.unlink(missing_ok=True)
+
+    return target
+
+
+def _validate_v2_backup(backup_path: Path) -> None:
+    if not backup_path.exists() or not backup_path.is_file():
+        raise ValueError(f"백업 파일이 없습니다: {backup_path}")
+    try:
+        with closing(sqlite3.connect(backup_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            check = conn.execute("PRAGMA integrity_check").fetchone()
+            if not check or str(check[0]).lower() != "ok":
+                raise ValueError(f"백업 무결성 검사 실패: {check[0] if check else 'unknown'}")
+            ver_row = conn.execute("PRAGMA user_version").fetchone()
+            version = int(ver_row[0]) if ver_row else 0
+            if version < MIN_V2_SCHEMA_VERSION:
+                raise ValueError(f"지원하지 않는 스키마 버전: {version}")
+            tables = _table_names(conn)
+            missing = REQUIRED_V2_TABLES - tables
+            if missing:
+                raise ValueError(f"필수 v2 테이블 누락: {', '.join(sorted(missing))}")
+    except sqlite3.Error as exc:
+        raise ValueError(f"유효하지 않은 SQLite 백업 파일: {exc}") from exc
+
+
+def restore_db(backup_path: Path, target: Path, *, safety_backup: bool = True) -> Path | None:
+    """Validate a v2 backup and atomically restore it to target."""
+    src_path = Path(backup_path)
+    dst_path = Path(target)
+    _validate_v2_backup(src_path)
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    safety_path: Path | None = None
+    if dst_path.exists() and safety_backup:
+        safety_dir = dst_path.parent / "backups"
+        safety_dir.mkdir(parents=True, exist_ok=True)
+        safety_target = _unique_timestamp_path(safety_dir, f"{dst_path.stem}-pre-restore")
+        safety_path = backup_db(dst_path, dest=safety_target)
+
+    fd, tmp_name = tempfile.mkstemp(dir=dst_path.parent, prefix=f".{dst_path.stem}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with (
+            closing(sqlite3.connect(src_path.resolve().as_uri() + "?mode=ro", uri=True)) as src,
+            closing(sqlite3.connect(tmp_path)) as dst,
+        ):
+            src.backup(dst)
+        os.chmod(tmp_path, 0o600)
+        _remove_sidecars(tmp_path)
+        os.replace(tmp_path, dst_path)
+        _remove_sidecars(dst_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        _remove_sidecars(tmp_path)
+        raise
+
+    return safety_path
+
+
+def write_heartbeat(path: Path, payload: dict[str, object]) -> None:
+    """Atomically write a JSON heartbeat file with 0o600 permissions."""
+    hb_path = Path(path)
+    hb_path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    data: dict[str, object] = {
+        **payload,
+        "ts": now,
+        "kst": datetime.fromtimestamp(now, KST).isoformat(timespec="seconds"),
+    }
+    encoded = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=hb_path.parent, prefix=f".{hb_path.stem}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, hb_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
+    """Collect read-only operational metrics from a v2 database connection."""
+    tables = _table_names(db)
+    ver_row = db.execute("PRAGMA user_version").fetchone()
+    schema_version = int(ver_row[0]) if ver_row else 0
+
+    user_counts: dict[str, int] = {"active": 0, "paused": 0, "blocked": 0, "total": 0}
+    if "people" in tables:
+        for state, cnt in db.execute("SELECT state, COUNT(*) FROM people GROUP BY state"):
+            key = str(state or "")
+            count = int(cnt)
+            user_counts["total"] += count
+            if key in ("active", "paused", "blocked"):
+                user_counts[key] += count
+
+    posts = int(db.execute("SELECT COUNT(*) FROM posts").fetchone()[0]) if "posts" in tables else 0
+    receipts = int(db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]) if "receipts" in tables else 0
+    cache = int(db.execute("SELECT COUNT(*) FROM cache").fetchone()[0]) if "cache" in tables else 0
+    judgments = int(db.execute("SELECT COUNT(*) FROM judgments").fetchone()[0]) if "judgments" in tables else 0
+
+    mail_pending = 0
+    mail_sent = 0
+    mail_failed = 0
+    if "mail" in tables:
+        mail_pending = int(
+            db.execute("SELECT COUNT(*) FROM mail WHERE sent IS NULL AND attempts < 8").fetchone()[0]
+        )
+        mail_sent = int(db.execute("SELECT COUNT(*) FROM mail WHERE sent IS NOT NULL").fetchone()[0])
+        mail_failed = int(
+            db.execute("SELECT COUNT(*) FROM mail WHERE sent IS NULL AND attempts >= 8").fetchone()[0]
+        )
+
+    pt_day = datetime.now(PT).date().isoformat()
+    pt_month = pt_day[:7]
+    today_summary = 0
+    today_decision = 0
+    month_usd = 0.0
+    if "reservations" in tables:
+        today_summary = int(
+            db.execute(
+                "SELECT COUNT(*) FROM reservations WHERE day=? AND key NOT LIKE 'dec:%'", (pt_day,)
+            ).fetchone()[0]
+        )
+        today_decision = int(
+            db.execute(
+                "SELECT COUNT(*) FROM reservations WHERE day=? AND key LIKE 'dec:%'", (pt_day,)
+            ).fetchone()[0]
+        )
+        micros = db.execute(
+            "SELECT COALESCE(SUM(micros), 0) FROM reservations WHERE day LIKE ?", (pt_month + "%",)
+        ).fetchone()[0]
+        month_usd = round(int(micros or 0) / 1_000_000, 6)
+
+    return {
+        "schema_version": schema_version,
+        "users": user_counts,
+        "posts": posts,
+        "receipts": receipts,
+        "mail_pending": mail_pending,
+        "mail_sent": mail_sent,
+        "mail_failed": mail_failed,
+        "judgments": judgments,
+        "cache": cache,
+        "gemini": {
+            "day": pt_day,
+            "month": pt_month,
+            "today_summary_calls": today_summary,
+            "today_decision_calls": today_decision,
+            "month_estimated_usd": month_usd,
+        },
+    }
+
+
+def health_check(
+    db_path: Path,
+    *,
+    heartbeat_path: Path | None = None,
+    max_stale_sec: int = DEFAULT_MAX_STALE_SEC,
+) -> dict[str, object]:
+    """Run a read-only health check against the DB and optional heartbeat file."""
+    path = Path(db_path)
+    issues: list[str] = []
+    stats: dict[str, object] = {}
+    heartbeat: dict[str, object] | None = None
+    heartbeat_age_sec: float | None = None
+
+    if not path.exists() or not path.is_file():
+        issues.append(f"DB 파일이 없습니다: {path}")
+    else:
+        try:
+            uri = path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                quick = conn.execute("PRAGMA quick_check").fetchone()
+                if not quick or str(quick[0]).lower() != "ok":
+                    issues.append(f"DB 무결성 검사 실패: {quick[0] if quick else 'unknown'}")
+                ver_row = conn.execute("PRAGMA user_version").fetchone()
+                version = int(ver_row[0]) if ver_row else 0
+                if version < MIN_V2_SCHEMA_VERSION:
+                    issues.append(f"지원하지 않는 스키마 버전: {version}")
+                tables = _table_names(conn)
+                missing = REQUIRED_V2_TABLES - tables
+                if missing:
+                    issues.append(f"필수 v2 테이블 누락: {', '.join(sorted(missing))}")
+                if not missing:
+                    stats = collect_stats(conn)
+        except sqlite3.Error as exc:
+            issues.append(f"DB 검사 실패: {exc}")
+
+    if heartbeat_path is not None:
+        hb_path = Path(heartbeat_path)
+        if hb_path.exists() and hb_path.is_file():
+            try:
+                parsed = json.loads(hb_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed, dict):
+                    issues.append("하트비트 파일 형식이 올바르지 않습니다")
+                else:
+                    heartbeat = parsed
+                    raw_ts = parsed.get("ts")
+                    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                        issues.append("하트비트 ts 필드가 누락되었거나 올바르지 않습니다")
+                    else:
+                        age = max(0.0, time.time() - float(raw_ts))
+                        heartbeat_age_sec = round(age, 2)
+                        if age > max_stale_sec:
+                            issues.append(
+                                f"하트비트가 오래되었습니다 ({heartbeat_age_sec:.0f}초 > {max_stale_sec}초)"
+                            )
+            except (OSError, ValueError) as exc:
+                issues.append(f"하트비트 읽기 실패: {exc}")
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "stats": stats,
+        "heartbeat": heartbeat,
+        "heartbeat_age_sec": heartbeat_age_sec,
+    }
+
+
+def prune_runtime_tables(
+    db: sqlite3.Connection,
+    *,
+    judgment_days: int = 30,
+    quota_days: int = 14,
+) -> dict[str, int]:
+    """Delete only expired cache rows from judgments and user_quota."""
+    tables = _table_names(db)
+    cutoff_ts = time.time() - max(0, judgment_days) * 86400
+    cutoff_day = (datetime.now(KST).date() - timedelta(days=max(0, quota_days))).isoformat()
+
+    judgments_deleted = 0
+    quota_deleted = 0
+    with db:
+        if "judgments" in tables:
+            cur = db.execute("DELETE FROM judgments WHERE created < ?", (cutoff_ts,))
+            judgments_deleted = max(0, int(cur.rowcount))
+        if "user_quota" in tables:
+            cur = db.execute("DELETE FROM user_quota WHERE day < ?", (cutoff_day,))
+            quota_deleted = max(0, int(cur.rowcount))
+
+    return {"judgments": judgments_deleted, "user_quota": quota_deleted}
