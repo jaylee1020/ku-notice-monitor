@@ -13,7 +13,7 @@ import aiohttp
 import yaml
 from bs4 import BeautifulSoup, Tag
 
-from .select import Facts, Notice, analyze, publish
+from .select import Facts, Notice, analyze, judge_notice, publish
 
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
 STALE_DAYS = 30
@@ -198,7 +198,9 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
             await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
             rev = Notice(rev_key, rev_title, n.board, n.published, n.url, n.body, n.college)
-            publish(db, rev, await analyze(db, reader.http, rev), fingerprint=fp)
+            rev_facts = await analyze(db, reader.http, rev)
+            rev_verdicts = await judge_notice(db, reader.http, rev, rev_facts)
+            publish(db, rev, rev_facts, fingerprint=fp, verdicts=rev_verdicts)
             continue
         day = _day(n.published)
         if not cache or (newest and day and (newest - day).days > STALE_DAYS):
@@ -206,6 +208,8 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
             publish(db, n, Facts(""), True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)
-        publish(db, n, await analyze(db, reader.http, n), fingerprint=fp)
+        facts = await analyze(db, reader.http, n)
+        verdicts = await judge_notice(db, reader.http, n, facts)
+        publish(db, n, facts, fingerprint=fp, verdicts=verdicts)
     with db:
         db.execute("insert or replace into cache values(?,?,?)", (url, etag, modified))
