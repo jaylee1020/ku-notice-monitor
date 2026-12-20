@@ -179,13 +179,20 @@ uv run python scripts/ops.py backup \
 
 ### v1 → v2 (`user_version` 1~5 → 201)
 
-- [ ] 구 프로세스 중지 및 원본 DB 별도 백업 보관
-- [ ] 기존 웹훅이 있다면 제거
-- [ ] `uv run python scripts/migrate.py /path/service.sqlite3 /path/ku-v2.sqlite3` 실행
-- [ ] 리허설 후 최종 이관은 반드시 새 파일 경로로 실행
-- [ ] 출력된 사용자 수·중복 제거된 수신 키 수 대조 및 원본/대상 `deliveries` 행 수 확인
-- [ ] `DATABASE_PATH`를 새 파일로 전환 후 봇 시작 및 `ops.py health` 확인
-- [ ] 전환 이후 발송 이력은 원본에 없으므로 롤백 시 재발송 가능성 인지
+기존 봇과 DB 쓰기를 멈춘 뒤 실행한다. 리허설과 최종 이관의 대상 경로는 다르게 잡는다.
+기존 웹훅이 있다면 전환 전에 해제한다. 토큰은 실행 환경에서 주입한다.
+
+```sh
+export DATABASE_PATH=/path/ku-v2.sqlite3
+uv run python scripts/migrate.py /path/service.sqlite3 "$DATABASE_PATH" &&
+uv run python scripts/verify_migration.py /path/service.sqlite3 "$DATABASE_PATH" &&
+uv run python scripts/preflight.py --all-boards
+```
+
+- 이관 전 출력되는 자동 백업(기본 대상 폴더의 `backups/`, 권한 0600)과 원본을 보관한다.
+- 차이 표와 경고를 확인하고 실패 시 재가동을 보류한다. 점검은 44개 피드와 Telegram `getMe`만 조회한다. Gemini 키는 선택이다.
+- 수집 시각이 없거나 24시간 이상 지났으면 최근 24시간만 개별 처리한다(`CATCHUP_WINDOW_HOURS`). 날짜만 있으면 한국 자정 기준이다. 이전 공지와 시각 미상 공지는 사용자별 한 통으로 묶는다. 실패한 게시판은 재시도 때도 보호한다.
+- 재가동 후 `ops.py health`를 확인한다. 전환 뒤 원본으로 돌아가면 중복 발송될 수 있다.
 
 ### v200 → v201 (자동 무손실 전환)
 

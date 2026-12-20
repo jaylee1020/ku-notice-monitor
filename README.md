@@ -39,8 +39,8 @@ uv run python scripts/load_test.py
 ## 기존 DB 이관
 
 1. 구 프로세스를 멈추고 원본 DB와 별도 백업을 보관한다.
-2. `uv run python scripts/migrate.py /path/service.sqlite3 /path/ku-v2.sqlite3`를 실행한다. SQLite `user_version` 1~5를 읽기 전용으로 열고 온라인 백업 API로 복제한다. 동일 스냅샷 재시도에만 같은 대상을 쓰며, 리허설 이후 최종 이관은 새 파일로 진행한다. 탈퇴 처리된 대상은 개인정보 복원을 막기 위해 재이관을 거부한다.
-3. 출력된 사용자 수·중복 제거된 수신 키 수를 대조하고, 원본과 대상의 `deliveries` 전체 행을 별도로 확인한 뒤 `DATABASE_PATH`를 새 파일로 지정한다. 전환 이후 발송 이력은 원본에 없으므로 롤백 시 재발송에 유의한다.
+2. `uv run python scripts/migrate.py /path/service.sqlite3 /path/ku-v2.sqlite3`를 실행한다. SQLite `user_version` 1~5 원본과 WAL을 임시 복사한 뒤 SQLite 백업 API로 백업하고 그 경로를 출력한다. 동일 스냅샷 재시도에만 같은 대상을 쓰며, 리허설 이후 최종 이관은 새 파일로 진행한다. 탈퇴 처리된 대상은 개인정보 복원을 막기 위해 재이관을 거부한다.
+3. [재가동 절차](docs/self-hosting.md#8-무손실-마이그레이션-체크리스트)에 따라 `verify_migration.py`로 원본과 대상을 대조하고 새 경로를 `DATABASE_PATH`로 지정한 뒤 `preflight.py --all-boards`를 실행한다.
 
 전체 구 테이블을 복사하고 `people`에 사용자 상태·명시 프로필·구독 게시판·방해 금지를 옮긴다. 프로필을 다시 작성하면 새 학과 기반 범위를 사용한다. `receipts`는 개인별 발송 이력을 보존해 재발송을 막고, 구 outbox 대기 건(답장 제외)과 수집 기준선도 함께 이관한다. 기존 v200 DB는 연결 시 스키마 v201로 자동 무손실 마이그레이션된다.
 

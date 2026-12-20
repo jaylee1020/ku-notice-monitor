@@ -231,6 +231,7 @@ class Notice:
     url: str
     body: str = ""
     college: str = "대학 공통"
+    published_at: float | None = None
 
 
 @dataclass
@@ -971,6 +972,7 @@ def publish(
     baseline: bool = False,
     fingerprint: str = "",
     verdicts: dict[int, tuple[bool, str]] | None = None,
+    bundle: bool = False,
 ) -> int:
     now = time.time()
     with db:
@@ -1018,4 +1020,8 @@ def publish(
                 else next_digest_due(now, mode, int(row["digest_hour"]), int(row["digest_day"]))
             )
             rows.append((chat, post_id, reason, due))
+        if bundle:
+            return db.executemany(
+                "insert into mail(chat,post,reason,due,bundled) values(?,?,?,?,0)", rows
+            ).rowcount
         return db.executemany("insert into mail(chat,post,reason,due) values(?,?,?,?)", rows).rowcount

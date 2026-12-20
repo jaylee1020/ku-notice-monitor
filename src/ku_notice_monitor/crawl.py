@@ -3,7 +3,7 @@ import hashlib
 import re
 import sqlite3
 import time
-from datetime import date
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from functools import cache as cached
 from pathlib import Path
@@ -15,6 +15,7 @@ import aiohttp
 import yaml
 from bs4 import BeautifulSoup, Tag
 
+from .catchup import CatchupSession
 from .select import Facts, Notice, analyze, judge_notice, publish
 
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
@@ -23,6 +24,7 @@ MAX_REVISIONS = 2
 MAX_BODY_BYTES = 2_000_000
 KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
+_DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _CHARSET_RE = re.compile(
     rb"""(?:encoding\s*=\s*["']?([A-Za-z0-9._-]+)|charset\s*=\s*["']?([A-Za-z0-9._-]+))""",
     re.IGNORECASE,
@@ -47,6 +49,42 @@ def _normalize_date(raw: str) -> str:
     if dt.tzinfo is not None:
         dt = dt.astimezone(KST)
     return dt.date().isoformat()
+
+
+def _parse_published_ts(raw: str) -> float | None:
+    text = " ".join((raw or "").split())
+    if not text:
+        return None
+    if ":" in text:
+        try:
+            parsed = datetime.fromisoformat(text)
+            return (parsed if parsed.tzinfo else parsed.replace(tzinfo=KST)).timestamp()
+        except ValueError:
+            pass
+    dt_match = _DATETIME_RE.match(text)
+    if dt_match:
+        try:
+            dt = datetime(
+                int(dt_match[1]),
+                int(dt_match[2]),
+                int(dt_match[3]),
+                int(dt_match[4]),
+                int(dt_match[5]),
+                int(dt_match[6] or 0),
+                tzinfo=KST,
+            )
+            return dt.timestamp()
+        except ValueError:
+            return None
+    if _DATE_RE.match(text):
+        return None
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.timestamp()
 
 
 def _decode(data: bytes) -> str:
@@ -139,6 +177,7 @@ def parse(b: dict, data: bytes) -> list[Notice]:
                 urljoin(base, link),
                 body,
                 b["college"],
+                published_at=_parse_published_ts(published),
             )
     if not result and not (doc.select_one(".no-data") or (rss and doc.channel and not doc.item)):
         raise ValueError("목록 형식 변경")
@@ -227,7 +266,14 @@ def _day(published: str) -> date | None:
         return None
 
 
-async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
+async def collect(
+    db: sqlite3.Connection,
+    reader: Reader,
+    b: dict,
+    *,
+    catchup: CatchupSession | None = None,
+) -> None:
+    guard = catchup
     url = listing(b)
     cache = db.execute("select etag,modified from cache where url=?", (url,)).fetchone()
     headers = {k: v for k, v in zip(("If-None-Match", "If-Modified-Since"), cache or (), strict=False) if v}
@@ -258,9 +304,18 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
             ).fetchone()[0]
             if revisions >= MAX_REVISIONS or db.execute("select 1 from posts where key=?", (rev_key,)).fetchone():
                 continue
-            await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
-            rev = Notice(rev_key, rev_title, n.board, n.published, n.url, n.body, n.college)
+            if guard is not None and not guard.is_recent(n):
+                rev = Notice(
+                    rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
+                )
+                fallback_facts = Facts(rev.body[:180] or rev.title)
+                publish(db, rev, fallback_facts, bundle=True, fingerprint=fp)
+                continue
+            await _enrich_body(reader, n)
+            rev = Notice(
+                rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
+            )
             rev_facts = await analyze(db, reader.http, rev)
             rev_verdicts = await judge_notice(db, reader.http, rev, rev_facts)
             publish(db, rev, rev_facts, fingerprint=fp, verdicts=rev_verdicts)
@@ -269,6 +324,10 @@ async def collect(db: sqlite3.Connection, reader: Reader, b: dict) -> None:
         if not cache or (newest and day and (newest - day).days > STALE_DAYS):
             # First crawl of a board, or an old pinned notice we never recorded: remember, do not send.
             publish(db, n, Facts(""), True, fingerprint=fp)
+            continue
+        if guard is not None and not guard.is_recent(n):
+            fallback_facts = Facts(n.body[:180] or n.title)
+            publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)
         facts = await analyze(db, reader.http, n)
