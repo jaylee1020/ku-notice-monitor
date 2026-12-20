@@ -1,0 +1,387 @@
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS people(
+ chat INTEGER PRIMARY KEY, state TEXT DEFAULT 'active', profile TEXT, draft TEXT,
+ start INTEGER, end INTEGER);
+CREATE TABLE IF NOT EXISTS posts(
+ id INTEGER PRIMARY KEY, key TEXT UNIQUE, title TEXT, board TEXT, published TEXT,
+ url TEXT, summary TEXT, deadline TEXT, fingerprint TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS mail(
+ chat INTEGER, post INTEGER, reason TEXT, due REAL DEFAULT 0, attempts INTEGER DEFAULT 0,
+ sent REAL, vote TEXT, payload TEXT, PRIMARY KEY(chat,post));
+CREATE INDEX IF NOT EXISTS mail_ready ON mail(due) WHERE sent IS NULL;
+CREATE TABLE IF NOT EXISTS receipts(chat INTEGER, key TEXT, PRIMARY KEY(chat,key));
+CREATE TABLE IF NOT EXISTS cache(url TEXT PRIMARY KEY, etag TEXT, modified TEXT);
+CREATE TABLE IF NOT EXISTS reservations(key TEXT PRIMARY KEY, day TEXT, micros INTEGER);
+CREATE INDEX IF NOT EXISTS usage ON reservations(day);
+CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
+INSERT OR IGNORE INTO cursor_state VALUES(1,0);
+PRAGMA user_version=200;
+"""
+
+_STATUS_MAP = {
+    "재학생": "재학",
+    "재학": "재학",
+    "휴학생": "휴학",
+    "휴학": "휴학",
+    "군휴학": "군휴학",
+    "졸업예정자": "졸업예정",
+    "졸업예정": "졸업예정",
+    "졸업생": "졸업",
+    "졸업자": "졸업",
+    "졸업": "졸업",
+    "기타": "기타",
+}
+
+
+def _ensure_v2_columns(db: sqlite3.Connection) -> None:
+    post_cols = {row[1] for row in db.execute("PRAGMA table_info(posts)")}
+    if "fingerprint" not in post_cols:
+        db.execute("ALTER TABLE posts ADD COLUMN fingerprint TEXT DEFAULT ''")
+    mail_cols = {row[1] for row in db.execute("PRAGMA table_info(mail)")}
+    if "payload" not in mail_cols:
+        db.execute("ALTER TABLE mail ADD COLUMN payload TEXT")
+
+
+def connect(path: str) -> sqlite3.Connection:
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=5000")
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA secure_delete=ON")
+    version = db.execute("pragma user_version").fetchone()[0]
+    if version not in (0, 200) or (not version and db.execute("select 1 from sqlite_master").fetchone()):
+        db.close()
+        raise ValueError("새 DB 또는 마이그레이션 결과 파일을 지정하세요.")
+    if path != ":memory:" and "mode=memory" not in path:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+    db.executescript(SCHEMA)
+    _ensure_v2_columns(db)
+    return db
+
+
+def _load_json(raw: object, default: object) -> object:
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    try:
+        loaded = json.loads(raw)
+    except ValueError:
+        return default
+    return loaded if isinstance(loaded, type(default)) else default
+
+
+def _normalize_year(value: str) -> str:
+    cleaned = value.strip()
+    if re.fullmatch(r"[1-6]", cleaned):
+        return f"{cleaned}학년"
+    return cleaned
+
+
+def _normalize_status(value: str) -> str:
+    cleaned = value.strip()
+    return _STATUS_MAP.get(cleaned, cleaned)
+
+
+def _normalize_receipt_key(notice: str) -> str:
+    if re.match(r"^\d+:\d+(?::|$)", notice):
+        return ":".join(notice.split(":")[:2])
+    return notice
+
+
+def _board_maps() -> tuple[dict[str, str], dict[int, dict]]:
+    from .crawl import catalog
+
+    boards = catalog()
+    colleges: dict[str, str] = {}
+    by_id: dict[int, dict] = {}
+    for b in boards:
+        by_id[int(b["id"])] = b
+        if b.get("college") and b["college"] != "대학 공통":
+            colleges[b["name"]] = b["college"]
+            if b.get("department"):
+                colleges[b["department"]] = b["college"]
+    return colleges, by_id
+
+
+def convert(row: sqlite3.Row, colleges: dict[str, str] | None = None) -> dict:
+    old_raw = _load_json(row["profile"], {})
+    old = old_raw if isinstance(old_raw, dict) else {}
+    facts = old.get("facts", []) if isinstance(old.get("facts"), list) else []
+    prefs = old.get("preferences", []) if isinstance(old.get("preferences"), list) else []
+
+    def explicit_values(name: str) -> list[str]:
+        seen: list[str] = []
+        for f in facts:
+            if not isinstance(f, dict):
+                continue
+            if f.get("key") == name and f.get("certainty") == "explicit":
+                val = str(f.get("value", "")).strip()
+                if val and val not in seen:
+                    seen.append(val)
+        return seen
+
+    majors = explicit_values("major")
+    major = ", ".join(majors)
+    years = explicit_values("academic_year")
+    year = _normalize_year(years[0]) if len(years) == 1 else ""
+    statuses = explicit_values("enrollment_status")
+    status = _normalize_status(statuses[0]) if len(statuses) == 1 else ""
+
+    college_map = colleges if colleges is not None else _board_maps()[0]
+    college = next((college_map[m] for m in majors if m in college_map), "")
+
+    raw_keywords = _load_json(row["keywords"], [])
+    keywords = [str(k).strip() for k in raw_keywords if str(k).strip()] if isinstance(raw_keywords, list) else []
+    priorities = [
+        str(p.get("statement", "")).strip()
+        for p in prefs
+        if isinstance(p, dict) and p.get("kind") == "priority" and str(p.get("statement", "")).strip()
+    ]
+    interests = list(dict.fromkeys(keywords + priorities))
+    excludes = list(
+        dict.fromkeys(
+            str(p.get("statement", "")).strip()
+            for p in prefs
+            if isinstance(p, dict) and p.get("kind") == "exclude" and str(p.get("statement", "")).strip()
+        )
+    )
+    raw_boards = _load_json(row["boards"], [])
+    boards = (
+        [int(b) for b in raw_boards if isinstance(b, int) or (isinstance(b, str) and b.isdigit())]
+        if isinstance(raw_boards, list)
+        else []
+    )
+
+    result: dict[str, object] = dict(
+        major=major,
+        year=year,
+        status=status,
+        interests=interests,
+        bio=str(row["profile_text"] or ""),
+        boards=boards,
+        college=college,
+    )
+    if excludes:
+        result["excludes"] = excludes
+    return result
+
+
+def _snapshot_legacy(source: Path, dest: Path, folder: Path) -> None:
+    resolved = source.resolve()
+    dest.touch(mode=0o600)
+    try:
+        with (
+            closing(sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)) as old,
+            closing(sqlite3.connect(dest)) as db,
+        ):
+            old.backup(db)
+            return
+    except sqlite3.OperationalError:
+        pass
+    # Fallback for WAL-mode source without an existing -shm file: copy files into temp dir read-only.
+    tmp_src = folder / "src_copy.sqlite3"
+    shutil.copy2(resolved, tmp_src)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(resolved) + suffix)
+        if sidecar.exists():
+            shutil.copy2(sidecar, Path(str(tmp_src) + suffix))
+    with closing(sqlite3.connect(tmp_src)) as old, closing(sqlite3.connect(dest)) as db:
+        old.backup(db)
+
+
+def _table_names(db: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in db.execute("select name from sqlite_master where type='table'")}
+
+
+def _parse_offset(raw: object) -> int:
+    if raw is None:
+        return 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = raw
+        if isinstance(parsed, int):
+            return parsed
+        if isinstance(parsed, str) and parsed.strip().isdigit():
+            return int(parsed.strip())
+    return 0
+
+
+def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[int, int]:
+    from .crawl import listing
+
+    src.row_factory = sqlite3.Row
+    tables = _table_names(src)
+    if "users" not in tables:
+        raise ValueError("지원하지 않는 원본 버전")
+
+    colleges, boards_by_id = _board_maps()
+    user_cols = {row[1] for row in src.execute("PRAGMA table_info(users)")}
+    has_quiet = "quiet_start" in user_cols and "quiet_end" in user_cols
+
+    with dst:
+        for row in src.execute("select * from users"):
+            quiet = (row["quiet_start"], row["quiet_end"]) if has_quiet else (None, None)
+            dst.execute(
+                "insert or ignore into people(chat,state,profile,start,end) values(?,?,?,?,?)",
+                (row["chat_id"], row["status"], json.dumps(convert(row, colleges), ensure_ascii=False), *quiet),
+            )
+
+        if "deliveries" in tables:
+            for chat, notice in src.execute("select chat_id,notice from deliveries where status='sent'"):
+                if notice is None:
+                    continue
+                dst.execute(
+                    "insert or ignore into receipts(chat,key) values(?,?)",
+                    (chat, _normalize_receipt_key(str(notice))),
+                )
+
+        # Preserve known notices/crawl baseline so cutover does not drop newly posted notices.
+        seen_board_ids: set[int] = set()
+        if "notices" in tables:
+            for n_row in src.execute("select version,board,url,title from notices"):
+                ver = str(n_row["version"] or "")
+                if not re.match(r"^\d+:\d+(?::|$)", ver):
+                    continue
+                key = ":".join(ver.split(":")[:2])
+                board_id = int(n_row["board"])
+                seen_board_ids.add(board_id)
+                board_name = boards_by_id.get(board_id, {}).get("name", str(board_id))
+                dst.execute(
+                    "insert or ignore into posts(key,title,board,published,url,summary,deadline,fingerprint) "
+                    "values(?,?,?,'',?,'','','')",
+                    (key, str(n_row["title"] or ""), board_name, str(n_row["url"] or "")),
+                )
+
+        if "checkpoint" in tables:
+            offset_row = src.execute("select value from checkpoint where key='offset'").fetchone()
+            if offset_row is not None:
+                offset = _parse_offset(offset_row[0])
+                dst.execute("update cursor_state set offset=max(offset,?)", (offset,))
+
+            crawl_row = src.execute("select value from checkpoint where key='crawl'").fetchone()
+            crawl_data = _load_json(crawl_row[0] if crawl_row else "", {})
+            if isinstance(crawl_data, dict):
+                seen_ids = crawl_data.get("seen_ids", {})
+                if isinstance(seen_ids, dict):
+                    for key in seen_ids:
+                        if re.fullmatch(r"\d+:\d+", str(key)):
+                            board_id = int(str(key).split(":")[0])
+                            seen_board_ids.add(board_id)
+                            board_name = boards_by_id.get(board_id, {}).get("name", str(board_id))
+                            dst.execute(
+                                "insert or ignore into posts"
+                                "(key,title,board,published,url,summary,deadline,fingerprint) "
+                                "values(?,'',?,'','','','','')",
+                                (str(key), board_name),
+                            )
+                known = crawl_data.get("known_boards", [])
+                if isinstance(known, list):
+                    for bid in known:
+                        if isinstance(bid, int):
+                            seen_board_ids.add(bid)
+
+            feed_row = src.execute("select value from checkpoint where key='feed_state'").fetchone()
+            feed_state = _load_json(feed_row[0] if feed_row else "", {})
+            feed_map = feed_state if isinstance(feed_state, dict) else {}
+            for board_id in seen_board_ids:
+                board = boards_by_id.get(board_id)
+                if not board:
+                    continue
+                url = listing(board)
+                entry = feed_map.get(url) or feed_map.get(str(board_id)) or {}
+                etag = str(entry.get("etag") or "") if isinstance(entry, dict) else ""
+                modified = str(entry.get("last_modified") or "") if isinstance(entry, dict) else ""
+                dst.execute("insert or ignore into cache(url,etag,modified) values(?,?,?)", (url, etag, modified))
+
+        # Carry over pending non-reply outbox deliveries without losing or duplicating queued items.
+        if "deliveries" in tables and "outbox" in tables:
+            pending_rows = src.execute(
+                """select d.id, d.chat_id, d.board, d.notice, d.kind, o.payload, o.due, o.attempts
+                   from outbox o join deliveries d on d.id=o.delivery_id
+                   where d.status='pending' and d.kind!='reply'"""
+            ).fetchall()
+            for p_row in pending_rows:
+                syn_key = f"legacy:delivery:{p_row['id']}"
+                board_id = p_row["board"]
+                board_name = boards_by_id.get(int(board_id), {}).get("name", "") if board_id is not None else ""
+                dst.execute(
+                    "insert or ignore into posts(key,title,board,published,url,summary,deadline,fingerprint) "
+                    "values(?,'',?,'','','','','')",
+                    (syn_key, board_name),
+                )
+                # A queued notice can outlive its crawl checkpoint. Seed the original
+                # key too, while keeping each multipart delivery independently sendable.
+                key = _normalize_receipt_key(str(p_row["notice"]))
+                if p_row["kind"].startswith("notice:") and re.fullmatch(r"\d+:\d+", key):
+                    dst.execute("insert or ignore into posts(key,board) values(?,?)", (key, board_name))
+                post_id = dst.execute("select id from posts where key=?", (syn_key,)).fetchone()[0]
+                dst.execute(
+                    "insert or ignore into mail(chat,post,reason,due,attempts,payload) values(?,?,'',?,?,?)",
+                    (
+                        p_row["chat_id"],
+                        post_id,
+                        float(p_row["due"] or 0),
+                        int(p_row["attempts"] or 0),
+                        p_row["payload"],
+                    ),
+                )
+
+        counts = dst.execute(
+            "select (select count(*) from people), (select count(*) from receipts)"
+        ).fetchone()
+    return int(counts[0]), int(counts[1])
+
+
+def migrate(source: Path, target: Path) -> tuple[int, int]:
+    # Publish only after a consistent snapshot and a successful conversion.
+    if source.resolve() == target.resolve():
+        raise ValueError("원본과 대상 파일이 같습니다.")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        stage = Path(folder) / "copy"
+        _snapshot_legacy(source, stage, Path(folder))
+
+        if target.exists():
+            try:
+                with (
+                    closing(sqlite3.connect(stage)) as src_db,
+                    closing(sqlite3.connect(target)) as dst_db,
+                ):
+                    if src_db.execute("pragma user_version").fetchone()[0] not in range(1, 6):
+                        raise ValueError("지원하지 않는 원본 버전")
+                    dst_db.row_factory = sqlite3.Row
+                    dst_tables = _table_names(dst_db)
+                    if "legacy_import_closed" in dst_tables:
+                        raise ValueError("탈퇴 처리 후에는 기존 DB를 재이관할 수 없습니다.")
+                    required = {"people", "posts", "mail", "receipts", "cursor_state"}
+                    if dst_db.execute("pragma user_version").fetchone()[0] != 200 or not required.issubset(dst_tables):
+                        raise ValueError("기존 대상 파일이 v2 DB가 아닙니다.")
+                    dst_db.execute("PRAGMA busy_timeout=5000")
+                    _ensure_v2_columns(dst_db)
+                    return _import_legacy(src_db, dst_db)
+            except sqlite3.DatabaseError as exc:
+                raise ValueError("기존 대상 파일이 v2 DB가 아닙니다.") from exc
+
+        with closing(sqlite3.connect(stage)) as db:
+            db.row_factory = sqlite3.Row
+            if db.execute("pragma user_version").fetchone()[0] not in range(1, 6):
+                raise ValueError("지원하지 않는 원본 버전")
+            db.executescript(SCHEMA)
+            _ensure_v2_columns(db)
+            counts = _import_legacy(db, db)
+        os.link(stage, target)
+        return counts

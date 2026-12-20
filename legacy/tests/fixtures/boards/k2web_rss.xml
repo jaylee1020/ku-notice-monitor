@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>RSS 게시판 2.0</title>
+    <link>https://www.konkuk.ac.kr/bbs/konkuk/234/artclList.do</link>
+    <description>건국대학교 학사공지</description>
+    <item>
+      <title>[학사팀] 2027학년도 1학기 휴학 및 복학 신청 안내</title>
+      <link>/bbs/konkuk/234/1215001/artclView.do?layout=unknown</link>
+      <pubDate>2026-12-18 10:30:00.0</pubDate>
+      <author>학사팀</author>
+      <description>&lt;p&gt;2027학년도 1학기 휴학 및 복학 신청 일정을 안내합니다.&lt;/p&gt;</description>
+      <viewCo>412</viewCo>
+      <topChk>FIXTOP</topChk>
+      <atchCo>2</atchCo>
+    </item>
+    <item>
+      <title>2026학년도 동계 계절학기 본수강신청 안내</title>
+      <link>/bbs/konkuk/234/1214900/artclView.do</link>
+      <pubDate>2026-12-15 09:00:00.0</pubDate>
+      <author>학사팀</author>
+      <description>동계 계절학기 본수강신청 안내입니다.</description>
+      <viewCo>180</viewCo>
+      <topChk></topChk>
+      <atchCo>0</atchCo>
+    </item>
+  </channel>
+</rss>
