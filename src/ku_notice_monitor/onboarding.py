@@ -241,15 +241,28 @@ def _pairs(buttons: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
     return [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
 
 
+def _college_options(boards: list[dict], group: str) -> list[dict]:
+    group_boards = [b for b in boards if b["college"] == group]
+    dept_boards = [b for b in group_boards if b.get("category") == "department" or b.get("department")]
+    return dept_boards or group_boards
+
+
 def _major_rows(group: str) -> list[list[tuple[str, str]]]:
     boards = [b for b in catalog() if b.get("college") and b["college"] != "대학 공통"]
     if not group:
         return [[("단과대에서 찾기", "college:all")], [("학과 미정", "major:미정")]]
     colleges = sorted({b["college"] for b in boards})
     if group in colleges:
-        names = [(b["name"], f"dept:{b['id']}") for b in boards if b["college"] == group]
+        names = [(b["name"], f"dept:{b['id']}") for b in _college_options(boards, group)]
         return _pairs(names) + [[("다른 단과대 찾기", "college:all")]]
-    return _pairs([(name, f"college:{name}") for name in colleges]) + [[("학과 미정", "major:미정")]]
+    college_buttons: list[tuple[str, str]] = []
+    for name in colleges:
+        opts = _college_options(boards, name)
+        if len(opts) == 1 and opts[0]["name"] == name:
+            college_buttons.append((name, f"dept:{opts[0]['id']}"))
+        else:
+            college_buttons.append((name, f"college:{name}"))
+    return _pairs(college_buttons) + [[("학과 미정", "major:미정")]]
 
 
 def _question(draft: dict, existing: dict, notice: str = "", group: str = "") -> dict:

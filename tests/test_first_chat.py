@@ -116,12 +116,27 @@ def test_first_contact_through_first_real_notification(chat):
 def test_all_colleges_and_departments_can_be_selected_from_buttons(chat):
     chat.send("안녕")
     chat.tap("동의하고 시작하기")
-    for board in catalog():
-        if board["college"] == "대학 공통":
+    boards = [b for b in catalog() if b["college"] != "대학 공통"]
+    colleges_with_depts = {b["college"] for b in boards if b.get("category") == "department" or b.get("department")}
+    for college in ("공과대학", "사범대학"):
+        chat.tap("단과대에서 찾기")
+        chat.tap(college)
+        assert college not in chat.buttons()
+        chat.tap("다른 단과대 찾기")
+        chat.tap("취소")
+        chat.tap("동의하고 시작하기")
+
+    for board in boards:
+        college = board["college"]
+        is_dept = board.get("category") == "department" or bool(board.get("department"))
+        if not is_dept and college in colleges_with_depts:
             continue
         chat.tap("단과대에서 찾기")
-        chat.tap(board["college"])
-        assert "[2/5]" in chat.tap(board["name"])
+        if board["name"] == college:
+            assert "[2/5]" in chat.tap(college)
+        else:
+            chat.tap(college)
+            assert "[2/5]" in chat.tap(board["name"])
         assert json.loads(chat.row()["draft"])["major"] == board["name"]
         chat.tap("◀ 이전")
 
