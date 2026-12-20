@@ -1,5 +1,17 @@
 name: 피드 점검
-on: workflow_dispatch
+
+# 게시판 주소가 바뀌었는지, 새 게시판을 추가해도 되는지 확인할 때 수동으로 실행한다.
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: '추가로 확인할 RSS URL (공백으로 구분)'
+        required: false
+        default: ''
+      scan_konkuk:
+        description: 'www.konkuk.ac.kr 게시판 ID 범위 (예: 230-260)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -22,4 +34,14 @@ jobs:
 
       - run: uv sync --locked --python '3.12'
 
-      - run: uv run --no-sync python scripts/check_feeds.py
+      - name: Check feeds
+        env:
+          URLS: ${{ inputs.urls }}
+          SCAN: ${{ inputs.scan_konkuk }}
+        run: |
+          args=()
+          if [ -n "$SCAN" ]; then
+            args+=(--scan-konkuk "$SCAN")
+          fi
+          # shellcheck disable=SC2086
+          uv run --no-sync python scripts/check_feeds.py "${args[@]}" $URLS
