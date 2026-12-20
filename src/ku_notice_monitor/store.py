@@ -4,7 +4,8 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -29,7 +30,7 @@ CREATE TABLE IF NOT EXISTS posts(
 CREATE INDEX IF NOT EXISTS posts_published ON posts(published DESC, id DESC);
 CREATE TABLE IF NOT EXISTS mail(
  chat INTEGER, post INTEGER, reason TEXT, due REAL DEFAULT 0, attempts INTEGER DEFAULT 0,
- sent REAL, vote TEXT, payload TEXT, PRIMARY KEY(chat,post));
+ sent REAL, vote TEXT, payload TEXT, bundled INTEGER, PRIMARY KEY(chat,post));
 CREATE INDEX IF NOT EXISTS mail_ready ON mail(due) WHERE sent IS NULL;
 CREATE TABLE IF NOT EXISTS receipts(chat INTEGER, key TEXT, PRIMARY KEY(chat,key));
 CREATE TABLE IF NOT EXISTS cache(url TEXT PRIMARY KEY, etag TEXT, modified TEXT);
@@ -42,8 +43,8 @@ CREATE TABLE IF NOT EXISTS judgments(
 CREATE TABLE IF NOT EXISTS user_quota(
  chat INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(chat, day));
-CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
-INSERT OR IGNORE INTO cursor_state VALUES(1,0);
+CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER, last_crawl_at REAL);
+INSERT OR IGNORE INTO cursor_state(id, offset) VALUES(1, 0);
 PRAGMA user_version=201;
 """
 
@@ -105,6 +106,14 @@ def _migrate_v2(db: sqlite3.Connection) -> None:
         mail_cols = {row[1] for row in db.execute("PRAGMA table_info(mail)")}
         if "payload" not in mail_cols:
             db.execute("ALTER TABLE mail ADD COLUMN payload TEXT")
+
+        # NULL = normal mail, 0 = awaiting a summary, positive = summary post id.
+        if "bundled" not in mail_cols:
+            db.execute("ALTER TABLE mail ADD COLUMN bundled INTEGER")
+
+        cursor_cols = {row[1] for row in db.execute("PRAGMA table_info(cursor_state)")}
+        if "last_crawl_at" not in cursor_cols:
+            db.execute("ALTER TABLE cursor_state ADD COLUMN last_crawl_at REAL")
 
         db.execute("CREATE INDEX IF NOT EXISTS posts_published ON posts(published DESC, id DESC)")
         db.execute(
@@ -249,27 +258,67 @@ def convert(row: sqlite3.Row, colleges: dict[str, str] | None = None) -> dict:
     return result
 
 
-def _snapshot_legacy(source: Path, dest: Path, folder: Path) -> None:
-    resolved = source.resolve()
-    dest.touch(mode=0o600)
-    try:
-        with (
-            closing(sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)) as old,
-            closing(sqlite3.connect(dest)) as db,
-        ):
-            old.backup(db)
-            return
-    except sqlite3.OperationalError:
-        pass
-    # Fallback for WAL-mode source without an existing -shm file: copy files into temp dir read-only.
-    tmp_src = folder / "src_copy.sqlite3"
-    shutil.copy2(resolved, tmp_src)
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(str(resolved) + suffix)
-        if sidecar.exists():
-            shutil.copy2(sidecar, Path(str(tmp_src) + suffix))
-    with closing(sqlite3.connect(tmp_src)) as old, closing(sqlite3.connect(dest)) as db:
+@contextmanager
+def open_readonly(path: Path) -> Iterator[sqlite3.Connection]:
+    """Read a stopped DB including committed WAL frames. SQLite may create shm even in mode=ro."""
+    source = path.resolve(strict=True)
+    wal = Path(f"{source}-wal")
+    journal = Path(f"{source}-journal")
+
+    def signature() -> list[tuple[int, int, int, int]]:
+        if journal.exists() and journal.stat().st_size:
+            raise ValueError("미완료 SQLite 저널이 있습니다. 원본 상태를 확인하세요.")
+        stats = [source.stat()]
+        if wal.exists():
+            stats.append(wal.stat())
+        return [(st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) for st in stats]
+
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder) / "snapshot"
+        before = signature()
+        shutil.copyfile(source, copy)
+        if wal.exists():
+            shutil.copyfile(wal, Path(f"{copy}-wal"))
+        if before != signature():
+            raise ValueError("복사 중 원본 DB가 변경되었습니다. 기존 프로세스 중지 후 재시도하세요.")
+        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+
+
+def _snapshot_legacy(source: Path, dest: Path) -> None:
+    dest.touch(mode=0o600, exist_ok=False)
+    with open_readonly(source) as old, closing(sqlite3.connect(dest)) as db:
         old.backup(db)
+
+
+def backup_readonly(source: Path, backup_dir: Path | None = None, *, prefix: str | None = None) -> Path:
+    """Create a verified 0600 backup of a SQLite DB without ever writing to the source file."""
+    src_path = Path(source)
+    if not src_path.exists() or not src_path.is_file():
+        raise FileNotFoundError(f"원본 DB 파일이 없습니다: {src_path}")
+
+    dest_dir = Path(backup_dir) if backup_dir is not None else src_path.parent / "backups"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = prefix if prefix is not None else f"{src_path.stem}-pre-migrate"
+    stamp = datetime.now(KST).strftime("%Y%m%d-%H%M%S")
+    target = dest_dir / f"{stem}-{stamp}.sqlite3"
+    idx = 1
+    while target.exists():
+        target = dest_dir / f"{stem}-{stamp}-{idx:02d}.sqlite3"
+        idx += 1
+
+    with tempfile.TemporaryDirectory(dir=dest_dir) as folder:
+        stage = Path(folder) / "backup.sqlite3"
+        _snapshot_legacy(src_path, stage)
+        with closing(sqlite3.connect(stage)) as check_db:
+            check = check_db.execute("PRAGMA integrity_check").fetchone()
+            if not check or str(check[0]).lower() != "ok":
+                raise ValueError(f"백업 무결성 검사 실패: {check[0] if check else 'unknown'}")
+        os.chmod(stage, 0o600)
+        os.link(stage, target)
+    return target
 
 
 def _table_names(db: sqlite3.Connection) -> set[str]:
@@ -424,6 +473,8 @@ def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[in
                     ),
                 )
 
+        # Sends and batch timestamps do not prove a successful crawl. An unknown
+        # crawl cursor deliberately enables protection on the first v2 cycle.
         counts = dst.execute(
             "select (select count(*) from people), (select count(*) from receipts)"
         ).fetchone()
@@ -432,13 +483,13 @@ def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[in
 
 def migrate(source: Path, target: Path) -> tuple[int, int]:
     # Publish only after a consistent snapshot and a successful conversion.
-    if source.resolve() == target.resolve():
+    if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
         raise ValueError("원본과 대상 파일이 같습니다.")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         stage = Path(folder) / "copy"
-        _snapshot_legacy(source, stage, Path(folder))
+        _snapshot_legacy(source, stage)
 
         if target.exists():
             try:

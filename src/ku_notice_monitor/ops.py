@@ -377,8 +377,10 @@ def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     mail_sent = 0
     mail_failed = 0
     if "mail" in tables:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(mail)")}
+        pending_filter = " AND coalesce(bundled,0)=0" if "bundled" in cols else ""
         mail_pending = int(
-            db.execute("SELECT COUNT(*) FROM mail WHERE sent IS NULL AND attempts < 8").fetchone()[0]
+            db.execute("SELECT COUNT(*) FROM mail WHERE sent IS NULL AND attempts < 8" + pending_filter).fetchone()[0]
         )
         mail_sent = int(db.execute("SELECT COUNT(*) FROM mail WHERE sent IS NOT NULL").fetchone()[0])
         mail_failed = int(

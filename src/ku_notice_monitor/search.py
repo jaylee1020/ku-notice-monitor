@@ -228,7 +228,7 @@ def _escape_like(term: str) -> str:
 
 
 def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[list[sqlite3.Row], int, int]:
-    clauses = ["title != ''", "key NOT LIKE 'legacy:delivery:%'"]
+    clauses = ["title != ''", "key NOT LIKE 'legacy:delivery:%'", "key NOT LIKE 'catchup:%'"]
     params: list[object] = []
     text_expr = (
         "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "

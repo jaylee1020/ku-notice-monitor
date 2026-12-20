@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import certifi
 
+from .catchup import CatchupSession, catchup_enabled, is_cursor_stale, touch_crawl_cursor
 from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, card, handle
 from .ops import prune_runtime_tables, setup_logging, write_heartbeat
@@ -136,7 +137,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
         """select m.chat,m.post,m.reason,m.attempts,m.payload,u.mode,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join people u using(chat) join posts p on p.id=m.post
- where m.sent is null and m.due<=? and u.state='active' and m.attempts<8
+ where m.sent is null and m.bundled is null and m.due<=? and u.state='active' and m.attempts<8
  and (u.start is null or u.end is null or u.start=u.end or (? - u.start +24)%24 >= (u.end-u.start+24)%24)
  order by m.due,m.rowid limit 1""",
         (now, hour),
@@ -154,7 +155,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             """select m.chat,m.post,m.reason,m.attempts,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join posts p on p.id=m.post
- where m.chat=? and m.sent is null and m.due<=? and m.attempts<8 and m.payload is null
+ where m.chat=? and m.sent is null and m.bundled is null and m.due<=? and m.attempts<8 and m.payload is null
  order by m.rowid""",
             (chat, now),
         ).fetchall()
@@ -182,7 +183,10 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
                     "update mail set sent=?, attempts=?, due=? where chat=? and post=?",
                     (sent, nxt_attempts, next_due, chat, item["post"]),
                 )
-            db.execute("update mail set due=max(due,?) where chat=? and sent is null", (time.time() + 1, chat))
+            db.execute(
+                "update mail set due=max(due,?) where chat=? and sent is null and bundled is null",
+                (time.time() + 1, chat),
+            )
         return True
 
     next_attempts = row["attempts"] + 1
@@ -220,7 +224,9 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             "update mail set sent=?, attempts=?,due=? where chat=? and post=?",
             (sent, next_attempts, time.time() + delay, chat, row["post"]),
         )
-        db.execute("update mail set due=max(due,?) where chat=? and sent is null", (time.time() + 1, chat))
+        db.execute(
+            "update mail set due=max(due,?) where chat=? and sent is null and bundled is null", (time.time() + 1, chat)
+        )
     return True
 
 
@@ -250,7 +256,9 @@ def _resolve_heartbeat_path(db: sqlite3.Connection) -> Path | None:
 def _heartbeat_metrics(db: sqlite3.Connection) -> dict[str, int]:
     try:
         pending_mail = int(
-            db.execute("select count(*) from mail where sent is null and attempts < 8").fetchone()[0]
+            db.execute(
+                "select count(*) from mail where sent is null and coalesce(bundled,0)=0 and attempts<8"
+            ).fetchone()[0]
         )
         active_users = int(db.execute("select count(*) from people where state='active'").fetchone()[0])
     except sqlite3.DatabaseError:
@@ -325,6 +333,10 @@ async def run(db: sqlite3.Connection) -> None:
                 logger.warning("봇 정보 갱신 보류", extra={"code": e.code})
 
             last_prune = 0.0
+            protected_boards: set[int] = set()
+            if catchup_enabled() and is_cursor_stale(db):
+                protected_boards.update(board["id"] for board in boards)
+                CatchupSession().hold_backlog(db)
 
             async def crawl() -> None:
                 nonlocal last_prune
@@ -332,11 +344,14 @@ async def run(db: sqlite3.Connection) -> None:
                     started = time.monotonic()
                     boards_ok = 0
                     boards_failed = 0
+                    catchup = CatchupSession()
                     for board in boards:
                         if stop_event.is_set():
                             return
                         try:
-                            await collect(db, reader, board)
+                            guard = catchup if board["id"] in protected_boards else None
+                            await collect(db, reader, board, catchup=guard)
+                            protected_boards.discard(board["id"])
                             boards_ok += 1
                         except (aiohttp.ClientError, OSError, ValueError, sqlite3.DatabaseError) as error:
                             boards_failed += 1
@@ -344,6 +359,12 @@ async def run(db: sqlite3.Connection) -> None:
                                 "수집 보류",
                                 extra={"board_id": board["id"], "error": type(error).__name__},
                             )
+                    # Also recover any reserved rows left by an interrupted run.
+                    summarized = catchup.flush(db)
+                    if summarized:
+                        logger.info("놓친 공지 요약 생성", extra={"users": summarized})
+                    if not boards_failed:
+                        touch_crawl_cursor(db)
                     duration = round(time.monotonic() - started, 3)
                     now_mono = time.monotonic()
                     if last_prune == 0.0 or now_mono - last_prune >= _PRUNE_INTERVAL_SEC:

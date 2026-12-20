@@ -411,7 +411,7 @@ def test_runtime_env_heartbeat_and_graceful_shutdown(tmp_path, monkeypatch):
     fake_api = MagicMock()
     fake_api.call = AsyncMock(return_value=True)
 
-    async def fake_collect(_db, _reader, _board):
+    async def fake_collect(_db, _reader, _board, *, catchup=None):
         await asyncio.sleep(0)
 
     async def fake_poll(_db, _api):
