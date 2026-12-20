@@ -4,10 +4,12 @@ import re
 import sqlite3
 import time
 from datetime import date
+from email.utils import parsedate_to_datetime
 from functools import cache as cached
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import yaml
@@ -18,6 +20,56 @@ from .select import Facts, Notice, analyze, judge_notice, publish
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
 STALE_DAYS = 30
 MAX_REVISIONS = 2
+MAX_BODY_BYTES = 2_000_000
+KST = ZoneInfo("Asia/Seoul")
+_DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
+_CHARSET_RE = re.compile(
+    rb"""(?:encoding\s*=\s*["']?([A-Za-z0-9._-]+)|charset\s*=\s*["']?([A-Za-z0-9._-]+))""",
+    re.IGNORECASE,
+)
+_DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
+
+
+def _normalize_date(raw: str) -> str:
+    text = " ".join((raw or "").split())
+    if not text:
+        return ""
+    found = _DATE_RE.match(text)
+    if found:
+        try:
+            return date(int(found[1]), int(found[2]), int(found[3])).isoformat()
+        except ValueError:
+            return ""
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return ""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(KST)
+    return dt.date().isoformat()
+
+
+def _decode(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    candidates: list[str] = []
+    match = _CHARSET_RE.search(data[:2048])
+    if match:
+        sniffed = (match[1] or match[2]).decode("ascii", errors="ignore").strip().lower()
+        if sniffed in {"euc-kr", "euckr", "ks_c_5601-1987"}:
+            candidates.append("cp949")
+        elif sniffed and sniffed not in {"utf-8", "utf8", "ascii", "latin-1", "iso-8859-1"}:
+            candidates.append(sniffed)
+    if "cp949" not in candidates:
+        candidates.append("cp949")
+    for enc in candidates:
+        try:
+            return data.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8-sig", errors="replace")
 
 
 @cached
@@ -39,7 +91,7 @@ def fingerprint(n: Notice) -> str:
 
 def parse(b: dict, data: bytes) -> list[Notice]:
     rss = b["parser"] == "k2web_rss"
-    doc = BeautifulSoup(data.decode("utf-8-sig", errors="replace"), "xml" if rss else "html.parser")
+    doc = BeautifulSoup(_decode(data), "xml" if rss else "html.parser")
     result = {}
     base = listing(b)
 
@@ -52,7 +104,7 @@ def parse(b: dict, data: bytes) -> list[Notice]:
         if rss:
             link = read(row, "link")
             title = read(row, "title")
-            date = read(row, "pubDate")
+            published = read(row, "pubDate")
             body = BeautifulSoup(read(row, "description"), "html.parser").get_text("\n", strip=True)
         elif b["parser"] == "itsp_list":
             a = row.select_one("a[data-itsp-view-link]")
@@ -63,26 +115,27 @@ def parse(b: dict, data: bytes) -> list[Notice]:
                 continue
             link = base.replace("BoardList.do", "BoardView.do") + "&seq=" + seq
             title = a.get_text(" ", strip=True)
-            date = read(row, ".write_date")
+            published = read(row, ".write_date")
         else:
             a = row.select_one('a[href*="artclView.do"]')
             if not a:
                 continue
             link = str(a.get("href"))
             title = read(a, "strong") or a.get_text(" ", strip=True)
-            date = read(row, ".td-date")
+            published = read(row, ".td-date")
         if b["parser"] != "itsp_list":
             found = re.fullmatch(rf"/bbs/[\w-]+/{b['id']}/(\d+)/artclView\.do", urlsplit(urljoin(base, link)).path)
             if not found:
                 continue
             seq = found[1]
             link = urlsplit(urljoin(base, link)).path
+        title = " ".join(title.split())
         if title:
             result[seq] = Notice(
                 f"{b['id']}:{seq}",
                 title,
                 b["name"],
-                date[:10].replace(".", "-"),
+                _normalize_date(published),
                 urljoin(base, link),
                 body,
                 b["college"],
@@ -100,20 +153,22 @@ class Reader:
         self.failures: dict[str, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
-        host = urlsplit(url).netloc
-        if not host.endswith(".konkuk.ac.kr") or urlsplit(url).scheme != "https":
-            raise ValueError
+        parsed = urlsplit(url)
+        host = parsed.netloc
+        safe_host = parsed.hostname or host
+        if not host.endswith(".konkuk.ac.kr") or parsed.scheme != "https":
+            raise ValueError(f"허용되지 않은 URL: {parsed.scheme}://{safe_host}")
         if not robots:
             if host not in self.rules or self.rules[host][0] < time.monotonic():
                 data, _, _ = await self.fetch("https://" + host + "/robots.txt", {}, True)
                 policy = RobotFileParser()
-                policy.parse((data or b"").decode("utf-8", errors="replace").splitlines())
+                policy.parse(_decode(data or b"").splitlines())
                 self.rules[host] = (time.monotonic() + 3600, policy)
             if not self.rules[host][1].can_fetch(AGENT, url):
-                raise PermissionError
+                raise PermissionError(f"robots.txt 수집 차단 ({safe_host}: {parsed.path})")
         wait = self.next.get(host, 0) - time.monotonic()
         if wait > 10:
-            raise TimeoutError
+            raise TimeoutError(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
         if wait > 0:
             await asyncio.sleep(wait)
         delay = 1 if robots else self.rules[host][1].crawl_delay(AGENT) or 1
@@ -121,19 +176,24 @@ class Reader:
         try:
             async with self.http.get(url, headers={"User-Agent": AGENT, **headers}, allow_redirects=False) as r:
                 if robots and 400 <= r.status < 500:
+                    self.failures[host] = 0
                     return b"", "", ""
                 if r.status == 304 and not robots:
                     return None, "", ""
                 if r.status != 200:
                     retry = r.headers.get("Retry-After", "")
-                    if retry.isdigit():
+                    if isinstance(retry, str) and retry.isdigit():
                         self.next[host] = max(self.next[host], time.monotonic() + int(retry))
-                    raise OSError
+                    raise OSError(f"HTTP {r.status} ({safe_host})")
+                content_length = r.headers.get("Content-Length", "")
+                if isinstance(content_length, str) and content_length.strip().isdigit():
+                    if int(content_length.strip()) > MAX_BODY_BYTES:
+                        raise ValueError(f"응답 크기 초과 ({safe_host}: Content-Length={content_length.strip()})")
                 buf = bytearray()
                 async for chunk in r.content.iter_chunked(65536):
                     buf.extend(chunk)
-                    if len(buf) > 2_000_000:
-                        raise ValueError
+                    if len(buf) > MAX_BODY_BYTES:
+                        raise ValueError(f"응답 크기 초과 ({safe_host}: >{MAX_BODY_BYTES} bytes)")
                 self.failures[host] = 0
                 return bytes(buf), r.headers.get("ETag", ""), r.headers.get("Last-Modified", "")
         except (OSError, aiohttp.ClientError):
@@ -147,12 +207,15 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         return
     try:
         detail, _, _ = await reader.fetch(n.url, {})
-    except (aiohttp.ClientError, OSError, ValueError):
-        # One unavailable detail page must not starve the entire board.
-        detail = None
-    content = BeautifulSoup((detail or b"").decode("utf-8-sig", errors="replace"), "html.parser").select_one(
-        ".artclView,.view-con,.board-view-content,.post_view_body"
-    )
+    except (aiohttp.ClientError, OSError, ValueError, PermissionError, TimeoutError):
+        # One unavailable or blocked detail page must not starve the entire board.
+        return
+    if not detail:
+        return
+    soup = BeautifulSoup(_decode(detail), "html.parser")
+    for tag in soup.select("script, style, noscript"):
+        tag.decompose()
+    content = soup.select_one(_DETAIL_SELECTORS)
     if content:
         n.body = content.get_text("\n", strip=True)
 

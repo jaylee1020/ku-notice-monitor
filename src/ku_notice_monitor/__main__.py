@@ -1,11 +1,14 @@
 import asyncio
 import fcntl
 import json
+import logging
 import os
+import signal
 import sqlite3
 import ssl
 import time
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -13,7 +16,13 @@ import certifi
 
 from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, card, handle
+from .ops import prune_runtime_tables, setup_logging, write_heartbeat
 from .store import connect
+
+logger = logging.getLogger("ku_notice_monitor")
+_PRUNE_INTERVAL_SEC = 86400.0
+_DEFAULT_CRAWL_INTERVAL_SEC = 900
+_MIN_CRAWL_INTERVAL_SEC = 60
 
 
 class Failure(Exception):
@@ -60,7 +69,7 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
             answer = handle(db, update)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             # A single malformed update must not wedge the poller on the same offset forever.
-            print("업데이트 처리 오류", type(error).__name__)
+            logger.warning("업데이트 처리 오류", extra={"error": type(error).__name__})
             answer = None
         with db:
             db.execute("update cursor_state set offset=?", (update["update_id"] + 1,))
@@ -80,7 +89,7 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
                 if e.code == 403:
                     with db:
                         db.execute("update people set state='blocked' where chat=?", (answer[0],))
-                print("응답 전송 오류", e.code)
+                logger.warning("응답 전송 오류", extra={"code": e.code})
 
 
 MAX_DIGEST_LEN = 4000
@@ -215,55 +224,222 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     return True
 
 
+def _crawl_interval_sec() -> int:
+    raw = (os.getenv("CRAWL_INTERVAL_SEC") or "").strip()
+    if not raw:
+        return _DEFAULT_CRAWL_INTERVAL_SEC
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_CRAWL_INTERVAL_SEC
+    return max(_MIN_CRAWL_INTERVAL_SEC, value)
+
+
+def _resolve_heartbeat_path(db: sqlite3.Connection) -> Path | None:
+    raw = os.getenv("HEARTBEAT_PATH")
+    if raw is not None:
+        stripped = raw.strip()
+        return Path(stripped) if stripped else None
+    row = db.execute("PRAGMA database_list").fetchone()
+    db_file = str(row[2]) if row and len(row) > 2 else ""
+    if not db_file:
+        return None
+    return Path(db_file + ".heartbeat.json")
+
+
+def _heartbeat_metrics(db: sqlite3.Connection) -> dict[str, int]:
+    try:
+        pending_mail = int(
+            db.execute("select count(*) from mail where sent is null and attempts < 8").fetchone()[0]
+        )
+        active_users = int(db.execute("select count(*) from people where state='active'").fetchone()[0])
+    except sqlite3.DatabaseError:
+        return {"pending_mail": 0, "active_users": 0}
+    return {"pending_mail": pending_mail, "active_users": active_users}
+
+
+def _emit_heartbeat(hb_path: Path | None, payload: dict[str, object]) -> None:
+    if hb_path is None:
+        return
+    try:
+        write_heartbeat(hb_path, payload)
+    except OSError as error:
+        logger.warning("하트비트 기록 실패", extra={"error": type(error).__name__})
+
+
+async def _wait_or_stop(stop_event: asyncio.Event, timeout: float) -> bool:
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+        return True
+    except TimeoutError:
+        return False
+
+
 async def run(db: sqlite3.Connection) -> None:
     boards = catalog()
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=20),
-        connector=aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where())),
-    ) as http:
-        api = Telegram(http)
-        reader = Reader(http)
+    interval = _crawl_interval_sec()
+    hb_path = _resolve_heartbeat_path(db)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed_signals: list[signal.Signals] = []
+
+    def _request_stop() -> None:
+        if not stop_event.is_set():
+            logger.info("종료 신호 수신, 작업을 정리합니다")
+            stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
         try:
-            await api.call("setMyCommands", commands=[dict(command=k, description=v) for k, v in COMMANDS.items()])
-            await api.call(
-                "setMyDescription",
-                description="건국대학교 맞춤 공지 알림입니다. /start 로 학과와 관심사를 등록해 보세요.",
-            )
-        except Failure as e:
-            if e.code == 401:
-                raise
-            print("봇 정보 갱신 보류", e.code)
+            loop.add_signal_handler(sig, _request_stop)
+            installed_signals.append(sig)
+        except (NotImplementedError, ValueError, RuntimeError):
+            pass
 
-        async def crawl():
-            while True:
-                for board in boards:
+    _emit_heartbeat(
+        hb_path,
+        {
+            "status": "starting",
+            "boards_ok": 0,
+            "boards_failed": 0,
+            "crawl_duration_sec": 0.0,
+            **_heartbeat_metrics(db),
+        },
+    )
+
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=20),
+            connector=aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where())),
+        ) as http:
+            api = Telegram(http)
+            reader = Reader(http)
+            try:
+                await api.call("setMyCommands", commands=[dict(command=k, description=v) for k, v in COMMANDS.items()])
+                await api.call(
+                    "setMyDescription",
+                    description="건국대학교 맞춤 공지 알림입니다. /start 로 학과와 관심사를 등록해 보세요.",
+                )
+            except Failure as e:
+                if e.code == 401:
+                    raise
+                logger.warning("봇 정보 갱신 보류", extra={"code": e.code})
+
+            last_prune = 0.0
+
+            async def crawl() -> None:
+                nonlocal last_prune
+                while not stop_event.is_set():
+                    started = time.monotonic()
+                    boards_ok = 0
+                    boards_failed = 0
+                    for board in boards:
+                        if stop_event.is_set():
+                            return
+                        try:
+                            await collect(db, reader, board)
+                            boards_ok += 1
+                        except (aiohttp.ClientError, OSError, ValueError, sqlite3.DatabaseError) as error:
+                            boards_failed += 1
+                            logger.warning(
+                                "수집 보류",
+                                extra={"board_id": board["id"], "error": type(error).__name__},
+                            )
+                    duration = round(time.monotonic() - started, 3)
+                    now_mono = time.monotonic()
+                    if last_prune == 0.0 or now_mono - last_prune >= _PRUNE_INTERVAL_SEC:
+                        try:
+                            pruned = prune_runtime_tables(db)
+                            last_prune = now_mono
+                            logger.info("런타임 테이블 정리", extra=pruned)
+                        except sqlite3.DatabaseError as error:
+                            logger.warning("런타임 테이블 정리 실패", extra={"error": type(error).__name__})
+                    metrics = _heartbeat_metrics(db)
+                    _emit_heartbeat(
+                        hb_path,
+                        {
+                            "status": "ok" if boards_failed == 0 else "degraded",
+                            "boards_ok": boards_ok,
+                            "boards_failed": boards_failed,
+                            "crawl_duration_sec": duration,
+                            **metrics,
+                        },
+                    )
+                    logger.info(
+                        "수집 주기 완료",
+                        extra={
+                            "boards_ok": boards_ok,
+                            "boards_failed": boards_failed,
+                            "crawl_duration_sec": duration,
+                            **metrics,
+                        },
+                    )
+                    await _wait_or_stop(stop_event, interval)
+
+            async def serve(action) -> None:
+                while not stop_event.is_set():
                     try:
-                        await collect(db, reader, board)
-                    except (aiohttp.ClientError, OSError, ValueError, sqlite3.DatabaseError) as error:
-                        print("수집 보류", board["id"], type(error).__name__)
-                await asyncio.sleep(900)
+                        if await action(db, api) is False:
+                            await _wait_or_stop(stop_event, 1)
+                    except Failure as e:
+                        logger.warning("Telegram 오류", extra={"code": e.code})
+                        if e.code == 401:
+                            raise
+                        await _wait_or_stop(stop_event, max(3, e.retry))
+                    except sqlite3.OperationalError as error:
+                        # e.g. "database is locked" during a backup or migration; retry instead of exiting.
+                        logger.warning("DB 일시 오류", extra={"error": type(error).__name__})
+                        await _wait_or_stop(stop_event, 5)
 
-        async def serve(action):
-            while True:
-                try:
-                    if await action(db, api) is False:
-                        await asyncio.sleep(1)
-                except Failure as e:
-                    print("Telegram 오류", e.code)
-                    if e.code == 401:
-                        raise
-                    await asyncio.sleep(max(3, e.retry))
-                except sqlite3.OperationalError as error:
-                    # e.g. "database is locked" during a backup or migration; retry instead of exiting.
-                    print("DB 일시 오류", type(error).__name__)
-                    await asyncio.sleep(5)
+            tasks: list[asyncio.Task[None]] = [
+                asyncio.create_task(crawl(), name="crawl"),
+                asyncio.create_task(serve(poll), name="poll"),
+                asyncio.create_task(serve(drain), name="drain"),
+            ]
+            stop_task = asyncio.create_task(stop_event.wait(), name="stop")
+            all_tasks: list[asyncio.Task[object]] = [*tasks, stop_task]
+            try:
+                done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
+                if stop_task in done:
+                    for bg_task in tasks:
+                        bg_task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                else:
+                    stop_task.cancel()
+                    await asyncio.gather(stop_task, return_exceptions=True)
+                    for finished in done:
+                        exc = finished.exception()
+                        if exc is not None:
+                            for other in tasks:
+                                if not other.done():
+                                    other.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                            raise exc
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                for pending in all_tasks:
+                    if not pending.done():
+                        pending.cancel()
+                await asyncio.gather(*all_tasks, return_exceptions=True)
+    finally:
+        _emit_heartbeat(
+            hb_path,
+            {
+                "status": "stopped",
+                **_heartbeat_metrics(db),
+            },
+        )
+        for sig in installed_signals:
+            try:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, ValueError, RuntimeError):
+                pass
 
-        await asyncio.gather(crawl(), serve(poll), serve(drain))
 
-
-def main():
+def main() -> None:
     os.umask(0o077)
+    setup_logging()
     if not (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip():
+        logger.error("실행 중단: TELEGRAM_BOT_TOKEN 미설정")
         raise SystemExit("실행 중단 · TELEGRAM_BOT_TOKEN 미설정")
     path = os.getenv("DATABASE_PATH", "ku-v2.sqlite3")
     with open(path + ".lockfile", "a") as lock:
@@ -271,7 +447,10 @@ def main():
         db = connect(path)
         try:
             asyncio.run(run(db))
+        except KeyboardInterrupt:
+            logger.info("사용자 중단으로 종료합니다")
         except Exception as error:
+            logger.error("실행 중단", extra={"error": type(error).__name__})
             raise SystemExit("실행 중단 · " + type(error).__name__) from None
         finally:
             db.close()
