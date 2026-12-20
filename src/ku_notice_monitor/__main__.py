@@ -16,7 +16,8 @@ import certifi
 
 from .catchup import CatchupSession, catchup_enabled, is_cursor_stale, touch_crawl_cursor
 from .crawl import Reader, catalog, collect
-from .dialog import COMMANDS, card, handle
+from .dialog import COMMANDS, handle
+from .messages import BOT_ABOUT, BOT_DESCRIPTION, card
 from .ops import prune_runtime_tables, setup_logging, write_heartbeat
 from .store import connect
 
@@ -55,10 +56,32 @@ class Telegram:
                     params = data.get("parameters")
                     retry = params.get("retry_after", 0) if isinstance(params, dict) else 0
                     self.after = max(self.after, time.monotonic() + retry)
+                    if (
+                        method == "editMessageText"
+                        and data.get("error_code") == 400
+                        and "message is not modified" in str(data.get("description", "")).lower()
+                    ):
+                        # A double tap already left the screen in the requested state.
+                        return True
                     raise Failure(int(data["error_code"]), int(retry or 0))
                 return data["result"]
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
             raise Failure(503) from None
+
+
+async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
+    method = "editMessageText" if "message_id" in payload else "sendMessage"
+    try:
+        await api.call(method, chat_id=chat, **payload)
+    except Failure as error:
+        if error.code == 400 and method == "editMessageText":
+            # The original message may have been deleted or become uneditable.
+            await api.call("sendMessage", chat_id=chat, **{k: v for k, v in payload.items() if k != "message_id"})
+        elif error.code == 429 or (method == "editMessageText" and error.code >= 500):
+            # Telegram.call enforces retry_after. Retrying an edit is idempotent.
+            await api.call(method, chat_id=chat, **payload)
+        else:
+            raise
 
 
 async def poll(db: sqlite3.Connection, api: Telegram) -> None:
@@ -66,14 +89,23 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
     for update in await api.call(
         "getUpdates", offset=offset, timeout=10, allowed_updates=["message", "callback_query"]
     ):
+        if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
+            continue
+        if update["update_id"] < offset:
+            continue
+        offset = update["update_id"] + 1
         try:
-            answer = handle(db, update)
+            # Persist the offset and the answer together: a replay must not toggle
+            # the same interest twice or interpret one answer as two form fields.
+            with db:
+                db.execute("update cursor_state set offset=?", (offset,))
+                answer = handle(db, update)
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             # A single malformed update must not wedge the poller on the same offset forever.
             logger.warning("업데이트 처리 오류", extra={"error": type(error).__name__})
+            with db:
+                db.execute("update cursor_state set offset=?", (offset,))
             answer = None
-        with db:
-            db.execute("update cursor_state set offset=?", (update["update_id"] + 1,))
         callback = update.get("callback_query")
         if isinstance(callback, dict) and callback.get("id"):
             try:
@@ -81,9 +113,8 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
             except Failure:
                 pass
         if answer and answer[1]:
-            method = "editMessageText" if "message_id" in answer[1] else "sendMessage"
             try:
-                await api.call(method, chat_id=answer[0], **answer[1])
+                await _deliver_reply(api, *answer)
             except Failure as e:
                 if e.code == 401:
                     raise
@@ -323,10 +354,8 @@ async def run(db: sqlite3.Connection) -> None:
             reader = Reader(http)
             try:
                 await api.call("setMyCommands", commands=[dict(command=k, description=v) for k, v in COMMANDS.items()])
-                await api.call(
-                    "setMyDescription",
-                    description="건국대학교 맞춤 공지 알림입니다. /start 로 학과와 관심사를 등록해 보세요.",
-                )
+                await api.call("setMyDescription", description=BOT_DESCRIPTION)
+                await api.call("setMyShortDescription", short_description=BOT_ABOUT)
             except Failure as e:
                 if e.code == 401:
                     raise

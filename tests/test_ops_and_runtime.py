@@ -437,6 +437,9 @@ def test_runtime_env_heartbeat_and_graceful_shutdown(tmp_path, monkeypatch):
     ):
         asyncio.run(scenario())
 
+    assert [call.args[0] for call in fake_api.call.await_args_list] == [
+        "setMyCommands", "setMyDescription", "setMyShortDescription"
+    ]
     assert hb_path.exists()
     hb = json.loads(hb_path.read_text(encoding="utf-8"))
     assert hb["status"] == "stopped"

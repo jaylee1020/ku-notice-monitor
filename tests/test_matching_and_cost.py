@@ -679,3 +679,40 @@ def test_env_cost_caps_and_decision_threshold_and_group_size(db, monkeypatch):
     monkeypatch.setenv("GEMINI_MONTHLY_USD", "invalid")
     assert asyncio.run(analyze(db, http, Notice("234:99", "제목", "학사공지", "", "", "본문"))).summary == "본문"
     http.post.assert_not_called()
+
+
+def test_setup_change_or_stop_while_decisions_are_in_flight(db, monkeypatch):
+    from ku_notice_monitor.dialog import handle
+
+    monkeypatch.setenv("GEMINI_API_KEY", "in-flight-test")
+    monkeypatch.setenv("DECISION_GROUP_SIZE", "1")
+    monkeypatch.setenv("GEMINI_PERSONALIZE", "1")
+    with db:
+        for cid in (1, 2, 3):
+            p = json.dumps({"interests": ["장학"], "bio": f"개인소개{cid}"})
+            db.execute("insert into people(chat,profile) values(?,?)", (cid, p))
+
+    def send(cid, text):
+        handle(db, {"message": {"chat": {"type": "private", "id": cid}, "text": text}})
+
+    async def during_request():
+        send(1, "/exclude 장학")
+        send(2, "/stop")
+        return {"answers": {"notify0": {"noul": 0.99}, "reason0": {"choice": "interest"}}}
+
+    first = fake_resp()
+    first.json = during_request
+    http = MagicMock()
+    http.post.side_effect = [
+        first,
+        fake_resp(200, {"answers": {"notify0": {"noul": 0.98}, "reason0": {"choice": "interest"}}}),
+    ]
+    notice = Notice("235:99", "장학 모집", "장학공지", "2026-12-20", "")
+    facts = Facts("장학 안내")
+    verdicts = asyncio.run(judge_notice(db, http, notice, facts))
+    assert list(verdicts) == [3]
+    assert http.post.call_count == 2
+    assert all("개인소개2" not in call.kwargs["data"].decode() for call in http.post.call_args_list)
+    assert db.execute("select count(*) from user_quota where chat=2").fetchone()[0] == 0
+    assert publish(db, notice, facts, verdicts=verdicts) == 1
+    assert db.execute("select chat from mail").fetchone()[0] == 3

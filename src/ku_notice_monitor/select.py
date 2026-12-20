@@ -821,6 +821,7 @@ async def judge_notice(
 
     # Stage 1: rule-based candidate filter + profile deduplication by anonymized hash.
     groups: dict[str, tuple[dict[str, object], list[int]]] = {}
+    snapshots: dict[int, str] = {}
     for row in rows:
         p = json.loads(row["profile"])
         if not candidate(p, n, f):
@@ -828,7 +829,9 @@ async def judge_notice(
         phash = profile_hash(p)
         if phash not in groups:
             groups[phash] = (profile_payload(p), [])
-        groups[phash][1].append(int(row["chat"]))
+        chat = int(row["chat"])
+        groups[phash][1].append(chat)
+        snapshots[chat] = row["profile"]
     if not groups:
         return {}
 
@@ -878,8 +881,14 @@ async def judge_notice(
         for phash, canon, chats in chunk:
             ok_chats = []
             for chat in chats:
-                qrow = db.execute("select count from user_quota where chat=? and day=?", (chat, today_kst)).fetchone()
-                if qrow is None or int(qrow[0]) < user_cap:
+                # A previous batch may have yielded to /stop, pause or a profile edit.
+                qrow = db.execute(
+                    """select coalesce(q.count,0) from people p
+                       left join user_quota q on q.chat=p.chat and q.day=?
+                       where p.chat=? and p.state='active' and p.profile=?""",
+                    (today_kst, chat, snapshots[chat]),
+                ).fetchone()
+                if qrow is not None and int(qrow[0]) < user_cap:
                     ok_chats.append(chat)
             if ok_chats:
                 eligible_items.append((phash, canon, ok_chats))
@@ -962,7 +971,13 @@ async def judge_notice(
                     to_cache,
                 )
 
-    return verdicts
+    # Discard decisions made for an older profile while the API was in flight.
+    # publish() then uses the current local rules, including new exclusions.
+    return {
+        row["chat"]: verdicts[row["chat"]]
+        for row in db.execute("select chat,profile from people where state='active'")
+        if row["chat"] in verdicts and snapshots[row["chat"]] == row["profile"]
+    }
 
 
 def publish(

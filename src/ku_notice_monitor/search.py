@@ -4,6 +4,9 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from .messages import reply
+from .select import Facts, Notice, match
+
 PAGE_SIZE = 5
 MAX_RESULTS = 50
 MAX_QUERY_LEN = 180
@@ -119,7 +122,7 @@ def resolve_period(code: str, today: date) -> tuple[str, str, str | None, str | 
         if code == pcode:
             if days is None:
                 return pcode, label, None, None
-            return pcode, label, (today - timedelta(days=days)).isoformat(), None
+            return pcode, label, (today - timedelta(days=days - 1)).isoformat(), today.isoformat()
     return None
 
 
@@ -131,7 +134,7 @@ def _parse_period(value: str, today: date) -> tuple[str, str, str | None, str | 
     if low in ("전체", "all", "무제한"):
         return "all", "전체 기간", None, None
     if low in ("오늘", "today"):
-        return "custom", "오늘", today.isoformat(), None
+        return "custom", "오늘", today.isoformat(), today.isoformat()
     if low in ("어제", "yesterday"):
         y = (today - timedelta(days=1)).isoformat()
         return "custom", "어제", y, y
@@ -143,11 +146,16 @@ def _parse_period(value: str, today: date) -> tuple[str, str, str | None, str | 
             return None
         if unit in ("일", "d") and amount <= 3650:
             code = f"{amount}d" if amount in (7, 30) else "custom"
-            return code, f"최근 {amount}일", (today - timedelta(days=amount)).isoformat(), None
+            return code, f"최근 {amount}일", (today - timedelta(days=amount - 1)).isoformat(), today.isoformat()
         if unit in ("주", "w") and amount <= 520:
-            return "custom", f"최근 {amount}주", (today - timedelta(days=amount * 7)).isoformat(), None
+            return "custom", f"최근 {amount}주", (today - timedelta(days=amount * 7 - 1)).isoformat(), today.isoformat()
         if unit in ("개월", "달", "m") and amount <= 120:
-            return "custom", f"최근 {amount}개월", (today - timedelta(days=amount * 30)).isoformat(), None
+            return (
+                "custom",
+                f"최근 {amount}개월",
+                (today - timedelta(days=amount * 30 - 1)).isoformat(),
+                today.isoformat(),
+            )
         return None
     rng = _DATE_RANGE.match(cleaned)
     if rng:
@@ -227,8 +235,16 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+# Collapse revisions before filtering. A superseded deadline or a removed keyword
+# must not resurrect an old version, even when the revision has a different date.
+_LATEST = """id in (
+    select max(id) from posts
+    group by case when instr(key, '#rev:') > 0 then substr(key, 1, instr(key, '#rev:') - 1) else key end
+)"""
+
+
 def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[list[sqlite3.Row], int, int]:
-    clauses = ["title != ''", "key NOT LIKE 'legacy:delivery:%'", "key NOT LIKE 'catchup:%'"]
+    clauses = [_LATEST, "title != ''", "key NOT LIKE 'legacy:delivery:%'", "key NOT LIKE 'catchup:%'"]
     params: list[object] = []
     text_expr = (
         "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "
@@ -261,23 +277,28 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
     return rows, total, clamped
 
 
+def _navigation() -> list[dict[str, str]]:
+    return [
+        {"text": "검색어 입력", "callback_data": "input:search"},
+        {"text": "처음 화면", "callback_data": "/start"},
+    ]
+
+
 def help_message(sid: str) -> dict[str, object]:
-    text = (
-        "🔎 저장된 공지 검색\n"
-        "예시:\n"
-        "· /search 장학금\n"
-        "· /search 수강신청 게시판:학사공지\n"
-        "· /search 인턴 기간:30일\n"
-        "· /search 교환학생 기간:2026-12-01~2026-12-19"
-    )
     return {
-        "text": text,
+        "text": (
+            "🔎 공지 검색\n"
+            "등록한 관심사와 관계없이 저장된 전체 공지를 찾아요.\n"
+            "아래에서 기간을 고르거나 검색어 입력을 눌러 주세요.\n\n"
+            "바로 검색하려면 /search 장학금 또는 /search 인턴 기간:30일 처럼 보내세요."
+        ),
         "reply_markup": {
             "inline_keyboard": [
                 [
                     {"text": "최근 7일 공지", "callback_data": f"srch:q:{sid}:7d"},
                     {"text": "최근 30일 공지", "callback_data": f"srch:q:{sid}:30d"},
-                ]
+                ],
+                _navigation(),
             ]
         },
     }
@@ -300,8 +321,7 @@ def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: in
         if q.boards:
             relax.append({"text": "모든 게시판으로 검색", "callback_data": f"srch:b:{q.sid}:all"})
         res: dict[str, object] = {"text": "\n".join(lines), "link_preview_options": {"is_disabled": True}}
-        if relax:
-            res["reply_markup"] = {"inline_keyboard": [relax]}
+        res["reply_markup"] = {"inline_keyboard": ([relax] if relax else []) + [_navigation()]}
         return res
 
     shown = min(total, MAX_RESULTS)
@@ -350,10 +370,55 @@ def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: in
         }
         for code, label, _ in _PRESETS
     ]
-    keyboard.append(period_row)
+    keyboard.extend([period_row, _navigation()])
 
     return {
         "text": "\n\n".join(blocks),
         "link_preview_options": {"is_disabled": True},
         "reply_markup": {"inline_keyboard": keyboard},
     }
+
+
+def personal_recent(db: sqlite3.Connection, profile: dict, boards: list[dict], today: date) -> dict:
+    """Use local rules only. Browsing must not enqueue mail or mark notices as sent."""
+    colleges = {str(b["id"]): b["college"] for b in boards}
+    since = (today - timedelta(days=29)).isoformat()
+    rows = db.execute(
+        f"""select key,title,board,published,url,body,summary,deadline,topic,audience from posts
+           where {_LATEST} and published between ? and ? and title != '' and key not like 'legacy:%'
+           and key not like 'catchup:%' order by published desc, id desc limit 300""",
+        (since, today.isoformat()),
+    )
+    lines = ["내 조건에 맞는 최근 공지", "30일 내 최신 300건에서 학과와 관심사 등으로 골라 최대 3건을 보여드려요."]
+    links: list[tuple[str, str]] = []
+    for row in rows:
+        key = row["key"].partition("#rev:")[0]
+        board_id = key.partition(":")[0]
+        if board_id not in colleges:
+            continue
+        url = row["url"] or ""
+        if not url.startswith("https://"):
+            continue
+        notice = Notice(
+            key, row["title"], row["board"] or "", row["published"], url, row["body"] or "", colleges[board_id]
+        )
+        facts = Facts(row["summary"] or "", row["deadline"] or "", row["topic"] or "", row["audience"] or "")
+        reason = match(profile, notice, facts)
+        if not reason:
+            continue
+        number = len(links) + 1
+        lines.extend(["", f"{number}. {notice.title[:120]}", f"{notice.board} · {notice.published}", reason])
+        links.append((f"{number}번 원문 ↗", url))
+        if number == 3:
+            break
+    if not links:
+        lines.extend(["", "아직 조건에 맞는 공지를 찾지 못했어요. 전체 공지를 보거나 관심 분야를 바꿔 보세요."])
+    else:
+        lines.extend(["", "신청 조건과 마감은 원문에서 확인해 주세요."])
+    result = reply("\n".join(lines), *links)
+    rows_ui = result.setdefault("reply_markup", {}).setdefault("inline_keyboard", [])
+    rows_ui.append(
+        [{"text": "전체 공지 보기", "callback_data": "recent"}, {"text": "내 정보 수정", "callback_data": "/profile"}]
+    )
+    result["link_preview_options"] = {"is_disabled": True}
+    return result
