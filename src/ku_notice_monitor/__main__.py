@@ -70,9 +70,10 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
                 await api.call("answerCallbackQuery", callback_query_id=callback["id"])
             except Failure:
                 pass
-        if answer:
+        if answer and answer[1]:
+            method = "editMessageText" if "message_id" in answer[1] else "sendMessage"
             try:
-                await api.call("sendMessage", chat_id=answer[0], **answer[1])
+                await api.call(method, chat_id=answer[0], **answer[1])
             except Failure as e:
                 if e.code == 401:
                     raise
@@ -82,11 +83,48 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
                 print("응답 전송 오류", e.code)
 
 
+MAX_DIGEST_LEN = 4000
+
+
+def format_digest(mode: str, items: list[sqlite3.Row]) -> tuple[dict, list[sqlite3.Row]]:
+    prefix = "📬 이번 주 건대 맞춤 공지" if mode == "weekly" else "📬 오늘의 건대 맞춤 공지"
+    reserve_header = len(f"{prefix} ({len(items)}건 · 이어서)") + 2
+    selected: list[sqlite3.Row] = []
+    blocks: list[str] = []
+    used = reserve_header
+    for row in items:
+        title = str(row["title"] or "")[:160]
+        board = str(row["board"] or "")
+        pub = str(row["published"] or "") or "날짜 미상"
+        dl = str(row["deadline"] or "").strip()
+        meta = f"{board} · {pub}" + (f" · 마감 {dl[:40]}" if dl else "")
+        summary = " ".join(str(row["summary"] or "").split())[:140]
+        reason = str(row["reason"] or "").strip()[:100]
+        url = str(row["url"] or "")
+        lines = [f"{len(selected) + 1}. {title}", meta]
+        if summary and summary != title:
+            lines.append(summary)
+        if reason:
+            lines.append(f"왜 나에게? {reason}")
+        if url.startswith("https://"):
+            lines.append(url)
+        entry = "\n".join(lines)
+        sep = 2 if blocks else 0
+        if selected and used + sep + len(entry) > MAX_DIGEST_LEN:
+            break
+        selected.append(row)
+        blocks.append(entry)
+        used += sep + len(entry)
+    suffix = f" ({len(selected)}건 · 이어서)" if len(selected) < len(items) else f" ({len(selected)}건)"
+    text = f"{prefix}{suffix}\n\n" + "\n\n".join(blocks)
+    return {"text": text, "link_preview_options": {"is_disabled": True}}, selected
+
+
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
     hour = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul")).hour
     row = db.execute(
-        """select m.chat,m.post,m.reason,m.attempts,m.payload,
+        """select m.chat,m.post,m.reason,m.attempts,m.payload,u.mode,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join people u using(chat) join posts p on p.id=m.post
  where m.sent is null and m.due<=? and u.state='active' and m.attempts<8
@@ -99,8 +137,46 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     chat = row["chat"]
     sent = None
     delay = 1
-    next_attempts = row["attempts"] + 1
     raw_payload = row["payload"]
+    mode = str(row["mode"] or "immediate")
+
+    if not raw_payload and mode in ("daily", "weekly"):
+        items = db.execute(
+            """select m.chat,m.post,m.reason,m.attempts,
+ p.title,p.board,p.published,p.url,p.summary,p.deadline
+ from mail m join posts p on p.id=m.post
+ where m.chat=? and m.sent is null and m.due<=? and m.attempts<8 and m.payload is null
+ order by m.rowid""",
+            (chat, now),
+        ).fetchall()
+        digest_body, batch = format_digest(mode, items)
+        force_stop = False
+        try:
+            await api.call("sendMessage", chat_id=chat, **digest_body)
+            sent = time.time()
+        except Failure as e:
+            if e.code == 401:
+                raise
+            if e.code == 403:
+                with db:
+                    db.execute("update people set state='blocked' where chat=?", (chat,))
+                force_stop = True
+            elif e.code == 400:
+                force_stop = True
+            max_att = max(int(r["attempts"]) for r in batch)
+            delay = max(e.retry, 2 ** (max_att + 1))
+        next_due = time.time() + delay
+        with db:
+            for item in batch:
+                nxt_attempts = 8 if force_stop else int(item["attempts"]) + 1
+                db.execute(
+                    "update mail set sent=?, attempts=?, due=? where chat=? and post=?",
+                    (sent, nxt_attempts, next_due, chat, item["post"]),
+                )
+            db.execute("update mail set due=max(due,?) where chat=? and sent is null", (time.time() + 1, chat))
+        return True
+
+    next_attempts = row["attempts"] + 1
     if raw_payload:
         try:
             body = json.loads(raw_payload)

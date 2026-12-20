@@ -5,15 +5,28 @@ import shutil
 import sqlite3
 import tempfile
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+KST = ZoneInfo("Asia/Seoul")
+SCHEMA_VERSION = 201
+DEFAULT_DIGEST_HOUR = 21
+DEFAULT_DIGEST_DAY = 0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS people(
  chat INTEGER PRIMARY KEY, state TEXT DEFAULT 'active', profile TEXT, draft TEXT,
- start INTEGER, end INTEGER);
+ start INTEGER, end INTEGER,
+ mode TEXT NOT NULL DEFAULT 'immediate',
+ digest_hour INTEGER NOT NULL DEFAULT 21,
+ digest_day INTEGER NOT NULL DEFAULT 0,
+ search_state TEXT);
 CREATE TABLE IF NOT EXISTS posts(
  id INTEGER PRIMARY KEY, key TEXT UNIQUE, title TEXT, board TEXT, published TEXT,
- url TEXT, summary TEXT, deadline TEXT, fingerprint TEXT DEFAULT '');
+ url TEXT, summary TEXT, deadline TEXT, fingerprint TEXT DEFAULT '',
+ body TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '', audience TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS posts_published ON posts(published DESC, id DESC);
 CREATE TABLE IF NOT EXISTS mail(
  chat INTEGER, post INTEGER, reason TEXT, due REAL DEFAULT 0, attempts INTEGER DEFAULT 0,
  sent REAL, vote TEXT, payload TEXT, PRIMARY KEY(chat,post));
@@ -22,9 +35,16 @@ CREATE TABLE IF NOT EXISTS receipts(chat INTEGER, key TEXT, PRIMARY KEY(chat,key
 CREATE TABLE IF NOT EXISTS cache(url TEXT PRIMARY KEY, etag TEXT, modified TEXT);
 CREATE TABLE IF NOT EXISTS reservations(key TEXT PRIMARY KEY, day TEXT, micros INTEGER);
 CREATE INDEX IF NOT EXISTS usage ON reservations(day);
+CREATE TABLE IF NOT EXISTS judgments(
+ post_key TEXT NOT NULL, profile_hash TEXT NOT NULL,
+ send INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL DEFAULT 0,
+ PRIMARY KEY(post_key, profile_hash));
+CREATE TABLE IF NOT EXISTS user_quota(
+ chat INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(chat, day));
 CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
 INSERT OR IGNORE INTO cursor_state VALUES(1,0);
-PRAGMA user_version=200;
+PRAGMA user_version=201;
 """
 
 _STATUS_MAP = {
@@ -42,13 +62,63 @@ _STATUS_MAP = {
 }
 
 
-def _ensure_v2_columns(db: sqlite3.Connection) -> None:
-    post_cols = {row[1] for row in db.execute("PRAGMA table_info(posts)")}
-    if "fingerprint" not in post_cols:
-        db.execute("ALTER TABLE posts ADD COLUMN fingerprint TEXT DEFAULT ''")
-    mail_cols = {row[1] for row in db.execute("PRAGMA table_info(mail)")}
-    if "payload" not in mail_cols:
-        db.execute("ALTER TABLE mail ADD COLUMN payload TEXT")
+def next_digest_due(now: float, mode: str, hour: int = DEFAULT_DIGEST_HOUR, day: int = DEFAULT_DIGEST_DAY) -> float:
+    if mode not in ("daily", "weekly"):
+        return 0.0
+    local = datetime.fromtimestamp(now, KST)
+    h = hour if 0 <= hour <= 23 else DEFAULT_DIGEST_HOUR
+    if mode == "daily":
+        target = local.replace(hour=h, minute=0, second=0, microsecond=0)
+        if target <= local:
+            target += timedelta(days=1)
+        return target.timestamp()
+    d = day if 0 <= day <= 6 else DEFAULT_DIGEST_DAY
+    delta = (d - local.weekday()) % 7
+    target = (local + timedelta(days=delta)).replace(hour=h, minute=0, second=0, microsecond=0)
+    if target <= local:
+        target += timedelta(days=7)
+    return target.timestamp()
+
+
+def _migrate_v2(db: sqlite3.Connection) -> None:
+    with db:
+        people_cols = {row[1] for row in db.execute("PRAGMA table_info(people)")}
+        if "mode" not in people_cols:
+            db.execute("ALTER TABLE people ADD COLUMN mode TEXT NOT NULL DEFAULT 'immediate'")
+        if "digest_hour" not in people_cols:
+            db.execute("ALTER TABLE people ADD COLUMN digest_hour INTEGER NOT NULL DEFAULT 21")
+        if "digest_day" not in people_cols:
+            db.execute("ALTER TABLE people ADD COLUMN digest_day INTEGER NOT NULL DEFAULT 0")
+        if "search_state" not in people_cols:
+            db.execute("ALTER TABLE people ADD COLUMN search_state TEXT")
+
+        post_cols = {row[1] for row in db.execute("PRAGMA table_info(posts)")}
+        if "fingerprint" not in post_cols:
+            db.execute("ALTER TABLE posts ADD COLUMN fingerprint TEXT DEFAULT ''")
+        if "body" not in post_cols:
+            db.execute("ALTER TABLE posts ADD COLUMN body TEXT NOT NULL DEFAULT ''")
+        if "topic" not in post_cols:
+            db.execute("ALTER TABLE posts ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        if "audience" not in post_cols:
+            db.execute("ALTER TABLE posts ADD COLUMN audience TEXT NOT NULL DEFAULT ''")
+
+        mail_cols = {row[1] for row in db.execute("PRAGMA table_info(mail)")}
+        if "payload" not in mail_cols:
+            db.execute("ALTER TABLE mail ADD COLUMN payload TEXT")
+
+        db.execute("CREATE INDEX IF NOT EXISTS posts_published ON posts(published DESC, id DESC)")
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS judgments(
+ post_key TEXT NOT NULL, profile_hash TEXT NOT NULL,
+ send INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL DEFAULT 0,
+ PRIMARY KEY(post_key, profile_hash))"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS user_quota(
+ chat INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(chat, day))"""
+        )
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
 def connect(path: str) -> sqlite3.Connection:
@@ -58,14 +128,18 @@ def connect(path: str) -> sqlite3.Connection:
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA secure_delete=ON")
     version = db.execute("pragma user_version").fetchone()[0]
-    if version not in (0, 200) or (not version and db.execute("select 1 from sqlite_master").fetchone()):
+    if version not in (0, 200, SCHEMA_VERSION) or (
+        not version and db.execute("select 1 from sqlite_master").fetchone()
+    ):
         db.close()
         raise ValueError("새 DB 또는 마이그레이션 결과 파일을 지정하세요.")
     if path != ":memory:" and "mode=memory" not in path:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
-    db.executescript(SCHEMA)
-    _ensure_v2_columns(db)
+    if version == 0:
+        db.executescript(SCHEMA)
+    else:
+        _migrate_v2(db)
     return db
 
 
@@ -230,13 +304,24 @@ def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[in
     colleges, boards_by_id = _board_maps()
     user_cols = {row[1] for row in src.execute("PRAGMA table_info(users)")}
     has_quiet = "quiet_start" in user_cols and "quiet_end" in user_cols
+    has_digest = "delivery_mode" in user_cols and "digest_hour" in user_cols
 
     with dst:
         for row in src.execute("select * from users"):
             quiet = (row["quiet_start"], row["quiet_end"]) if has_quiet else (None, None)
+            mode = "daily" if has_digest and row["delivery_mode"] == "digest" else "immediate"
+            raw_hour = row["digest_hour"] if has_digest else None
+            digest_hour = int(raw_hour) if isinstance(raw_hour, int) and 0 <= raw_hour <= 23 else DEFAULT_DIGEST_HOUR
             dst.execute(
-                "insert or ignore into people(chat,state,profile,start,end) values(?,?,?,?,?)",
-                (row["chat_id"], row["status"], json.dumps(convert(row, colleges), ensure_ascii=False), *quiet),
+                "insert or ignore into people(chat,state,profile,start,end,mode,digest_hour) values(?,?,?,?,?,?,?)",
+                (
+                    row["chat_id"],
+                    row["status"],
+                    json.dumps(convert(row, colleges), ensure_ascii=False),
+                    *quiet,
+                    mode,
+                    digest_hour,
+                ),
             )
 
         if "deliveries" in tables:
@@ -368,10 +453,11 @@ def migrate(source: Path, target: Path) -> tuple[int, int]:
                     if "legacy_import_closed" in dst_tables:
                         raise ValueError("탈퇴 처리 후에는 기존 DB를 재이관할 수 없습니다.")
                     required = {"people", "posts", "mail", "receipts", "cursor_state"}
-                    if dst_db.execute("pragma user_version").fetchone()[0] != 200 or not required.issubset(dst_tables):
+                    dst_ver = dst_db.execute("pragma user_version").fetchone()[0]
+                    if dst_ver not in (200, SCHEMA_VERSION) or not required.issubset(dst_tables):
                         raise ValueError("기존 대상 파일이 v2 DB가 아닙니다.")
                     dst_db.execute("PRAGMA busy_timeout=5000")
-                    _ensure_v2_columns(dst_db)
+                    _migrate_v2(dst_db)
                     return _import_legacy(src_db, dst_db)
             except sqlite3.DatabaseError as exc:
                 raise ValueError("기존 대상 파일이 v2 DB가 아닙니다.") from exc
@@ -381,7 +467,7 @@ def migrate(source: Path, target: Path) -> tuple[int, int]:
             if db.execute("pragma user_version").fetchone()[0] not in range(1, 6):
                 raise ValueError("지원하지 않는 원본 버전")
             db.executescript(SCHEMA)
-            _ensure_v2_columns(db)
+            _migrate_v2(db)
             counts = _import_legacy(db, db)
         os.link(stage, target)
         return counts

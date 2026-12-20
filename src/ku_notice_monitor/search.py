@@ -1,0 +1,359 @@
+import math
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, timedelta
+
+PAGE_SIZE = 5
+MAX_RESULTS = 50
+MAX_QUERY_LEN = 180
+MAX_KEYWORDS = 6
+MAX_TEXT_LEN = 4000
+
+_REL_PERIOD = re.compile(r"^(\d{1,4})(일|d|주|w|개월|달|m)$", re.IGNORECASE)
+_DATE_RANGE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*(?:~|\.\.)\s*(\d{4}-\d{2}-\d{2})$")
+_SINGLE_DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
+
+_PRESETS: tuple[tuple[str, str, int | None], ...] = (
+    ("7d", "최근 7일", 7),
+    ("30d", "최근 30일", 30),
+    ("all", "전체 기간", None),
+)
+
+
+@dataclass
+class SearchQuery:
+    sid: str
+    keywords: list[str]
+    boards: list[str] | None = None
+    board_label: str | None = None
+    period: str = "all"
+    period_label: str = "전체 기간"
+    since: str | None = None
+    until: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "sid": self.sid,
+            "keywords": list(self.keywords),
+            "boards": list(self.boards) if self.boards is not None else None,
+            "board_label": self.board_label,
+            "period": self.period,
+            "period_label": self.period_label,
+            "since": self.since,
+            "until": self.until,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: object) -> "SearchQuery | None":
+        if not isinstance(raw, dict):
+            return None
+        sid = raw.get("sid")
+        kws = raw.get("keywords")
+        if not isinstance(sid, str) or not sid or not isinstance(kws, list):
+            return None
+        raw_boards = raw.get("boards")
+        boards = [str(b) for b in raw_boards if isinstance(b, str) and b] if isinstance(raw_boards, list) else None
+        return cls(
+            sid=sid,
+            keywords=[str(k) for k in kws if isinstance(k, str) and k.strip()][:MAX_KEYWORDS],
+            boards=boards,
+            board_label=str(raw["board_label"]) if isinstance(raw.get("board_label"), str) else None,
+            period=str(raw.get("period") or "all"),
+            period_label=str(raw.get("period_label") or "전체 기간"),
+            since=str(raw["since"]) if isinstance(raw.get("since"), str) else None,
+            until=str(raw["until"]) if isinstance(raw.get("until"), str) else None,
+        )
+
+
+def _tokenize(raw: str) -> list[str]:
+    tokens: list[str] = []
+    pos, n = 0, len(raw)
+    while pos < n:
+        while pos < n and raw[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        ch = raw[pos]
+        if ch in ('"', "'"):
+            end = raw.find(ch, pos + 1)
+            if end != -1 and (end + 1 == n or raw[end + 1].isspace()):
+                part = raw[pos + 1 : end].strip()
+                if part:
+                    tokens.append(part)
+                pos = end + 1
+                continue
+        next_ws = pos
+        while next_ws < n and not raw[next_ws].isspace():
+            next_ws += 1
+        part = raw[pos:next_ws].strip()
+        if part:
+            tokens.append(part)
+        pos = next_ws
+    return tokens
+
+
+def _resolve_board(value: str, catalog_boards: list[dict]) -> tuple[list[str], str] | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.isdecimal():
+        bid = int(cleaned)
+        for b in catalog_boards:
+            if int(b["id"]) == bid:
+                return [b["name"]], b["name"]
+        return None
+    low = cleaned.casefold()
+    exact = [b["name"] for b in catalog_boards if b["name"].casefold() == low]
+    if exact:
+        return [exact[0]], exact[0]
+    partial = list(dict.fromkeys(b["name"] for b in catalog_boards if low in b["name"].casefold()))
+    if not partial:
+        return None
+    label = partial[0] if len(partial) == 1 else f"{cleaned} ({len(partial)}개 게시판)"
+    return partial, label
+
+
+def resolve_period(code: str, today: date) -> tuple[str, str, str | None, str | None] | None:
+    for pcode, label, days in _PRESETS:
+        if code == pcode:
+            if days is None:
+                return pcode, label, None, None
+            return pcode, label, (today - timedelta(days=days)).isoformat(), None
+    return None
+
+
+def _parse_period(value: str, today: date) -> tuple[str, str, str | None, str | None] | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    low = cleaned.casefold()
+    if low in ("전체", "all", "무제한"):
+        return "all", "전체 기간", None, None
+    if low in ("오늘", "today"):
+        return "custom", "오늘", today.isoformat(), None
+    if low in ("어제", "yesterday"):
+        y = (today - timedelta(days=1)).isoformat()
+        return "custom", "어제", y, y
+    rel = _REL_PERIOD.match(cleaned)
+    if rel:
+        amount = int(rel.group(1))
+        unit = rel.group(2).lower()
+        if amount <= 0:
+            return None
+        if unit in ("일", "d") and amount <= 3650:
+            code = f"{amount}d" if amount in (7, 30) else "custom"
+            return code, f"최근 {amount}일", (today - timedelta(days=amount)).isoformat(), None
+        if unit in ("주", "w") and amount <= 520:
+            return "custom", f"최근 {amount}주", (today - timedelta(days=amount * 7)).isoformat(), None
+        if unit in ("개월", "달", "m") and amount <= 120:
+            return "custom", f"최근 {amount}개월", (today - timedelta(days=amount * 30)).isoformat(), None
+        return None
+    rng = _DATE_RANGE.match(cleaned)
+    if rng:
+        try:
+            s = date.fromisoformat(rng.group(1))
+            e = date.fromisoformat(rng.group(2))
+        except ValueError:
+            return None
+        if s > e:
+            return None
+        return "custom", f"{s.isoformat()} ~ {e.isoformat()}", s.isoformat(), e.isoformat()
+    single = _SINGLE_DATE.match(cleaned)
+    if single:
+        try:
+            s = date.fromisoformat(single.group(1))
+        except ValueError:
+            return None
+        return "custom", f"{s.isoformat()} 이후", s.isoformat(), None
+    return None
+
+
+def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> tuple[SearchQuery | None, str | None]:
+    cleaned = raw.replace("\x00", "").strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > MAX_QUERY_LEN:
+        return None, f"검색어가 너무 길어요. {MAX_QUERY_LEN}자 안으로 입력해 주세요."
+    tokens = _tokenize(cleaned)
+    if not tokens:
+        return None, None
+
+    keywords: list[str] = []
+    boards: list[str] | None = None
+    board_label: str | None = None
+    period, period_label, since, until = "all", "전체 기간", None, None
+
+    for tok in tokens:
+        k, sep, v = tok.partition(":")
+        kl = k.casefold()
+        if sep and kl in ("게시판", "board", "b"):
+            resolved = _resolve_board(v, catalog_boards)
+            if resolved is None:
+                return None, f"게시판 '{v}'을 찾지 못했어요. 예: 게시판:학사공지, 게시판:장학"
+            boards, board_label = resolved
+            continue
+        if sep and kl in ("기간", "period", "days", "d"):
+            parsed = _parse_period(v, today)
+            if parsed is None:
+                return (
+                    None,
+                    f"기간 '{v}'을 이해하지 못했어요. 예: 기간:7일, 기간:30일, 기간:2주, 기간:2026-12-01~2026-12-19",
+                )
+            period, period_label, since, until = parsed
+            continue
+        keywords.append(tok)
+
+    if len(keywords) > MAX_KEYWORDS:
+        return None, f"키워드는 최대 {MAX_KEYWORDS}개까지 입력할 수 있어요."
+    if not keywords and boards is None and since is None and until is None:
+        return None, None
+    return (
+        SearchQuery(
+            sid=sid,
+            keywords=keywords,
+            boards=boards,
+            board_label=board_label,
+            period=period,
+            period_label=period_label,
+            since=since,
+            until=until,
+        ),
+        None,
+    )
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[list[sqlite3.Row], int, int]:
+    clauses = ["title != ''", "key NOT LIKE 'legacy:delivery:%'"]
+    params: list[object] = []
+    text_expr = (
+        "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "
+        "|| ' ' || coalesce(board,'') || ' ' || coalesce(topic,''))"
+    )
+    for kw in q.keywords:
+        clauses.append(f"{text_expr} LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(kw.lower())}%")
+    if q.boards:
+        placeholders = ",".join("?" for _ in q.boards)
+        clauses.append(f"board IN ({placeholders})")
+        params.extend(q.boards)
+    if q.since:
+        clauses.append("published != '' AND published >= ?")
+        params.append(q.since)
+    if q.until:
+        clauses.append("published != '' AND published <= ?")
+        params.append(q.until)
+
+    where = " AND ".join(clauses)
+    total = int(db.execute(f"SELECT count(*) FROM posts WHERE {where}", params).fetchone()[0])
+    shown = min(total, MAX_RESULTS)
+    pages = max(1, math.ceil(shown / PAGE_SIZE)) if shown else 1
+    clamped = max(0, min(page, pages - 1))
+    rows = db.execute(
+        f"SELECT id, title, board, published, url, summary, deadline FROM posts "
+        f"WHERE {where} ORDER BY published DESC, id DESC LIMIT ? OFFSET ?",
+        [*params, PAGE_SIZE, clamped * PAGE_SIZE],
+    ).fetchall()
+    return rows, total, clamped
+
+
+def help_message(sid: str) -> dict[str, object]:
+    text = (
+        "🔎 저장된 공지 검색\n"
+        "예시:\n"
+        "· /search 장학금\n"
+        "· /search 수강신청 게시판:학사공지\n"
+        "· /search 인턴 기간:30일\n"
+        "· /search 교환학생 기간:2026-12-01~2026-12-19"
+    )
+    return {
+        "text": text,
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {"text": "최근 7일 공지", "callback_data": f"srch:q:{sid}:7d"},
+                    {"text": "최근 30일 공지", "callback_data": f"srch:q:{sid}:30d"},
+                ]
+            ]
+        },
+    }
+
+
+def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: int) -> dict[str, object]:
+    parts: list[str] = []
+    if q.keywords:
+        parts.append(" ".join(q.keywords))
+    if q.board_label:
+        parts.append(f"게시판:{q.board_label}")
+    parts.append(q.period_label)
+    header = f"🔎 검색 · {' · '.join(parts)}"
+
+    if not rows:
+        lines = [header, "", "조건에 맞는 저장된 공지가 없어요."]
+        relax: list[dict[str, str]] = []
+        if q.period != "all":
+            relax.append({"text": "전체 기간으로 검색", "callback_data": f"srch:f:{q.sid}:all"})
+        if q.boards:
+            relax.append({"text": "모든 게시판으로 검색", "callback_data": f"srch:b:{q.sid}:all"})
+        res: dict[str, object] = {"text": "\n".join(lines), "link_preview_options": {"is_disabled": True}}
+        if relax:
+            res["reply_markup"] = {"inline_keyboard": [relax]}
+        return res
+
+    shown = min(total, MAX_RESULTS)
+    pages = max(1, math.ceil(shown / PAGE_SIZE))
+    count_line = (
+        f"총 {total}건 중 상위 {MAX_RESULTS}건 표시 ({page + 1}/{pages}쪽) · 조건을 더 좁혀 보세요"
+        if total > MAX_RESULTS
+        else f"총 {total}건 ({page + 1}/{pages}쪽)"
+    )
+    blocks: list[str] = [header, count_line]
+    length = len(header) + len(count_line) + 2
+    start_idx = page * PAGE_SIZE
+    for idx, row in enumerate(rows, start_idx + 1):
+        title = str(row["title"] or "")[:140]
+        board = str(row["board"] or "")
+        pub = str(row["published"] or "") or "날짜 미상"
+        deadline = str(row["deadline"] or "").strip()
+        meta = f"{board} · {pub}" + (f" · 마감 {deadline[:40]}" if deadline else "")
+        summary = " ".join(str(row["summary"] or "").split())[:110]
+        url = str(row["url"] or "")
+        entry_lines = [f"{idx}. {title}", meta]
+        if summary and summary != title:
+            entry_lines.append(summary)
+        if url.startswith("https://"):
+            entry_lines.append(url)
+        entry = "\n".join(entry_lines)
+        if length + len(entry) + 2 > MAX_TEXT_LEN:
+            break
+        blocks.append(entry)
+        length += len(entry) + 2
+
+    keyboard: list[list[dict[str, str]]] = []
+    if pages > 1:
+        nav: list[dict[str, str]] = []
+        if page > 0:
+            nav.append({"text": "◀ 이전", "callback_data": f"srch:p:{q.sid}:{page - 1}"})
+        nav.append({"text": f"{page + 1}/{pages}", "callback_data": "srch:noop"})
+        if page + 1 < pages:
+            nav.append({"text": "다음 ▶", "callback_data": f"srch:p:{q.sid}:{page + 1}"})
+        keyboard.append(nav)
+
+    period_row = [
+        {
+            "text": ("✓ " if q.period == code else "") + ("전체" if code == "all" else label.replace("최근 ", "")),
+            "callback_data": f"srch:f:{q.sid}:{code}",
+        }
+        for code, label, _ in _PRESETS
+    ]
+    keyboard.append(period_row)
+
+    return {
+        "text": "\n\n".join(blocks),
+        "link_preview_options": {"is_disabled": True},
+        "reply_markup": {"inline_keyboard": keyboard},
+    }
