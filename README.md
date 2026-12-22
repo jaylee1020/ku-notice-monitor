@@ -23,7 +23,7 @@
 | `/cancel` | 현재 입력을 취소한다. 기존에 저장한 프로필은 그대로 유지된다. |
 | `/search` | 저장된 공지의 최신본 검색. **검색어 입력** 버튼, 키워드, `게시판:`, `기간:`(예: `30일`, `2026-12-01~2026-12-19`) 필터와 페이지 이동을 지원한다. |
 | `/digest` | 발송 방식 선택(즉시 알림 · 하루 요약 · 주간 요약). 예: `/digest weekly 월 9`는 매주 월요일 09시(KST)에 묶어 보낸다. |
-| `/exclude` | 제외 키워드 관리. `/exclude`(목록·인라인 버튼), `/exclude 키워드1, 키워드2`(추가), `/exclude 삭제 <키워드>`, `/exclude 초기화`를 지원한다. |
+| `/exclude` | 제외 키워드 관리. `/exclude`(목록·인라인 버튼), `/exclude 키워드1, 키워드2`(추가), `/exclude 삭제 <키워드>`, `/exclude 초기화`를 지원한다. 새로 추가한 단어는 아직 보내지 않은 요약 대기 공지에도 적용한다. |
 | `/settings` | 일시정지/재개 및 방해 금지 시간대(KST) 설정. 예: `/settings 23-7`은 23시부터 익일 07시 직전까지 발송을 미룬다. |
 | `/preview` | 현재 설정 기준 알림 카드 예시 보기. |
 | `/check` | 구독과 발송 설정, 현재 방해 금지 여부를 확인하고 테스트 메시지를 요청한다. |
@@ -59,13 +59,13 @@ uv run python scripts/load_test.py
 
 ## 처리 흐름과 운영 도구
 
-- `crawl.py`: [boards.yaml](boards.yaml)의 활성 게시판 44개(`k2web_rss` 17, `k2web_list` 26, `itsp_list` 1)를 순회한 뒤 `CRAWL_INTERVAL_SEC`(기본 `900`초)만큼 대기한다. RFC-2822·점(`.`)·슬래시(`/`) 날짜 정규화, UTF-8/CP949 디코딩, 본문 보강 시 상세 페이지 오류 격리, 호스트별 robots 정책, 1초 이상 간격, 지수 백오프, 조건부 요청, 2MB 제한(리다이렉트 미추적)을 적용한다.
+- `crawl.py`: [boards.yaml](boards.yaml)의 활성 게시판 44개(`k2web_rss` 17, `k2web_list` 26, `itsp_list` 1)를 순회한 뒤 `CRAWL_INTERVAL_SEC`(기본 `900`초)만큼 대기한다. RFC-2822·점(`.`)·슬래시(`/`) 날짜 정규화, UTF-8/CP949 디코딩, RSS 본문이 비었거나 300자에서 잘렸을 때 상세 페이지로 보강(실패해도 게시판 수집은 계속), 호스트별 robots 정책, 1초 이상 간격, 지수 백오프, 조건부 요청, 2MB 제한(리다이렉트 미추적)을 적용한다.
   - 수동 점검: `uv run python scripts/check_feeds.py [--board ID ...] [--scan-konkuk START-END] [--json] [URLS ...]`
-- `select.py`: 게시판·글 번호당 최초 1회 분석하며, 제목이나 RSS 본문 지문이 바뀐 수정 공지는 `[수정]` 알림으로 별도 판정·통지한다. 1차 규칙 필터(학과·학년·학적·제외어·관심/주제군)를 통과한 후보만 선택적으로 Gemini Decision 2로 익명 프로필과 대조한다. 자유문장과 복잡한 지원 자격은 오판할 수 있으므로 마감·자격은 원문에서 확인한다.
+- `select.py`: 게시판·글 번호당 최초 1회 분석하며, 제목이나 RSS 본문 지문이 바뀐 수정 공지는 `[수정]` 알림으로 별도 판정·통지한다. 1차 규칙 필터(학과·학년·학적·제외어·관심/주제군)를 통과한 후보만 선택적으로 Gemini Decision 2로 익명 프로필과 대조한다. 제목과 본문이 같은 글이 14일 안에 다른 게시판에 다시 올라오면 이미 받은 사람에게는 보내지 않는다. 자유문장과 복잡한 지원 자격은 오판할 수 있으므로 마감·자격은 원문에서 확인한다.
 - `search.py`: 저장된 공지(`posts`)를 키워드·게시판·기간 조건과 페이지네이션으로 검색한다.
 - `store.py`: SQLite(스키마 v201, WAL 모드)에 공지·수신자별 발송 대기 건·판단 캐시·할당량을 커밋한다.
 - `dialog.py`: 개인 대화의 명령과 버튼, 검색·제외어 입력, 요약·설정·해지를 처리한다. `onboarding.py`는 가입과 프로필 수정, `messages.py`는 첫 화면·알림 카드·수신 확인을 담당한다.
-- `ops.py` / `__main__.py`: 수집·대화·발송(즉시 카드 및 하루/주간 요약 묶음)을 동시에 실행한다. 토큰/API 키를 마스킹하는 구조화 로깅(`LOG_LEVEL`, `LOG_FORMAT=text|json`), `SIGTERM`/`SIGINT` 정상 종료, 원자적 JSON heartbeat(`HEARTBEAT_PATH`), 주기적 만료 캐시 정리를 지원한다. 전송 오류는 최대 8회 재시도하며 403은 차단 처리한다. Telegram 수락 후 응답 유실 또는 DB 기록 전 중단 시 중복 발송될 수 있다.
+- `ops.py` / `__main__.py`: 수집·대화·발송(즉시 카드 및 하루/주간 요약 묶음)을 동시에 실행한다. 토큰/API 키를 마스킹하는 구조화 로깅(`LOG_LEVEL`, `LOG_FORMAT=text|json`), `SIGTERM`/`SIGINT` 정상 종료, 원자적 JSON heartbeat(`HEARTBEAT_PATH`), 주기적 만료 캐시 정리를 지원한다. 연결 실패·429·5xx는 복구될 때까지 간격을 늘려 재시도하고, 전달 여부를 알 수 없는 응답 유실은 최대 8회까지만 재시도한다. 400은 즉시 포기하고 403은 차단 처리한다. 종료 신호를 받으면 진행 중인 발송을 기록한 뒤 멈춘다. Telegram 수락 후 응답이 유실되거나 강제 종료되면 중복 발송될 수 있다.
 - `scripts/ops.py`: 운영 CLI
   - `uv run python scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json]`
   - `uv run python scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]`
