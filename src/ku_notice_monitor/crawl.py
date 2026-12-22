@@ -16,7 +16,7 @@ import yaml
 from bs4 import BeautifulSoup, Tag
 
 from .catchup import CatchupSession
-from .select import Facts, Notice, analyze, judge_notice, publish
+from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
 STALE_DAYS = 30
@@ -29,6 +29,8 @@ _CHARSET_RE = re.compile(
     rb"""(?:encoding\s*=\s*["']?([A-Za-z0-9._-]+)|charset\s*=\s*["']?([A-Za-z0-9._-]+))""",
     re.IGNORECASE,
 )
+# Tags and spaces are removed after the 300-character cut, so a cut body can be a little shorter.
+_RSS_CUT_LEN = 270
 _DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
 
 
@@ -241,8 +243,20 @@ class Reader:
             raise
 
 
+def _block_text(content: Tag) -> str:
+    """Break lines at blocks only. Editors wrap every few letters in a span, as in "3<span>학년</span>"."""
+    for tag in content.select("br, p, div, li, tr, h1, h2, h3, h4, h5, h6"):
+        tag.insert_before("\0")
+        tag.insert_after("\0")
+    for cell in content.select("td, th"):
+        cell.insert_after(" ")
+    lines = (" ".join(line.split()) for line in content.get_text().split("\0"))
+    return "\n".join(line for line in lines if line)
+
+
 async def _enrich_body(reader: Reader, n: Notice) -> None:
-    if n.body:
+    # RSS cuts the text at 300 characters, often before the eligibility line.
+    if n.body and len(n.body) < _RSS_CUT_LEN:
         return
     try:
         detail, _, _ = await reader.fetch(n.url, {})
@@ -256,7 +270,14 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         tag.decompose()
     content = soup.select_one(_DETAIL_SELECTORS)
     if content:
-        n.body = content.get_text("\n", strip=True)
+        full = _block_text(content)
+        if len("".join(full.split())) > len("".join(n.body.split())):
+            n.body = full
+
+
+async def _facts(db: sqlite3.Connection, reader: Reader, n: Notice) -> Facts:
+    # Do not spend Gemini quota on a notice that nobody can receive.
+    return await analyze(db, reader.http, n) if has_subscribers(db) else local_facts(n)
 
 
 def _day(published: str) -> date | None:
@@ -289,8 +310,17 @@ async def collect(
         if existing is not None:
             stored_fp = str(existing["fingerprint"] or "")
             if not stored_fp:
+                # An imported baseline row holds only the key. Fill in what the listing shows so
+                # that search and the personal view work right after a migration.
                 with db:
-                    db.execute("update posts set fingerprint=? where key=?", (fp, n.key))
+                    db.execute(
+                        """update posts set fingerprint=?,
+                           title=coalesce(nullif(title,''),?), board=coalesce(nullif(board,''),?),
+                           published=coalesce(nullif(published,''),?), url=coalesce(nullif(url,''),?),
+                           body=coalesce(nullif(body,''),?), summary=coalesce(nullif(summary,''),?)
+                           where key=?""",
+                        (fp, n.title, n.board, n.published, n.url, n.body[:2000], n.body[:180], n.key),
+                    )
                 continue
             if stored_fp == fp:
                 continue
@@ -316,7 +346,7 @@ async def collect(
             rev = Notice(
                 rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
             )
-            rev_facts = await analyze(db, reader.http, rev)
+            rev_facts = await _facts(db, reader, rev)
             rev_verdicts = await judge_notice(db, reader.http, rev, rev_facts)
             publish(db, rev, rev_facts, fingerprint=fp, verdicts=rev_verdicts)
             continue
@@ -330,7 +360,7 @@ async def collect(
             publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)
-        facts = await analyze(db, reader.http, n)
+        facts = await _facts(db, reader, n)
         verdicts = await judge_notice(db, reader.http, n, facts)
         publish(db, n, facts, fingerprint=fp, verdicts=verdicts)
     with db:

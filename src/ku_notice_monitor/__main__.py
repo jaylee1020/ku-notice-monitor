@@ -25,11 +25,28 @@ logger = logging.getLogger("ku_notice_monitor")
 _PRUNE_INTERVAL_SEC = 86400.0
 _DEFAULT_CRAWL_INTERVAL_SEC = 900
 _MIN_CRAWL_INTERVAL_SEC = 60
+MAX_ATTEMPTS = 8
+# Longer than one HTTP timeout, shorter than TimeoutStopSec in docs/self-hosting.md.
+_SEND_GRACE_SEC = 22.0
 
 
 class Failure(Exception):
-    def __init__(self, code: int, retry: int = 0):
-        self.code, self.retry = code, retry
+    """uncertain means that Telegram may have accepted the request before the connection broke."""
+
+    def __init__(self, code: int, retry: int = 0, *, uncertain: bool = False):
+        self.code, self.retry, self.uncertain = code, retry, uncertain
+
+
+def _next_attempts(error: Failure, attempts: int) -> int:
+    """Give up only when a retry cannot help or may repeat a delivered message.
+
+    An outage must not discard queued notices: 429, 5xx and failed connections never reach the limit.
+    """
+    if error.code in (400, 403):
+        return MAX_ATTEMPTS
+    if not error.uncertain and (error.code == 429 or error.code >= 500):
+        return min(attempts + 1, MAX_ATTEMPTS - 1)
+    return attempts + 1
 
 
 class Telegram:
@@ -65,8 +82,13 @@ class Telegram:
                         return True
                     raise Failure(int(data["error_code"]), int(retry or 0))
                 return data["result"]
-        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError):
             raise Failure(503) from None
+        except aiohttp.ContentTypeError as error:
+            # A gateway error page. Below 500 the outcome is unknown.
+            raise Failure(503, uncertain=error.status < 500) from None
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+            raise Failure(503, uncertain=True) from None
 
 
 async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
@@ -191,25 +213,24 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             (chat, now),
         ).fetchall()
         digest_body, batch = format_digest(mode, items)
-        force_stop = False
+        failure: Failure | None = None
         try:
             await api.call("sendMessage", chat_id=chat, **digest_body)
             sent = time.time()
         except Failure as e:
             if e.code == 401:
                 raise
+            failure = e
             if e.code == 403:
                 with db:
                     db.execute("update people set state='blocked' where chat=?", (chat,))
-                force_stop = True
-            elif e.code == 400:
-                force_stop = True
             max_att = max(int(r["attempts"]) for r in batch)
             delay = max(e.retry, 2 ** (max_att + 1))
         next_due = time.time() + delay
         with db:
             for item in batch:
-                nxt_attempts = 8 if force_stop else int(item["attempts"]) + 1
+                attempts = int(item["attempts"])
+                nxt_attempts = _next_attempts(failure, attempts) if failure else attempts + 1
                 db.execute(
                     "update mail set sent=?, attempts=?, due=? where chat=? and post=?",
                     (sent, nxt_attempts, next_due, chat, item["post"]),
@@ -246,9 +267,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
         if e.code == 403:
             with db:
                 db.execute("update people set state='blocked' where chat=?", (chat,))
-            next_attempts = 8
-        elif e.code == 400:
-            next_attempts = 8
+        next_attempts = _next_attempts(e, int(row["attempts"]))
         delay = max(e.retry, 2 ** (row["attempts"] + 1))
     with db:
         db.execute(
@@ -347,7 +366,7 @@ async def run(db: sqlite3.Connection) -> None:
 
     try:
         async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=20),
+            timeout=aiohttp.ClientTimeout(total=20, connect=10),
             connector=aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where())),
         ) as http:
             api = Telegram(http)
@@ -382,18 +401,23 @@ async def run(db: sqlite3.Connection) -> None:
                             await collect(db, reader, board, catchup=guard)
                             protected_boards.discard(board["id"])
                             boards_ok += 1
-                        except (aiohttp.ClientError, OSError, ValueError, sqlite3.DatabaseError) as error:
+                        except Exception as error:
+                            # Also an unexpected parser error: one board must not end the whole process.
                             boards_failed += 1
                             logger.warning(
                                 "수집 보류",
                                 extra={"board_id": board["id"], "error": type(error).__name__},
                             )
                     # Also recover any reserved rows left by an interrupted run.
-                    summarized = catchup.flush(db)
-                    if summarized:
-                        logger.info("놓친 공지 요약 생성", extra={"users": summarized})
-                    if not boards_failed:
-                        touch_crawl_cursor(db)
+                    try:
+                        summarized = catchup.flush(db)
+                        if summarized:
+                            logger.info("놓친 공지 요약 생성", extra={"users": summarized})
+                        if not boards_failed:
+                            touch_crawl_cursor(db)
+                    except sqlite3.OperationalError as error:
+                        # Both steps are safe to repeat in the next cycle.
+                        logger.warning("수집 마무리 보류", extra={"error": type(error).__name__})
                     duration = round(time.monotonic() - started, 3)
                     now_mono = time.monotonic()
                     if last_prune == 0.0 or now_mono - last_prune >= _PRUNE_INTERVAL_SEC:
@@ -450,8 +474,12 @@ async def run(db: sqlite3.Connection) -> None:
             try:
                 done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
                 if stop_task in done:
-                    for bg_task in tasks:
-                        bg_task.cancel()
+                    crawl_task, poll_task, drain_task = tasks
+                    crawl_task.cancel()
+                    poll_task.cancel()
+                    # Cancelling between a send and its DB record would send the same notice again.
+                    await asyncio.wait([drain_task], timeout=_SEND_GRACE_SEC)
+                    drain_task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                 else:
                     stop_task.cancel()

@@ -146,7 +146,12 @@ def connect(path: str) -> sqlite3.Connection:
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=NORMAL")
     if version == 0:
-        db.executescript(SCHEMA)
+        # One transaction: a crash halfway must not leave an unversioned file that cannot be reopened.
+        try:
+            db.executescript(f"BEGIN;{SCHEMA}COMMIT;")
+        except sqlite3.Error:
+            db.close()
+            raise
     else:
         _migrate_v2(db)
     return db

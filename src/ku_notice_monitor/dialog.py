@@ -24,6 +24,7 @@ from .search import (
     resolve_period,
     run_search,
 )
+from .select import has_term
 from .store import KST, next_digest_due
 
 COMMANDS = {
@@ -169,6 +170,24 @@ def _save_excludes(db: sqlite3.Connection, uid: int, profile: dict, excludes: li
     db.execute("update people set profile=? where chat=?", (json.dumps(updated, ensure_ascii=False), uid))
 
 
+def _drop_excluded_mail(db: sqlite3.Connection, uid: int, terms: list[str]) -> int:
+    """A weekly digest can hold notices for days. Apply a new exclusion to those as well."""
+    dropped = [
+        (uid, row["post"])
+        for row in db.execute(
+            """select m.post,p.title,p.body,p.board,p.topic from mail m join posts p on p.id=m.post
+               where m.chat=? and m.sent is null and m.payload is null and m.bundled is null""",
+            (uid,),
+        ).fetchall()
+        if any(
+            has_term(" ".join(str(row[k] or "") for k in ("title", "body", "board", "topic")).casefold(), t)
+            for t in terms
+        )
+    ]
+    db.executemany("delete from mail where chat=? and post=?", dropped)
+    return len(dropped)
+
+
 def _handle_exclude_cmd(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> dict:
     uid = int(user["chat"])
     profile = _load_json_dict(user["profile"])
@@ -223,12 +242,12 @@ def _handle_exclude_cmd(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> 
         new_list.append(term)
         added.append(term)
 
-    if added:
-        _save_excludes(db, uid, profile, new_list)
-
     notes: list[str] = []
     if added:
+        _save_excludes(db, uid, profile, new_list)
         notes.append(f"추가했어요: {', '.join(added)}")
+        if dropped := _drop_excluded_mail(db, uid, added):
+            notes.append(f"보내려고 모아 둔 알림 {dropped}건도 뺐어요.")
     if skipped_dup:
         notes.append(f"이미 등록된 {skipped_dup}개는 건너뛰었어요.")
     if rejected:

@@ -101,7 +101,7 @@ sudo systemctl status ku-notice-monitor
 sudo journalctl -u ku-notice-monitor -f
 ```
 
-`SIGTERM` 또는 `SIGINT`를 받으면 진행 중인 작업을 정리하고 heartbeat 종료 상태를 기록한 뒤 DB를 안전하게 닫는다.
+`SIGTERM` 또는 `SIGINT`를 받으면 진행 중인 발송을 최대 22초 기다려 기록하고 나머지 작업을 정리한 뒤 heartbeat 종료 상태를 기록하고 DB를 안전하게 닫는다. `TimeoutStopSec`는 30초보다 줄이지 않는다.
 
 ## 5. 운영 CLI (`scripts/ops.py`)
 
@@ -111,7 +111,7 @@ sudo journalctl -u ku-notice-monitor -f
 # 1) 상태 점검 (정상이면 exit 0, 이상 시 exit 1)
 uv run python scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json]
 
-# 2) 온라인 백업 (WAL 안전, integrity_check 검증, 권한 0600, 오래된 백업 자동 정리)
+# 2) 온라인 백업 (WAL 안전, integrity_check 검증, 권한 0600, 오래된 정기 백업 자동 정리, 복구 전 안전 백업은 유지)
 uv run python scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]
 
 # 3) 검증된 복구 (기본으로 기존 DB 안전 백업 생성 후 복구)
@@ -161,7 +161,7 @@ uv run python scripts/ops.py backup \
 ### 검증된 복구
 
 1. 실행 중인 봇을 먼저 중지한다(`sudo systemctl stop ku-notice-monitor`).
-2. 백업 파일로 복구한다(기본으로 기존 DB의 안전 백업이 먼저 생성된다).
+2. 백업 파일로 복구한다(기본으로 기존 DB의 안전 백업이 먼저 생성된다). 봇이 실행 중이면 복구를 거부한다. 기존 DB가 손상돼 백업할 수 없으면 원본 바이트를 `backups/*-pre-restore-*.damaged`로 보관한다.
    ```sh
    uv run python scripts/ops.py restore \
      /var/lib/ku-notice-monitor/backups/ku-v2-YYYYMMDD-HHMMSS.sqlite3 \

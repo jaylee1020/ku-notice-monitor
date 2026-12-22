@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
 import time
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -265,7 +268,9 @@ def backup_db(
         _write_verified_backup(src, target)
 
     if dest is None and folder is not None and keep > 0:
-        matches = [p for p in folder.glob(f"{source_path.stem}-*.sqlite3") if p.is_file()]
+        # Rotate only our own timestamped files. Pre-restore and pre-migrate copies are kept.
+        own = re.compile(re.escape(source_path.stem) + r"-\d{8}-\d{6}(?:-\d+)?\.sqlite3")
+        matches = [p for p in folder.iterdir() if own.fullmatch(p.name) and p.is_file()]
         matches.sort(key=lambda p: _backup_sort_key(p, source_path.stem))
         excess = len(matches) - keep
         for old in matches[: max(0, excess)]:
@@ -294,19 +299,52 @@ def _validate_v2_backup(backup_path: Path) -> None:
         raise ValueError(f"유효하지 않은 SQLite 백업 파일: {exc}") from exc
 
 
+@contextmanager
+def _exclusive(db_path: Path) -> Iterator[None]:
+    """Hold the lock that the bot holds while it runs."""
+    fd = os.open(str(db_path) + ".lockfile", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("봇이 실행 중입니다. 먼저 중지한 뒤 복구하세요.") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _copy_damaged(path: Path, target: Path) -> Path:
+    """The online backup API cannot read a damaged DB. Keep its raw files for later recovery."""
+    kept = target.with_suffix(".damaged")
+    for suffix in ("", "-wal"):
+        source = Path(str(path) + suffix)
+        if source.exists():
+            copy = Path(str(kept) + suffix)
+            copy.touch(mode=0o600)
+            shutil.copyfile(source, copy)
+    return kept
+
+
 def restore_db(backup_path: Path, target: Path, *, safety_backup: bool = True) -> Path | None:
-    """Validate a v2 backup and atomically restore it to target."""
+    """Validate a v2 backup and atomically restore it to target. The bot must be stopped."""
+    _validate_v2_backup(Path(backup_path))
+    Path(target).parent.mkdir(parents=True, exist_ok=True)
+    with _exclusive(Path(target)):
+        return _restore_locked(backup_path, target, safety_backup=safety_backup)
+
+
+def _restore_locked(backup_path: Path, target: Path, *, safety_backup: bool) -> Path | None:
     src_path = Path(backup_path)
     dst_path = Path(target)
-    _validate_v2_backup(src_path)
-
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
     safety_path: Path | None = None
     if dst_path.exists() and safety_backup:
         safety_dir = dst_path.parent / "backups"
         safety_dir.mkdir(parents=True, exist_ok=True)
         safety_target = _unique_timestamp_path(safety_dir, f"{dst_path.stem}-pre-restore")
-        safety_path = backup_db(dst_path, dest=safety_target)
+        try:
+            safety_path = backup_db(dst_path, dest=safety_target)
+        except (ValueError, sqlite3.DatabaseError):
+            safety_path = _copy_damaged(dst_path, safety_target)
 
     fd, tmp_name = tempfile.mkstemp(dir=dst_path.parent, prefix=f".{dst_path.stem}.", suffix=".tmp")
     os.close(fd)
@@ -320,6 +358,14 @@ def restore_db(backup_path: Path, target: Path, *, safety_backup: bool = True) -
             src.backup(dst)
         os.chmod(tmp_path, 0o600)
         _remove_sidecars(tmp_path)
+        # SQLite would replay a leftover WAL into the restored file. Fold it into the old DB first
+        # so that a crash right before or after the swap leaves no such pair behind.
+        if dst_path.exists():
+            try:
+                with closing(sqlite3.connect(dst_path)) as old:
+                    old.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.DatabaseError:
+                pass
         os.replace(tmp_path, dst_path)
         _remove_sidecars(dst_path)
     except Exception:

@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from itertools import batched
 from zoneinfo import ZoneInfo
@@ -218,8 +218,67 @@ _BIO_STOPWORDS = frozenset(
         "부탁",
         "부탁드려요",
         "잘부탁",
+        "준비",
+        "준비중",
+        "준비하고",
+        "예정",
+        "예정입니다",
+        "계획",
+        "희망",
+        "희망합니다",
+        "생각",
+        "현재",
+        "내년",
+        "올해",
+        "작년",
+        "이번",
+        "다음",
+        "학기",
+        "방학",
+        "참여",
+        "참여하고",
+        "위해",
+        "통해",
+        "그리고",
+        "하고",
+        "싶습니다",
+        "있습니다",
+        "찾고",
+        "관심있는",
+        "관심이",
+        "많아요",
+        "많습니다",
+        "좋아해요",
+        "좋아합니다",
+        "중입니다",
+        "중이에요",
+        "예요",
+        "이에요",
     }
 )
+_BIO_PARTICLE_RE = re.compile(r"(?<=[가-힣]{2})(?:으로|에서|을|를|이|가|은|는|에|의|와|과|도|로)$")
+
+# "휴학생 제외", "휴학생은 신청 불가", "4학년은 지원할 수 없음"처럼 대상을 빼는 표현.
+_NEGATED = (
+    r"(?:은|는|의\s*경우)?\s*"
+    r"(?:(?:신청|지원|참여|참가|수강|선발|접수|대상)\s*(?:이|은|는|에서)?\s*)?"
+    r"(?:제외|불가|불허|할\s*수\s*없|될\s*수\s*없)"
+)
+# 특정 학과를 가리키지 않는 말. 학과 제한으로 읽으면 "복수전공 희망자", "전학과" 공지가 모두 빠진다.
+_GENERIC_MAJOR_RE = re.compile(
+    r"(?:전|전체|모든|각|타|본|본교|해당|소속|관련|개설|희망|지원|주관|참여|동일|유사|일반|대학|대학교|"
+    r"다|복수|부|주|제|비|소단위|이중|연계|융합|세부|심화|단일|학생설계|자기설계|이공계|인문계)+(?:학과|학부|전공)"
+)
+# "지원 제외 대상 : 휴학생" and "멘토링 대상 : 초등학생" do not say who may apply.
+_AUDIENCE_RE = re.compile(
+    r"(?<!제외)(?<!제외 )(?<!제한)(?<!제한 )(?<!취소)(?<!취소 )(?<!불가)(?<!불가 )(?<!멘토링)(?<!멘토링 )"
+    r"(?:대상|자격)\s*[:：]?([^\n.]{1,80})"
+)
+_SCHOOL_YEAR_RE = re.compile(
+    r"(?:초등(?:학교|학생)?|(?:중|고등|중고등)(?:학교|학생))\s*(?:[1-6](?:학년)?\s*[~∼～,·-]\s*)*[1-6]\s*학년"
+)
+_REPOST_WINDOW_DAYS = 14
+_REPOST_MIN_BODY = 40
 
 
 @dataclass
@@ -425,10 +484,18 @@ def _grounded(value: str, text: str) -> bool:
     return bool(cleaned) and cleaned in " ".join(text.split())
 
 
+def local_facts(n: Notice) -> Facts:
+    deadline = _DEADLINE_RE.search(n.title + " " + n.body)
+    return Facts(n.body[:180] or n.title, deadline.group().strip() if deadline else "")
+
+
+def has_subscribers(db: sqlite3.Connection) -> bool:
+    return bool(db.execute("select 1 from people where state='active' and profile is not null limit 1").fetchone())
+
+
 async def analyze(db: sqlite3.Connection, http: aiohttp.ClientSession, n: Notice) -> Facts:
     text = n.title + " " + n.body
-    deadline = _DEADLINE_RE.search(text)
-    fallback = Facts(n.body[:180] or n.title, deadline.group().strip() if deadline else "")
+    fallback = local_facts(n)
     key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if not key:
         return fallback
@@ -487,6 +554,41 @@ def _contains_term(haystack: str, term: str) -> bool:
     return bool(re.search(r"(?<![가-힣])" + re.escape(term), haystack, re.IGNORECASE))
 
 
+def has_term(haystack: str, term: str) -> bool:
+    """Match a user keyword in a casefolded haystack. "AI" must not match "email"."""
+    needle = term.strip().casefold()
+    if not needle:
+        return False
+    if not (needle.isascii() and needle[0].isalpha()):
+        return needle in haystack
+    tail = "(?![a-z])" if len(needle) <= 3 else ""
+    return re.search("(?<![a-z])" + re.escape(needle) + tail, haystack) is not None
+
+
+def notice_haystack(n: Notice, topic: str = "") -> str:
+    return f"{n.title} {n.body} {n.board} {topic}".casefold()
+
+
+def _bio_terms(bio: str) -> list[str]:
+    terms: list[str] = []
+    for word in re.findall(r"[가-힣A-Za-z0-9]{2,}", bio):
+        stem = _BIO_PARTICLE_RE.sub("", word)
+        # "3학년", "2026년", "1학기" describe the person, not a topic.
+        if word in _BIO_STOPWORDS or stem in _BIO_STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
+            continue
+        terms.extend(dict.fromkeys((word, stem)))
+    return terms
+
+
+def _load_profile(raw: object) -> dict:
+    """One corrupt row must not stop delivery for every other subscriber."""
+    try:
+        loaded = json.loads(raw) if isinstance(raw, str) else {}
+    except ValueError:
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def _major_terms(major: str) -> tuple[str, ...]:
     cleaned = major.strip()
     if not cleaned:
@@ -533,31 +635,38 @@ def _parse_years(target: str) -> tuple[set[int], set[int]]:
         return " "
 
     rem = re.sub(
-        r"(?<!\d)([1-6])(?:학년(?!\s*도))?\s*[~∼～-]\s*([1-6])학년(?!\s*도)\s*(?:생\s*)?(?:제외|불가)",
+        r"(?<!\d)([1-6])(?:학년(?!\s*도))?\s*[~∼～-]\s*([1-6])학년(?!\s*도)\s*(?:생\s*)?" + _NEGATED,
         take_excl_span,
         rem,
     )
     rem = re.sub(
-        r"(?<!\d)((?:[1-6]\s*[,·ㆍ/및]\s*)*[1-6])\s*학년(?!\s*도)\s*(?:생\s*)?(?:제외|불가)",
+        r"(?<!\d)((?:[1-6]\s*[,·ㆍ/및]\s*)*[1-6])\s*학년(?!\s*도)\s*(?:생\s*)?" + _NEGATED,
         take_excl_list,
         rem,
     )
-    shin_pyeon_excl = r"(?:신\s*[,·ㆍ/및]?\s*|신입생\s*[,·ㆍ/및]\s*)편입생\s*(?:제외|불가)"
+
+    def take_excl_bound(m: re.Match[str]) -> str:
+        n = int(m[1])
+        excluded.update(range(n, 7) if m[2] == "이상" else range(1, n + 1))
+        return " "
+
+    rem = re.sub(r"(?<!\d)([1-6])학년(?!\s*도)\s*(이상|이하)" + _NEGATED, take_excl_bound, rem)
+    shin_pyeon_excl = r"(?:신\s*[,·ㆍ/및]?\s*|신입생\s*[,·ㆍ/및]\s*)편입생\s*" + _NEGATED
     if re.search(shin_pyeon_excl, rem):
         excluded.update((1, 3))
         rem = re.sub(shin_pyeon_excl, " ", rem)
-    if re.search(r"신입생\s*(?:제외|불가)", rem):
+    if re.search(r"신입생\s*" + _NEGATED, rem):
         excluded.add(1)
-        rem = re.sub(r"신입생\s*(?:제외|불가)", " ", rem)
-    if re.search(r"편입생\s*(?:제외|불가)", rem):
+        rem = re.sub(r"신입생\s*" + _NEGATED, " ", rem)
+    if re.search(r"편입생\s*" + _NEGATED, rem):
         excluded.add(3)
-        rem = re.sub(r"편입생\s*(?:제외|불가)", " ", rem)
-    if re.search(r"고학년\s*(?:제외|불가)", rem):
+        rem = re.sub(r"편입생\s*" + _NEGATED, " ", rem)
+    if re.search(r"고학년\s*" + _NEGATED, rem):
         excluded.update((3, 4))
-        rem = re.sub(r"고학년\s*(?:제외|불가)", " ", rem)
-    if re.search(r"저학년\s*(?:제외|불가)", rem):
+        rem = re.sub(r"고학년\s*" + _NEGATED, " ", rem)
+    if re.search(r"저학년\s*" + _NEGATED, rem):
         excluded.update((1, 2))
-        rem = re.sub(r"저학년\s*(?:제외|불가)", " ", rem)
+        rem = re.sub(r"저학년\s*" + _NEGATED, " ", rem)
 
     min_y, max_y = 1, 6
     has_bound = False
@@ -605,11 +714,18 @@ def _parse_years(target: str) -> tuple[set[int], set[int]]:
     return allowed, excluded
 
 
-def _parse_statuses(target: str) -> tuple[set[str], set[str]]:
+def _parse_statuses(target: str, *, required: bool = False) -> tuple[set[str], set[str]]:
+    """Return (allowed, excluded). With required=True, ignore words that are not a condition on the
+    reader: students still enrolled are the ones who file a "휴학 신청", and "재학증명서" is a document."""
     excluded: set[str] = set()
+    on_leave, enrolled = "휴학(?:생|자)?", "재학(?:생)?"
+    if required:
+        action = r"(?:\s*[,·ㆍ/및]\s*[가-힣]*[휴복]학)*\s*(?:신청|연장|원서|원\b|처리|절차|안내|기간|접수|관련)"
+        on_leave = rf"휴학(?:생|자|(?!{action}))"
+        enrolled = r"재학(?:생|(?!\s*증명))"
     token_pat = (
         r"(?:학부\s*)?(?:졸업예정(?:자)?|졸업유예(?:자|생)?|졸업(?:생|자)|"
-        r"수료(?:생|자)|복학(?:예정)?(?:생|자)|재학(?:생)?|휴학(?:생|자)?)"
+        rf"수료(?:생|자)|복학(?:예정)?(?:생|자)|{enrolled}|{on_leave})"
     )
 
     def take_excl(m: re.Match[str]) -> str:
@@ -617,7 +733,7 @@ def _parse_statuses(target: str) -> tuple[set[str], set[str]]:
             excluded.add(_norm_status(tok))
         return " "
 
-    rem = re.sub(rf"({token_pat}(?:\s*[,·ㆍ/및]\s*{token_pat})*)\s*(?:제외|불가)", take_excl, target)
+    rem = re.sub(rf"({token_pat}(?:\s*[,·ㆍ/및]\s*{token_pat})*)\s*{_NEGATED}", take_excl, target)
     allowed: set[str] = set()
     for tok in re.findall(token_pat, rem):
         norm = _norm_status(tok)
@@ -647,7 +763,13 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
         return False, "", set(), set(), None, "", ""
 
     text = f"{n.title} {n.body}"
-    target = f.audience or " ".join(re.findall(r"(?:대상|자격)\s*[:：]?([^\n.]{1,80})", text)) or n.title
+    # ";" keeps separate mentions apart. "재학생" followed by "제외 시 ..." is not "재학생 제외".
+    target = f.audience or " ; ".join(_AUDIENCE_RE.findall(text)) or n.title
+    target = _SCHOOL_YEAR_RE.sub(" ", target)
+    # "4학년 재학생은 신청 불가" excludes the year, not every enrolled student.
+    target = re.sub(
+        rf"([1-6]학년(?:\s*(?:이상|이하))?)\s*(?:재학생|휴학생|학생)(?=\s*{_NEGATED})", r"\1", target
+    )
 
     major_pat = r"[가-힣A-Za-z]+(?:학과|학부|전공)"
     excluded_majors: set[str] = set()
@@ -657,13 +779,13 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
         return " "
 
     target_major_pos = re.sub(
-        rf"({major_pat}(?:\s*[,·ㆍ/및]\s*{major_pat})*)\s*(?:학생\s*)?(?:제외|불가)",
+        rf"({major_pat}(?:\s*[,·ㆍ/및]\s*{major_pat})*)\s*(?:학생\s*)?{_NEGATED}",
         take_excl_major,
         target,
     )
     if major_term_sets and excluded_majors and all(any(t in excluded_majors for t in ts) for _m, ts in major_term_sets):
         return False, "", set(), set(), None, "", ""
-    restricted = re.findall(major_pat, target_major_pos)
+    restricted = [m for m in re.findall(major_pat, target_major_pos) if not _GENERIC_MAJOR_RE.fullmatch(m)]
     if (
         majors
         and restricted
@@ -675,19 +797,26 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     allowed_years, excluded_years = _parse_years(target)
     year_str = str(p.get("year") or "").replace("학년", "").strip()
     year_num = int(year_str) if year_str.isdigit() else None
-    if year_num is not None:
-        if year_num in excluded_years:
-            return False, "", set(), set(), None, "", ""
-        if allowed_years and year_num not in allowed_years:
-            return False, "", set(), set(), None, "", ""
-
-    allowed_states, excluded_states = _parse_statuses(target)
+    allowed_states, _ = _parse_statuses(target)
+    required_states, excluded_states = _parse_statuses(target, required=True)
     status = _norm_status(str(p.get("status") or ""))
-    if status:
-        if status in excluded_states:
-            return False, "", set(), set(), None, "", ""
-        if allowed_states and status not in allowed_states:
-            return False, "", set(), set(), None, "", ""
+    if status == "기타":
+        status = ""
+
+    if year_num in excluded_years:
+        return False, "", set(), set(), None, "", ""
+    year_ok = year_num is None or not allowed_years or year_num in allowed_years
+    state_ok = not status or not required_states or status in required_states
+    # "신입생 및 재학생" lists two groups. A person needs to belong to only one of them.
+    cohort = "입생" in target and not re.search(r"[1-6]\s*학년(?!\s*도)|[고저]학년", target)
+    fits = (year_ok or state_ok) if cohort and allowed_years and required_states else (year_ok and state_ok)
+    if not fits:
+        return False, "", set(), set(), None, "", ""
+    if cohort and year_num in allowed_years:
+        # "신입생 대상 (재학생 제외)": here 재학생 means everyone except the newcomers.
+        excluded_states.discard("재학")
+    if status and status in excluded_states:
+        return False, "", set(), set(), None, "", ""
 
     interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
     bio = str(p.get("bio") or "")
@@ -700,11 +829,9 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     ):
         return False, "", set(), set(), None, "", ""
 
-    haystack = (text + " " + n.board + " " + f.topic).casefold()
-    for ex in p.get("excludes") or []:
-        ex_clean = str(ex).strip()
-        if ex_clean and ex_clean.casefold() in haystack:
-            return False, "", set(), set(), None, "", ""
+    haystack = notice_haystack(n, f.topic)
+    if any(has_term(haystack, str(ex)) for ex in p.get("excludes") or []):
+        return False, "", set(), set(), None, "", ""
 
     return True, matched_major, allowed_years, allowed_states, year_num, status, haystack
 
@@ -721,7 +848,7 @@ def _is_core_academic_match(
 
 def _families_in(text: str) -> set[int]:
     lowered = text.casefold()
-    return {idx for idx, words in enumerate(_FAMILIES) if any(w in lowered for w in words)}
+    return {idx for idx, words in enumerate(_FAMILIES) if any(has_term(lowered, w) for w in words)}
 
 
 def match(p: dict, n: Notice, f: Facts) -> str:
@@ -732,11 +859,11 @@ def match(p: dict, n: Notice, f: Facts) -> str:
         return f"설정한 학과({matched_major[:24]}) 관련 공지예요."
     interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
     for term in interests:
-        if term.casefold() in haystack:
+        if has_term(haystack, term):
             return f"관심 분야 ‘{term[:24]}’과 관련된 공지예요."
     bio = str(p.get("bio") or "")
-    for word in re.findall(r"[가-힣A-Za-z0-9]{2,}", bio):
-        if word not in _BIO_STOPWORDS and word.casefold() in haystack:
+    for word in _bio_terms(bio):
+        if has_term(haystack, word):
             return f"자기소개에 적은 ‘{word[:24]}’와 관련 있어요."
     if _is_core_academic_match(n, allowed_years, allowed_states, year_num, status):
         return "등록한 학년·학적에 해당하는 핵심 학사 공지예요."
@@ -751,13 +878,7 @@ def candidate(p: dict, n: Notice, f: Facts) -> bool:
         return True
     interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
     bio = str(p.get("bio") or "")
-    if any(term.casefold() in haystack for term in interests):
-        return True
-    if any(
-        word.casefold() in haystack
-        for word in re.findall(r"[가-힣A-Za-z0-9]{2,}", bio)
-        if word not in _BIO_STOPWORDS
-    ):
+    if any(has_term(haystack, term) for term in (*interests, *_bio_terms(bio))):
         return True
     if _is_core_academic_match(n, allowed_years, allowed_states, year_num, status):
         return True
@@ -823,7 +944,7 @@ async def judge_notice(
     groups: dict[str, tuple[dict[str, object], list[int]]] = {}
     snapshots: dict[int, str] = {}
     for row in rows:
-        p = json.loads(row["profile"])
+        p = _load_profile(row["profile"])
         if not candidate(p, n, f):
             continue
         phash = profile_hash(p)
@@ -980,6 +1101,38 @@ async def judge_notice(
     }
 
 
+def _repost_recipients(db: sqlite3.Connection, n: Notice) -> set[int]:
+    """Chats that already have the same text from another board, or from a re-upload.
+
+    Departments copy university notices. Require an equal title and an equal body, so that
+    two departments' own "수강신청 안내" stay separate notices.
+    """
+    body = "".join(n.body[:2000].split())
+    if len(body) < _REPOST_MIN_BODY:
+        return set()
+    try:
+        day = date.fromisoformat(n.published[:10])
+    except ValueError:
+        return set()
+    chats: set[int] = set()
+    for row in db.execute("select id,published,body from posts where title=? and key!=?", (n.title, n.key)).fetchall():
+        other = "".join(str(row["body"] or "").split())
+        try:
+            gap = abs((day - date.fromisoformat(str(row["published"] or "")[:10])).days)
+        except ValueError:
+            continue
+        if len(other) < _REPOST_MIN_BODY or gap > _REPOST_WINDOW_DAYS:
+            continue
+        if body.startswith(other) or other.startswith(body):
+            chats.update(
+                int(m["chat"])
+                for m in db.execute(
+                    "select chat from mail where post=? and (sent is not null or attempts<8)", (row["id"],)
+                )
+            )
+    return chats
+
+
 def publish(
     db: sqlite3.Connection,
     n: Notice,
@@ -1018,9 +1171,12 @@ def publish(
         ).fetchall()
         rows: list[tuple[int, int, str, float]] = []
         post_id = int(post.lastrowid or 0)
+        already = _repost_recipients(db, n)
         for row in users:
             chat = int(row["chat"])
-            p = json.loads(row["profile"])
+            if chat in already:
+                continue
+            p = _load_profile(row["profile"])
             if verdicts is not None and chat in verdicts:
                 send, ai_reason = verdicts[chat]
                 reason = (ai_reason or match(p, n, f) or "프로필과 관련된 공지예요.") if send else ""
