@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -475,6 +475,11 @@ def test_change_note_says_what_the_number_is_about():
     assert "선발인원: 4명" in both and "12학점 이상" in both
     long = body.replace("나누어 지급하며", "나누지 않고 한꺼번에 학생 본인 계좌로 지급하며").replace("3명", "4명")
     assert "선발인원: 4명" in note(body, long)
+    # 바뀌지 않은 옆의 숫자 때문에 말투만 고친 곳이 먼저 나오면 안 된다.
+    room = "장소는 학생회관 301호 앞이에요\n일정은 12월 중순 예정이에요\n서류는 온라인으로 받아요"
+    fixed = room.replace("앞이에요", "앞입니다").replace("예정이에요", "예정입니다")
+    moved = fixed.replace("온라인으로 받아요", "학생복지처 창구로 직접 가져와야 해요")
+    assert "학생복지처 창구로 직접" in note(room, moved)
 
 
 def test_a_changed_title_shows_the_old_one():
@@ -493,3 +498,48 @@ def test_endless_edits_stop_at_a_limit(phone):
         got += phone.receive()
     assert len(got) == 1 + crawl.MAX_REVISIONS
     assert phone.db.execute("select count(*) from posts where key like '%#rev:%'").fetchone()[0] <= crawl.MAX_VERSIONS
+
+
+class NoPages(School):
+    """목록은 열리지만 글은 열리지 않는 학교 서버."""
+
+    down = True
+
+    async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes, str, str]:
+        if self.down and "artclView" in url:
+            self.calls.append(url)
+            raise self.error
+        return await super().fetch(url, headers, robots)
+
+
+def listed_board() -> int:
+    """목록에 본문이 없는 게시판."""
+    return next(i for i, b in BOARDS.items() if b["parser"] == "k2web_list" and b["college"] == "대학 공통")
+
+
+def test_notice_waits_for_its_text_while_the_page_is_down(phone):
+    """예전에는 글이 한 번만 안 열려도 마감도 대상도 모르는 알림이 나가고, 다시 읽지 않았다."""
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    due = TODAY + timedelta(days=9)
+    for kind in ("성적", "근로"):
+        school.write(board, f"{kind} 장학생 모집", f"대상: 재학생\n신청 마감: {due:%Y. %m. %d}.까지")
+    for _ in range(2):
+        school.visit(phone.db, board)
+        assert phone.receive() == []
+    school.down = False
+    school.visit(phone.db, board)
+    cards = phone.receive()
+    assert len(cards) == 2 and all("D-9" in card for card in cards)
+
+
+def test_unreadable_page_does_not_hold_the_board_back_forever(phone):
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    for i in range(30):
+        school.write(board, f"성적 장학생 모집 {i}호", "대상: 재학생")
+    for _ in range(3):
+        school.visit(phone.db, board)
+    assert len(phone.receive()) == 30

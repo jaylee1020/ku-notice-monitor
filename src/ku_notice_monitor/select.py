@@ -1323,7 +1323,7 @@ def _repost_recipients(
             same = _same_text(body, other)
         else:
             # 학과마다 올리는 "수강신청 안내"는 제목이 같아도 서로 다른 글이다. 한쪽은 공통 게시판이어야 한다.
-            # 단과대만 등록한 학생에게 가는 글은 단과대 소식뿐이라, 학과마다 올려도 같은 글이다.
+            # 단과대만 등록한 학생은 어느 학과 소속도 아니다. 단과대 이름이 든 같은 제목이면 옮겨 올린 소식으로 본다.
             shared = one_college or not (_is_major_board(key, row["board"]) and _is_major_board(base, n.board))
             same = len(title) >= _REPOST_MIN_TITLE and shared and key.partition(":")[0] != base.partition(":")[0]
         if same and base != n.key:

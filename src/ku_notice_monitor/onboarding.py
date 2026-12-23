@@ -128,8 +128,9 @@ def _other_major(text: str, major: str) -> str:
         return ""
     if not _majors_in(text) - _majors_in(major):
         return ""
-    # "복수전공은 경영이에요"는 주전공을 바꾸는 말이 아니라 보태는 말이다.
-    return f"{major}, {text}" if second[0] and major else text
+    # "복수전공은 경영이에요", "경영 복전"은 주전공을 바꾸는 말이 아니라 보태는 말이다.
+    adds = second[0] or 2 * sum(second) >= len(words)
+    return f"{major}, {text}" if adds and major else text
 
 
 def _said_status(text: str) -> str:
@@ -141,7 +142,7 @@ _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|
 _NO_NAME_RE = re.compile(r"(?:학과|학부|전공|주전공|복수전공|부전공|다전공|전과|문과|이과)[은는이가를도]?")
 
 
-_SECOND_RE = re.compile(r"(?:복수|부|다)전공[은는이가을를으로도]{0,2}|복전[은는이가을를으로도]{0,2}")
+_SECOND_RE = re.compile(r"(?:(?:복수|부|다)전공|복전)(?:[은는이가을를으로도]{0,2}|이?에요|예요|이?요|입니다)")
 
 
 def _names_major(text: str) -> bool:
@@ -195,6 +196,15 @@ def _has_board(major: str) -> bool:
     names = [m.strip() for m in major.split(",")]
     found = [m for name in names if (m := majors.find(name))]
     return bool(colleges & set(names)) or any(m.boards or colleges & set(m.colleges) for m in found)
+
+
+def _why_interests(major: str, boards: object = None) -> str:
+    """관심 분야를 비워 두면 보낼 공지가 거의 없는 학생에게 그 까닭을 말한다. boards는 따로 고른 게시판."""
+    if boards or _has_board(major):
+        return ""
+    if not major:
+        return "학과를 정하지 않아서 관심 분야로 공지를 찾아요."
+    return f"{major} 게시판은 아직 모으지 않아서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
 
 
 def _major_heard(answer: str) -> str:
@@ -398,6 +408,10 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
         return asking
     label = FIELDS[single] if single else "내 정보"
     note = _major_note(profile.get("major") or "") if single in (None, "major") else ""
+    if single == "major" and not profile.get("interests"):
+        # 학과만 바꾸면 관심 분야를 묻는 화면을 지나지 않는다.
+        if why := _why_interests(profile["major"], profile.get("boards")):
+            note, action = f"{why} 관심 분야를 골라 주세요.", ("관심 분야 고르기", "field:interests")
     if single == "interests" and any(t not in interests.TOPICS for t in profile["interests"] or [""]):
         note = _interest_note(profile["interests"])
     if note:
@@ -468,6 +482,9 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             ("설정 취소", "step:cancel"),
         )
     field, note = _current(draft), ""
+    # 전체 수정을 마치면 기존 게시판 구독은 사라진다.
+    boards = existing.get("boards") if "_field" in draft else None
+    major = _normalize_major(str(draft.get("major", existing.get("major")) or ""))[0]
     if action == "step:back" and "_field" not in draft:
         if field == "major":
             return show("첫 단계예요.")
@@ -480,6 +497,8 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
     if action == "step:keep" and "_field" not in draft:
         if not _has_profile_info(existing):
             return show("유지할 기존 값이 없어요. 직접 입력하거나 버튼을 골라 주세요.")
+        if field == "interests" and not existing.get(field) and (why := _why_interests(major)):
+            return show(f"{why} 관심 분야를 하나 이상 골라 주세요.")
         draft[field] = existing.get(field) or ([] if field == "interests" else "")
     else:
         if action.startswith("college:") and field == "major":
@@ -526,7 +545,10 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if field == "status" and not button:
             text = _said_status(text)
         if field in ("year", "status") and text not in CHOICES[field]:
-            hint = "학과를 고치려면 ‘◀ 이전’을 눌러 주세요." if "_field" not in draft and majors.parse(text) else ""
+            hint = ""
+            if "_field" not in draft and majors.parse(text):
+                press = "눌러" if field == "year" else "두 번 눌러"
+                hint = f"학과를 고치려면 ‘◀ 이전’을 {press} 주세요."
             return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요. {hint}".strip())
         if field == "interests":
             if not button and interests.unclear(text):
@@ -536,17 +558,8 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             if not button and interests.says_everything(text):
                 draft["_picked"] = terms
                 return show(EVERYTHING)
-            # 전체 수정을 마치면 기존 게시판 구독은 사라진다.
-            kept_boards = "_field" in draft and existing.get("boards")
-            major = _normalize_major(str(draft.get("major", existing.get("major")) or ""))[0]
-            linked = bool(kept_boards) or _has_board(major)
-            if not terms and not (interests.says_nothing(text) and linked):
-                why = ""
-                if not major:
-                    why = "학과를 정하지 않아서 관심 분야로 공지를 찾아요. "
-                elif not linked:
-                    why = f"{major} 게시판은 아직 모으지 않아서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요. "
-                return show(f"{why}관심 분야를 하나 이상 골라 주세요.")
+            if not terms and (why := _why_interests(major, boards)) or not (terms or interests.says_nothing(text)):
+                return show(f"{why} 관심 분야를 하나 이상 골라 주세요.".strip())
             if len(", ".join(terms)) > 180:
                 return show("관심 분야를 모두 합쳐 180자 안으로 적어 주세요.")
             draft[field] = terms

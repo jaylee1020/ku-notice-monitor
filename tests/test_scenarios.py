@@ -109,6 +109,7 @@ class School:
         self.broken: set[int] = set()
         self.error: type[Exception] = TimeoutError
         self.page_failures: dict[int, int] = {}
+        self.body_failures: dict[str, int] = {}
         self.calls: list[str] = []
 
     def write(self, board: int, title: str, body: str = "", days_ago: int = 0) -> None:

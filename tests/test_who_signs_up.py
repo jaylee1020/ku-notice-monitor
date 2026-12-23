@@ -123,6 +123,37 @@ def test_department_without_a_board_needs_an_interest(chat, major):
     assert "[5/5]" in chat.send("장학")
 
 
+def test_changing_only_the_department_also_asks_for_an_interest(chat):
+    for answer in ("컴공", "2학년", "재학", "없어요", "건너뛰기"):
+        chat.send(answer)
+    chat.send("field:major", button=True)
+    screen = chat.send("철학과")
+    assert "저장 완료" in screen and "보내드릴 공지가 거의 없어요" in screen
+    assert "관심 분야" in chat.tap("관심 분야 고르기")
+    assert "저장 완료" in chat.send("장학")
+    chat.send("field:major", button=True)
+    assert "거의 없어요" not in chat.send("사학과")
+
+
+def test_keeping_empty_interests_with_a_department_without_a_board(chat):
+    for answer in ("컴공", "2학년", "재학", "없어요", "건너뛰기"):
+        chat.send(answer)
+    chat.send("edit", button=True)
+    for answer in ("철학과", "2학년", "재학"):
+        chat.send(answer)
+    screen = chat.send("step:keep", button=True)
+    assert "[4/5]" in screen and "보내드릴 공지가 거의 없어요" in screen
+
+
+def test_the_way_back_to_the_department_from_each_step(chat):
+    chat.send("컴공")
+    assert "‘◀ 이전’을 눌러" in chat.send("경영 3학년")
+    chat.send("3학년")
+    assert "‘◀ 이전’을 두 번 눌러" in chat.send("경영학과")
+    chat.tap("◀ 이전")
+    assert "[1/5]" in chat.tap("◀ 이전")
+
+
 @pytest.mark.parametrize("major", ["컴공", "철학과, 경영", "첨단융합공학부", "공과대학자유전공학부"])
 def test_department_with_a_board_does_not(chat, major):
     chat.send(major)
@@ -205,6 +236,11 @@ def test_other_departments_in_the_year_answer_never_replace_the_major(chat, type
         ("경영 복수전공 전자과", "경영학과, 전기전자공학부"),
         ("복수전공은 경영이에요", "컴퓨터공학부, 경영학과"),
         ("컴공 복전 경영", "컴퓨터공학부, 경영학과"),
+        # 복수전공이라는 말을 뒤에 붙여도 주전공은 그대로다.
+        ("경영 복수전공", "컴퓨터공학부, 경영학과"),
+        ("경영 복전이요", "컴퓨터공학부, 경영학과"),
+        ("경영학과 부전공", "컴퓨터공학부, 경영학과"),
+        ("경영 복전, 통계 부전공", "컴퓨터공학부, 경영학과, 응용통계학과"),
     ],
 )
 def test_department_corrected_in_the_year_answer(chat, typed, major):

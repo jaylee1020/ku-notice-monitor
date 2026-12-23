@@ -52,6 +52,7 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         return ""
     after = after[: len(before) + (200 if old_cut else 2000)]
     spans: list[list[int]] = []
+    ranks: list[tuple[bool, bool]] = []
     added: list[str] = []
     removed: list[str] = []
     for op, a1, a2, b1, b2 in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
@@ -67,19 +68,28 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
             tail = re.search(r"\s", new[end:])
             end = end + tail.start() if tail else len(new)
             added.append(new[start:end])
+            # 바뀌지 않은 옆 말("301호"의 숫자)은 뜻이 큰지 볼 때 세지 않는다.
+            rank = (
+                not _WEIGHTY_RE.search(before[a1:a2] + "\n" + after[b1:b2]),
+                not _WEIGHTY_RE.search(re.sub(r"\d", "", new[start:end])),
+            )
             if spans and start - spans[-1][1] <= _NEAR and "\n" not in new[spans[-1][1] : start]:
                 # "3번 창구"가 "5번 창구로 변경"이 되면 "5번"과 "창구로 변경"을 떼지 않는다.
                 spans[-1][1] = max(end, spans[-1][1])
+                ranks[-1] = min(rank, ranks[-1])
             else:
                 spans.append([start, end])
+                ranks.append(rank)
     changed = " ".join(added + removed)
     if len(changed) <= _TRIVIAL_LEN and not _WEIGHTY_RE.search(changed):
         return ""
     if added:
         # 긴 말 하나만 보이면 다른 곳에서 바뀐 날짜나 번호를 놓친다. 뜻이 큰 말을 먼저 두 곳까지 적는다.
-        quotes = list(dict.fromkeys(clip(_in_context(new, start, end), 80) for start, end in spans))
-        shown = sorted(quotes, key=lambda q: (not _WEIGHTY_RE.search(q), -len(q)))[:2]
-        return "본문이 바뀌었어요: " + ", ".join(f"“{q}”" for q in quotes if q in shown)
+        best = sorted(zip(ranks, spans, strict=True), key=lambda pair: (pair[0], pair[1][0] - pair[1][1]))
+        quotes: list[str] = []
+        for start, end in sorted(span for _, span in best[:2]):
+            quotes.append(clip(_in_context(new, start, end), 80))
+        return "본문이 바뀌었어요: " + ", ".join(f"“{q}”" for q in dict.fromkeys(quotes))
     return f"본문에서 빠졌어요: “{clip(max(removed, key=len), 80)}”"
 
 

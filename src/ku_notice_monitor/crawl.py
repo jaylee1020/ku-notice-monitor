@@ -34,6 +34,8 @@ _BLOCK_PAGE = ("웹 공격 차단 페이지", "웹 방화벽에 의해 차단")
 _BLOCKS_BEFORE_REST = 3
 _BLOCK_REST_SEC = 1800
 _BLOCK_REST_MAX_SEC = 6 * 3600
+# Visits in a row that wait for unreadable notice pages before notices go out with what the list shows.
+_BODY_RETRIES = 2
 KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
@@ -230,6 +232,7 @@ class Reader:
         self.failures: dict[str, int] = {}
         self.page_failures: dict[int, int] = {}
         self.blocked: dict[str, int] = {}
+        self.body_failures: dict[str, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -257,7 +260,7 @@ class Reader:
         try:
             async with self.http.get(url, headers={"User-Agent": AGENT, **headers}, allow_redirects=False) as r:
                 if robots and 400 <= r.status < 500:
-                    self.failures[host] = 0
+                    self.failures[host] = self.blocked[host] = 0
                     return b"", "", ""
                 if r.status == 304 and not robots:
                     self.failures[host] = self.blocked[host] = 0
@@ -284,7 +287,9 @@ class Reader:
                     raise Blocked(f"학교 웹 방화벽이 봇을 막음 ({safe_host})")
                 self.failures[host] = self.blocked[host] = 0
                 return bytes(buf), r.headers.get("ETag", ""), r.headers.get("Last-Modified", "")
-        except (OSError, aiohttp.ClientError):
+        except (OSError, aiohttp.ClientError) as error:
+            if not isinstance(error, Blocked):
+                self.blocked[host] = 0  # An outage is not the firewall. The operator must look elsewhere.
             self.failures[host] = min(10, self.failures.get(host, 0) + 1)
             self.next[host] = max(self.next[host], time.monotonic() + 2 ** self.failures[host])
             raise
@@ -302,14 +307,24 @@ def _block_text(content: Tag) -> str:
 
 
 async def _enrich_body(reader: Reader, n: Notice) -> None:
+    """Read the whole text. Raise if it is better to come back for this notice at the next visit."""
     # RSS often cuts the text before the eligibility line.
     if n.body and not n.cut:
         return
+    board = n.key.partition(":")[0]
     try:
         detail, _, _ = await reader.fetch(n.url, {})
-    except (aiohttp.ClientError, OSError, ValueError, PermissionError, TimeoutError):
-        # One unavailable or blocked detail page must not starve the entire board.
+    except (PermissionError, ValueError):
+        return  # It will not be readable later either.
+    except (aiohttp.ClientError, OSError, TimeoutError):
+        # Without its text a notice has no deadline and no eligibility, and it is never read again.
+        # Notices are recorded oldest first, so stopping here loses none. A page that keeps failing must not
+        # hold the board back.
+        reader.body_failures[board] = reader.body_failures.get(board, 0) + 1
+        if reader.body_failures[board] <= _BODY_RETRIES:
+            raise
         return
+    reader.body_failures.pop(board, None)
     if not detail:
         return
     soup = BeautifulSoup(_decode(detail), "html.parser")

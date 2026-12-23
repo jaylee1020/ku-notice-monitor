@@ -163,9 +163,13 @@ def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
     ],
 )
 def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
-    reader = AsyncMock()
+    reader = AsyncMock(body_failures={})
     reader.fetch.side_effect = exc
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
+    if not isinstance(exc, (PermissionError, ValueError)):
+        for _ in range(2):  # 잠깐 안 열리는 글은 다음 방문 때 다시 읽는다.
+            with pytest.raises(type(exc)):
+                asyncio.run(crawl._enrich_body(reader, n))
     asyncio.run(crawl._enrich_body(reader, n))
     assert n.body == ""
 
@@ -359,3 +363,14 @@ def test_a_notice_about_the_firewall_is_not_a_block_page(clock):
     http = MagicMock()
     http.get.side_effect = [_resp(404), _resp(chunks=[page.encode()])]
     assert asyncio.run(crawl.Reader(http).fetch("https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do", {}))[0]
+
+
+def test_an_outage_after_a_block_is_not_blamed_on_the_firewall(clock):
+    http = MagicMock()
+    http.get.side_effect = [_resp(404), BLOCKED, _resp(503, headers={"Retry-After": "3600"})]
+    reader = crawl.Reader(http)
+    url = "https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do"
+    for expected in (crawl.Blocked, OSError, TimeoutError):
+        with pytest.raises(expected) as raised:
+            asyncio.run(reader.fetch(url, {}))
+        assert isinstance(raised.value, crawl.Blocked) == (expected is crawl.Blocked)
