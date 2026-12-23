@@ -10,11 +10,13 @@ BY_GRADE = "학년마다 달라요. 원문에서 확인해 주세요."
 
 _TIME = r"(?:(?:오전|오후|낮|밤)?\s*\d{1,2}\s*(?::\s*\d{2}(?!\d)|시(?:\s*\d{1,2}\s*분)?)|자정|정오)"
 
+_YEAR = r"(?:19|20)\d\d|(?<=['‘’])\d\d|1[3-9]|[2-9]\d"
+
 
 def _date(k: int) -> str:
     return (
-        # 연도는 20 이상만. "11. 6. 18:00"은 2011년이 아니라 11월 6일 18시다.
-        rf"(?<![\d.:])(?:['‘’]?(?:20)?(?P<y{k}>[2-9]\d)\s*(?:[./-]|년)\s*)?(?P<m{k}>1[0-2]|0?[1-9])\s*(?:[./-]|월)\s*"
+        # 두 자리 연도는 달과 헷갈리지 않는 13 이상만. "11. 6. 18:00"은 2011년이 아니라 11월 6일 18시다.
+        rf"(?<![\d.:])(?:['‘’]?(?P<y{k}>{_YEAR})\s*(?:[./-]|년)\s*)?(?P<m{k}>1[0-2]|0?[1-9])\s*(?:[./-]|월)\s*"
         rf"(?P<d{k}>3[01]|[12]\d|0?[1-9])(?!\d)(?:\s*일)?\s*\.?\s*"
         # 학과는 "12/24 목 16:59", "12. 24.목"처럼 괄호 없이도 적는다.
         rf"(?:\(\s*[월화수목금토일](?:요일)?\s*\)|[월화수목금토일](?:요일)?(?![가-힣])\.?)?"
@@ -52,7 +54,7 @@ class _Found:
 
 def _year(raw: str | None, month: int, base: date) -> int:
     if raw:
-        return 2000 + int(raw)
+        return int(raw) if len(raw) == 4 else 2000 + int(raw)
     # 12월 공지의 "1. 15."는 다음 해다.
     return base.year + 1 if month < base.month - 6 else base.year
 
@@ -132,23 +134,32 @@ def find_deadline(title: str, body: str, published: str) -> str:
     return _show(last, base) if last else ""
 
 
-_SHOWN_RE = re.compile(r"^(?:(\d{4})년 )?(\d{1,2})월 (\d{1,2})일\([월화수목금토일]\)\s*(.*)$")
-
-
 def tidy(raw: str, published: str) -> str:
-    """다른 데서 읽은 마감 문구("2027. 1. 5.(화) 18:00까지")를 같은 모양으로 적는다. 날짜가 없으면 빈 글자."""
-    return find_deadline("", f"마감: {raw}", published) if raw else ""
+    """다른 데서 읽은 마감 문구를 같은 모양으로 적는다. 날짜가 없거나 마감이 여럿이면 빈 글자."""
+    try:
+        base = date.fromisoformat(published[:10])
+    except ValueError:
+        return ""
+    dates = list(_dates(raw, base))
+    # "12. 28.부터 1. 5.까지"의 앞 날짜는 마감이 아니다.
+    last = [d for d in dates if d.until] or [d for d in dates if d.spanned] or dates
+    return _show(last[0], base) if len({d.day for d in last}) == 1 else ""
 
 
-def _shown(deadline: str, published: str) -> tuple[date, str] | None:
-    m = _SHOWN_RE.match(deadline)
+_SHOWN_RE = re.compile(rf"(?:(\d{{4}})년 )?(\d{{1,2}})월 (\d{{1,2}})일\(([{WEEKDAYS}])\)\s*({_TIME})?")
+
+
+def _shown(deadline: str | None, published: str) -> tuple[date, str] | None:
+    """저장된 마감의 날짜와 시각. 예전 판이 원문 그대로 저장한 것도 읽는다."""
+    m = _SHOWN_RE.fullmatch(deadline or "") or _SHOWN_RE.fullmatch(tidy(deadline or "", published))
     if not m:
         return None
     try:
         year = int(m[1]) if m[1] else date.fromisoformat(published[:10]).year
-        return date(year, int(m[2]), int(m[3])), m[4]
+        day = date(year, int(m[2]), int(m[3]))
     except ValueError:
         return None
+    return day, m[5] or ""
 
 
 def days_left(deadline: str, published: str, today: date) -> int | None:
@@ -168,12 +179,10 @@ def _minutes(time: str) -> int | None:
     return hour * 60 + int(m[2] or 0)
 
 
-def conflict(a: tuple[str, str], b: tuple[str, str]) -> bool:
+def conflict(a: tuple[str | None, str], b: tuple[str | None, str]) -> bool:
     """두 글의 (마감, 게시일)이 서로 다른 마감을 말하는가. 한쪽이 마감이나 시각을 적지 않았으면 다르다고 할 수 없다."""
-    first, second = (_shown(tidy(text, day) if not _SHOWN_RE.match(text) else text, day) for text, day in (a, b))
+    first, second = _shown(*a), _shown(*b)
     if not first or not second:
         return False
-    if first[0] != second[0]:
-        return True
-    times = {_minutes(t) for _, t in (first, second)} - {None}
-    return len(times) > 1
+    times = {_minutes(time) for _, time in (first, second)} - {None}
+    return first[0] != second[0] or len(times) > 1

@@ -9,6 +9,7 @@ import pytest
 from test_gap_and_reposts import LONG, send
 from test_scenarios import Phone
 
+from ku_notice_monitor import crawl
 from ku_notice_monitor.deadline import find_deadline
 from ku_notice_monitor.onboarding import _normalize_major
 from ku_notice_monitor.ops import health_check, write_heartbeat
@@ -160,3 +161,149 @@ def test_health_reports_half_of_the_boards(tmp_path):
     assert not health_check(path, heartbeat_path=beat)["ok"]
     write_heartbeat(beat, {"status": "starting", "boards_ok": 0, "boards_failed": 0, "ts": time.time()})
     assert health_check(path, heartbeat_path=beat)["ok"]
+
+
+# 위의 실수를 고친 코드를 다시 검토해 찾은 것.
+
+
+def gemini(monkeypatch, db, body: str, deadline: str) -> str:
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    data = {"candidates": [{"content": {"parts": [{"text": json.dumps({"deadline": deadline})}]}}]}
+    http = MagicMock()
+    http.post.return_value.__aenter__ = AsyncMock(
+        return_value=MagicMock(status=200, json=AsyncMock(return_value=data))
+    )
+    http.post.return_value.__aexit__ = AsyncMock(return_value=False)
+    n = Notice("235:1", "장학생 모집", "장학공지", "2026-12-15", "", body)
+    return asyncio.run(analyze(db, http, n)).deadline
+
+
+def test_a_migrated_row_without_a_deadline_does_not_stop_the_board(phone):
+    """이관은 글 번호만 넣는다. 첫 수집이 제목을 채워도 마감은 비어 있다."""
+    title = "2027학년도 동문 장학생 모집 안내"
+    with phone.db:
+        phone.db.execute(
+            "insert into posts(key,title,published,body) values('407:1',?,'2026-12-14',?)", (title, LONG)
+        )
+    assert send(phone.db, "235:1", title, LONG) == 1
+
+
+@pytest.mark.parametrize(
+    "said,shown",
+    [
+        ("2026. 12. 28. 10:00부터 2027. 1. 5. 17:00까지", "2027년 1월 5일(화) 17:00"),
+        ("2026. 12. 28. ~ 2027. 1. 5.", "2027년 1월 5일(화)"),
+        ("1차 12. 31.까지, 2차 2027. 1. 15.까지", "1차 12. 31.까지, 2차 2027. 1. 15.까지"),
+        ("예산 소진 시까지", "예산 소진 시까지"),
+        ("1월 5일(화)", "2027년 1월 5일(화)"),
+    ],
+)
+def test_gemini_deadline_keeps_its_meaning(db, monkeypatch, said, shown):
+    body = f"신청은 {said} 받습니다. 그리고 12월 31일까지 결과를 확인하세요."
+    assert gemini(monkeypatch, db, body, said) == shown
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "지원자격: 2007. 12. 31.까지 출생한 자",
+        "2019년 12월 31일까지 졸업한 자",
+        "1999. 12. 31.까지 출생한 자",
+        "’18. 12. 31.까지 입학한 자",
+    ],
+)
+def test_an_old_year_is_not_this_year(body):
+    assert find_deadline("장학생 모집", body, "2026-12-15") == ""
+
+
+def test_a_different_correction_is_sent_even_after_another_one(phone):
+    title = "2027학년도 동문 장학생 모집 안내"
+    first, second = LONG + " 추천서 1부를 더 내야 합니다.", LONG + " 추천서를 내야 하며 4학년은 신청할 수 없습니다."
+    assert send(phone.db, "407:1", title, LONG, board="전기전자공학부") == 1
+    assert send(phone.db, "407:1#rev:a", f"[수정] {title}", first, board="전기전자공학부") == 1
+    assert send(phone.db, "235:9", title, LONG) == 0
+    assert send(phone.db, "235:9#rev:b", f"[수정] {title}", second) == 1
+
+
+@pytest.mark.parametrize("mark", ["[모집 취소]", "[마감 연장]"])
+@pytest.mark.parametrize("body", [LONG, ""])
+def test_news_in_the_title_alone_reaches_everyone(phone, mark, body):
+    title = "2027학년도 동문 장학생 모집 안내"
+    assert send(phone.db, "407:1", title, body, board="전기전자공학부") == 1
+    assert send(phone.db, "235:9", title, body) == 0
+    assert send(phone.db, "235:9#rev:a", f"[수정] {mark} {title}", body) == 1
+    # 학과가 취소·연장 소식을 새 글로 올릴 때도 같다.
+    assert send(phone.db, "775:3", f"{mark} {title}", body, board="컴퓨터공학부") == 0
+
+
+def test_a_college_board_copy_is_sent_once(db):
+    """사범대학 게시판은 여러 학과가 함께 쓰는 공통 게시판이다."""
+    student = Phone(db)
+    student.join("교육공학과", "2학년", "재학", "장학")
+    title = "2027학년도 사범대학 장학생 모집 안내"
+    assert send(db, "495:1", title, board="사범대학") == 1
+    assert send(db, "4092:1", title, board="교육공학과") == 0
+
+
+def test_whether_a_text_was_cut_is_remembered():
+    complete, cut = "대상: 재학생. " + "가나다라 " * 53, "대상: 재학생. " + "가나다라 " * 48
+    assert 270 <= len(complete) <= 310 and len(cut) < 270
+    cancelled = complete + "\n※ 모집이 취소되었습니다."
+    assert "취소" in what_changed("안내", complete, "안내", cancelled, "2026-12-15", old_cut=False)
+    full = cut + "마감과 문의처를 적은 뒤쪽 글 " * 9
+    assert what_changed("안내", cut, "안내", full, "2026-12-15", old_cut=True) == ""
+
+
+def test_an_existing_database_gains_the_column_without_losing_anything(tmp_path):
+    path = str(tmp_path / "ku.sqlite3")
+    old = connect(path)
+    student = Phone(old)
+    student.join("컴퓨터공학부", "2학년", "재학", "장학")
+    assert send(old, "235:1", "재단 장학생 모집", LONG) == 1
+    student.receive()
+    with old:
+        old.execute("alter table posts drop column cut")
+    count = """select (select count(*) from people), (select count(*) from mail where sent is not null),
+               count(*) from posts"""
+    before = tuple(old.execute(count).fetchone())
+    old.close()
+    db = connect(path)
+    assert tuple(db.execute(count).fetchone()) == before == (1, 1, 1)
+    assert db.execute("select cut from posts").fetchone()[0] is None
+    # 이미 보낸 공지는 다시 보내지 않고, 옛 글과의 비교도 그대로 된다.
+    assert send(db, "235:1", "재단 장학생 모집", LONG) == 0
+    assert send(db, "407:1", "재단 장학생 모집", LONG, board="전기전자공학부") == 0
+    db.close()
+
+
+def test_the_full_text_is_read_even_when_tags_made_the_rss_text_short(db):
+    """RSS는 태그까지 세어 300자에서 자른다. 태그를 지우면 짧아져서 온전한 글처럼 보인다."""
+    raw = "<p><b>장학생 모집</b></p>" * 20
+    feed = f"""<rss><channel><item><title>장학생 모집</title><pubDate>2026-12-15 10:00:00</pubDate>
+<link>https://www.konkuk.ac.kr/bbs/konkuk/235/1/artclView.do</link><description><![CDATA[{raw[:300]}]]></description>
+</item></channel></rss>"""
+    board = {"id": 235, "name": "장학공지", "parser": "k2web_rss", "college": "대학 공통",
+             "rss_url": "https://www.konkuk.ac.kr/bbs/konkuk/235/rssList.do"}
+    [n] = crawl.parse(board, feed.encode())
+    assert len(n.body) < 200 and n.cut
+    page = b'<div class="artclView">' + ("장학생 모집\n" * 40 + "지원대상: 휴학생").encode() + b"</div>"
+    asyncio.run(crawl._enrich_body(MagicMock(fetch=AsyncMock(return_value=(page, "", ""))), n))
+    assert "휴학생" in n.body and not n.cut
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        "4학년 2학기 재학생, 졸업예정자 제외",
+        "졸업예정자, 4학년 2학기 재학생 제외",
+        "3학년 2학기 ~ 4학년 2학기 재학생 제외",
+        "4학년 1학기, 2학기 재학생 제외",
+        "4학년 2학기 재학생은 신청 불가",
+    ],
+)
+def test_excluding_a_semester_in_a_list_keeps_everyone_else(limit):
+    n = Notice("235:1", "장학생 모집", "장학공지", "2026-12-15", "", f"지원대상: 재학생 ({limit})")
+    person = dict(major="", college="", year="2학년", status="재학", interests=["장학"], bio="")
+    assert match(person, n, Facts(""))
+    graduate = {**person, "year": "4학년", "status": "졸업예정"}
+    assert bool(match(graduate, n, Facts(""))) == ("졸업예정자" not in limit)
