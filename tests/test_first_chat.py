@@ -13,6 +13,7 @@ import pytest
 from ku_notice_monitor import __main__ as runtime
 from ku_notice_monitor import majors
 from ku_notice_monitor.dialog import COMMANDS, handle
+from ku_notice_monitor.grade import school_year
 from ku_notice_monitor.messages import BOT_ABOUT, BOT_DESCRIPTION
 from ku_notice_monitor.select import Facts, Notice, publish
 from ku_notice_monitor.store import KST, connect
@@ -72,7 +73,8 @@ def test_first_contact_through_first_real_notification(chat):
     assert "안녕하세요" in chat.send("/start@ku_notice_bot campus")
     first = chat.tap("알림 예시 보기")
     assert "실제 공지가 아니에요" in first
-    assert (datetime.now(KST).date() + timedelta(days=5)).strftime("%m월 %d일") in first
+    due = datetime.now(KST).date() + timedelta(days=5)
+    assert f"{due.month}월 {due.day}일" in first
     assert not any(cb.startswith(("up:", "down:")) for cb in chat.buttons().values())
     assert chat.row()["profile"] is None
     assert "Gemini" in chat.tap("시작 화면으로")
@@ -189,7 +191,8 @@ def test_edit_one_field_preserves_legacy_board_scope_and_paused_settings(chat):
     chat.tap("한 항목 수정")
     chat.tap("학년")
     assert "일시정지" in chat.tap("3학년")
-    assert json.loads(chat.row()["profile"]) == dict(initial, year="3학년")
+    edited = dict(initial, year="3학년", year_of=school_year(datetime.now(KST).date()))
+    assert json.loads(chat.row()["profile"]) == edited
     assert (chat.row()["start"], chat.row()["end"], chat.row()["mode"]) == (23, 7, "weekly")
     chat.tap("내 정보 수정")
     chat.tap("한 항목 수정")
@@ -197,7 +200,7 @@ def test_edit_one_field_preserves_legacy_board_scope_and_paused_settings(chat):
     chat.tap("✓ 장학")
     chat.tap("인턴")
     chat.tap("2개 선택 완료")
-    assert json.loads(chat.row()["profile"]) == dict(initial, year="3학년", interests=["교내연구", "인턴"])
+    assert json.loads(chat.row()["profile"]) == dict(edited, interests=["교내연구", "인턴"])
     chat.tap("내 정보 수정")
     chat.tap("한 항목 수정")
     chat.tap("한 줄 소개")

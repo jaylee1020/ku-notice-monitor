@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import certifi
 
+from . import grade
 from .brief import clip
 from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cursor_stale, touch_crawl_cursor
 from .crawl import Reader, catalog, collect
@@ -422,6 +423,9 @@ async def run(db: sqlite3.Connection) -> None:
                             )
                     # Also recover any reserved rows left by an interrupted run.
                     try:
+                        asked = grade.ask(db)
+                        if asked:
+                            logger.info("새 학년 확인 요청", extra={"users": asked})
                         summarized = catchup.flush(db)
                         if summarized:
                             logger.info("놓친 공지 요약 생성", extra={"users": summarized})

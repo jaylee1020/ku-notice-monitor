@@ -17,13 +17,14 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT / "src"))
 
+from ku_notice_monitor import majors  # noqa: E402
 from ku_notice_monitor.__main__ import drain  # noqa: E402
 from ku_notice_monitor.crawl import catalog  # noqa: E402
 from ku_notice_monitor.dialog import handle  # noqa: E402
@@ -147,6 +148,12 @@ def score_deadline() -> tuple[int, int, list[str]]:
 
 
 def score_majors() -> tuple[int, int, list[str]]:
+    # 정답은 2026년 12월의 학과 이름으로 정했다. 2027년 3월에 이름이 바뀐 뒤에도 같은 자료로 잰다.
+    with patch.object(majors, "RENAME_DAY", date.max):
+        return _score_majors()
+
+
+def _score_majors() -> tuple[int, int, list[str]]:
     boards = {b["id"]: b for b in catalog()}
     good, errors = 0, []
     rows = load("majors.json")["majors"]

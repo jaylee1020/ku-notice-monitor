@@ -5,8 +5,9 @@ import re
 import sqlite3
 from datetime import datetime
 
-from . import majors
+from . import grade, majors
 from .crawl import catalog
+from .grade import school_year
 from .messages import delivery_status, reply, welcome
 from .store import KST
 
@@ -246,6 +247,11 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
         profile = {key: draft[key] for key in FIELDS}
         if _get_excludes(existing):
             profile["excludes"] = _get_excludes(existing)
+    if not single or single == "year":
+        profile["year_of"] = draft.get("_year_of") or school_year(datetime.now(KST).date())
+        if not single and has_subscription(existing) and grade.told(existing) > profile["year_of"]:
+            # 수정을 멈춘 사이 새 학년을 확인했다. 그 답이 더 새것이다.
+            profile["year"], profile["year_of"] = existing.get("year") or "", existing["year_of"]
     if not single or single == "major":
         profile["major"], profile["college"] = _normalize_major(profile["major"])
         if not single or profile["major"] != existing.get("major"):
@@ -263,6 +269,9 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
     else:
         message = "알림을 다시 받으려면 시작 버튼을 눌러 주세요."
         action = ("시작", "/start")
+    if single == "status" and (asking := grade.question(profile, datetime.now(KST).date(), "✅ 학적 저장 완료\n\n")):
+        # 새 학년을 묻는 메시지에서 학적부터 바꿨다. 학년 버튼이 사라지지 않게 다시 묻는다.
+        return asking
     label = FIELDS[single] if single else "내 정보"
     note = _major_note(profile.get("major") or "") if single in (None, "major") else ""
     if note:
@@ -393,6 +402,8 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             skip = {"major": "미정", "year": "해당 없음", "bio": "건너뛰기"}
             draft[field] = "" if text == skip.get(field) else text
     draft.pop("_picked", None)
+    if field == "year":
+        draft["_year_of"] = school_year(datetime.now(KST).date())
     if "_field" in draft or field == "bio":
         return _finish(db, user, draft, existing)
     return show(_major_note(_normalize_major(draft["major"])[0]) if field == "major" else "")
