@@ -7,6 +7,7 @@ from datetime import datetime
 
 from . import majors
 from .crawl import catalog
+from .grade import school_year
 from .messages import delivery_status, reply, welcome
 from .store import KST
 
@@ -246,6 +247,8 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
         profile = {key: draft[key] for key in FIELDS}
         if _get_excludes(existing):
             profile["excludes"] = _get_excludes(existing)
+    if not single or single == "year":
+        profile["year_of"] = school_year(datetime.now(KST).date())
     if not single or single == "major":
         profile["major"], profile["college"] = _normalize_major(profile["major"])
         if not single or profile["major"] != existing.get("major"):

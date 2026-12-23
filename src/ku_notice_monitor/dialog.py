@@ -4,6 +4,7 @@ import sqlite3
 import time
 from datetime import datetime
 
+from . import grade
 from .crawl import catalog
 from .messages import WEEKDAYS, format_delivery, notification_check, notification_sample, preview, reply, welcome
 from .messages import card as card
@@ -642,6 +643,8 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
             ("취소", "exclude:menu"),
             ("처음 화면", "/start"),
         )
+    if button and re.fullmatch(r"grade:(up|keep|left):20\d\d", text):
+        return grade.answer(db, uid, profile, text) if registered else welcome()
     if button and text == "personal":
         return personal_recent(db, profile, catalog(), datetime.now(KST).date()) if registered else welcome()
     if button and text == "recent":

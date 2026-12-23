@@ -10,7 +10,7 @@ import json
 import re
 import sqlite3
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -293,6 +293,20 @@ class TestDelivery:
         assert len(messages) <= 5 and all(len(m) <= 4096 for m in messages)
 
 
+    def test_a_student_who_moved_up_a_year_misses_nothing(self, phone, school):
+        """1학년으로 가입한 학생은 다음 3월에 2학년이다. 아직 고치지 않았어도 2학년 공지를 받는다."""
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        school.write(235, "이전 공지")
+        school.visit(phone.db, 235)
+        march = date(TODAY.year + (TODAY.month > 2), 3, 5)
+        for year in (1, 2, 3):
+            body = f"지원대상: {year}학년 재학생"
+            school.write(235, f"새봄 {year}학년 장학생 모집", body, days_ago=(TODAY - march).days)
+        school.visit(phone.db, 235)
+        got = " ".join(phone.receive())
+        assert "1학년 장학생" in got and "2학년 장학생" in got and "3학년 장학생" not in got
+
+
 class TestReadability:
     """메시지 가독성"""
 
@@ -408,6 +422,23 @@ class TestSettings:
         assert phone.db.execute("select count(*) from people").fetchone()[0] == 1, "확인 없이 지워졌어요"
         phone.tap("삭제")
         assert phone.db.execute("select count(*) from people").fetchone()[0] == 0
+
+
+    def test_a_new_school_year_is_confirmed_once_with_one_tap(self, phone):
+        from ku_notice_monitor import grade
+
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        march = datetime(TODAY.year + (TODAY.month > 2), 3, 2, 12, tzinfo=KST).timestamp()
+        assert grade.ask(phone.db, march - 86400 * 3) == 0
+        assert grade.ask(phone.db, march) == 1
+        assert grade.ask(phone.db, march + 3600) == 0
+        [question] = phone.receive()
+        assert "몇 학년이세요?" in question
+        phone.screen = phone.inbox[-1]
+        phone.tap("2학년이 됐어요")
+        assert "2학년으로" in phone.text
+        assert "2학년 · 재학" in phone.say("/profile")
+        assert grade.ask(phone.db, march + 86400) == 0
 
 
 class TestRecovery:

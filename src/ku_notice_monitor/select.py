@@ -18,6 +18,7 @@ import aiohttp
 from . import majors
 from .brief import brief
 from .deadline import conflict, find_deadline, tidy
+from .grade import possible
 from .revise import STORED_LEN, what_changed
 from .store import KST, next_digest_due
 
@@ -1043,6 +1044,11 @@ def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
 
 
 def match(p: dict, n: Notice, f: Facts) -> str:
+    """보낼 이유. 빈 글자면 보내지 않는다. 새 학년을 아직 확인하지 못했으면 두 학년 가운데 하나만 맞아도 보낸다."""
+    return next((reason for each in possible(p, n.published) if (reason := _match(each, n, f))), "")
+
+
+def _match(p: dict, n: Notice, f: Facts) -> str:
     ok, matched_major, allowed_years, allowed_states, year_num, status, haystack = _check_eligibility(p, n, f)
     if not ok:
         return ""
@@ -1065,9 +1071,10 @@ def candidate(p: dict, n: Notice, f: Facts) -> bool:
     """AI에게 물어볼 만한 사람인지 넓게 고른다. 로컬 규칙으로 보낼 공지는 반드시 포함한다."""
     if match(p, n, f):
         return True
-    ok, *_rest, haystack = _check_eligibility(p, n, f)
-    if not ok:
+    checked = [_check_eligibility(each, n, f) for each in possible(p, n.published)]
+    if not any(ok for ok, *_rest in checked):
         return False
+    haystack = checked[0][-1] or notice_haystack(n, f.topic)
     interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
     if any(has_term(haystack, term) for term in interests):
         return True

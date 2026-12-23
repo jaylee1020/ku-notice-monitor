@@ -313,6 +313,7 @@ def _rss(*items):
 
 
 def test_no_gemini_call_without_an_active_subscriber(db, monkeypatch):
+    tomorrow = datetime.now(KST).date() + timedelta(days=1)
     monkeypatch.setenv("GEMINI_API_KEY", "dummy")
     board = BOARDS[234]
     _add(db)
@@ -321,11 +322,11 @@ def test_no_gemini_call_without_an_active_subscriber(db, monkeypatch):
         db.execute("insert into cache values(?,'','')", (crawl.listing(board),))
     reader = AsyncMock()
     reader.http = MagicMock()
-    reader.fetch.return_value = (_rss((1, "장학 안내", "마감: 12월 30일")), "", "")
+    reader.fetch.return_value = (_rss((1, "장학 안내", f"마감: {tomorrow.month}월 {tomorrow.day}일")), "", "")
     asyncio.run(crawl.collect(db, reader, board))
     reader.http.post.assert_not_called()
     assert db.execute("select count(*) from reservations").fetchone()[0] == 0
-    assert "12월 30일" in db.execute("select deadline from posts").fetchone()[0]
+    assert f"{tomorrow.month}월 {tomorrow.day}일" in db.execute("select deadline from posts").fetchone()[0]
 
 
 # --- Exclusions and queued mail --------------------------------------------------------------
