@@ -71,31 +71,47 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
+_YEAR_RE = re.compile(r"\s*([1-6])\s*(?:요|이요)?[.!\s]*|[^\d\n]{0,8}(?<!\d)([1-6])\s*학년(?!\s*\d)[^\d\n]{0,8}")
+_NEWCOMER_RE = re.compile(
+    r"(?:저는|저|이제|지금)?\s*(?:신입생|새내기)(?:이에요|이예요|예요|에요|입니다|이요|요)?[.!\s]*"
+)
+
+
 def _said_year(text: str) -> str:
-    """"3", "3학년이에요", "신입생"."""
-    if re.search("신입생|새내기", text):
+    """"3", "3학년이에요", "신입생". "내년에 3학년"처럼 지금이 아닌 학년은 짐작하지 않고 고르게 한다."""
+    if _NEWCOMER_RE.fullmatch(text):
         return "1학년"
-    found = re.findall(r"(?<!\d)([1-6])(?!\d)\s*(?:학년)?", text)
-    return f"{found[0]}학년" if len(found) == 1 and "학기" not in text else text
+    found = _YEAR_RE.fullmatch(text)
+    if not found or re.search(r"아니|말고|내년|다음|예정|되|돼|올라|지나|끝|마치|마쳤", text):
+        return text
+    return f"{found[1] or found[2]}학년"
 
 
-# 앞에서부터 처음 맞는 것. "군휴학"은 휴학보다, "졸업 예정"은 졸업보다 먼저 본다.
+# 앞에서부터 찾아 지운다. "군휴학"은 휴학보다, "졸업 예정"은 졸업보다 먼저 본다.
 _STATUSES = (
-    ("군휴학", r"군|입대"),
-    ("졸업예정", r"졸업(?:을)?(?:예정|유예|준비|앞)|졸예|수료"),
+    ("군휴학", r"군휴학|군복무(?:중|하)|복무중|군대(?:에|를)?(?:갔|왔|가있|있)|입대했|군인|현역|공익"),
+    ("졸업예정", r"졸업을?(?:예정|유예|준비|앞두)|졸예|수료"),
     ("휴학", r"휴학"),
     ("졸업", r"졸업"),
-    ("재학", r"재학|다니|다녀"),
+    ("재학", r"재학|다니고|다녀요|다닙니다|다녀"),
     ("기타", r"기타"),
+)
+_UNSURE_STATUS_RE = re.compile(
+    r"복학|전역|제대|군필|미필|마치|마쳤|끝|학군단|rotc|다녀왔|아니|말고|(?:안|못)[했갔간가하할다]|멀었|하려|"
+    r"(?:휴학|입대)(?:예정|할)",
+    re.IGNORECASE,
 )
 
 
 def _said_status(text: str) -> str:
-    """"재학 중이에요", "군대 갔어요". 둘 이상 말하거나 예정이라면 짐작하지 않고 고르게 한다."""
-    said = text.replace(" ", "")
-    if re.search(r"복학|전역|제대|다녀왔|휴학(?:할|예정|하려)|아니|말고|(?:안|못)[다휴졸]", said):
-        return text
-    return next((status for status, pattern in _STATUSES if re.search(pattern, said)), text)
+    """"재학 중이에요", "군대 갔어요". 둘 이상이거나 지난 일, 앞으로의 일이면 짐작하지 않고 고르게 한다."""
+    said = re.sub(r"\s", "", text)
+    found = []
+    for status, pattern in _STATUSES:
+        if re.search(pattern, said):
+            found.append(status)
+            said = re.sub(pattern, "", said)
+    return found[0] if len(found) == 1 and not _UNSURE_STATUS_RE.search(re.sub(r"\s", "", text)) else text
 
 
 _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")

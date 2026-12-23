@@ -18,7 +18,7 @@ from .onboarding import (
 from .onboarding import _normalize_major as _normalize_major
 from .search import (
     SearchQuery,
-    forgive,
+    find,
     help_message,
     parse_query,
     personal_recent,
@@ -312,14 +312,10 @@ def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, 
     if query is None:
         _save_search_state(db, uid, state)
         return help_message(sid), False
-    rows, total, page = run_search(db, query, page=0)
-    dropped: list[str] = []
-    if not total and query.keywords:
-        query, dropped = forgive(db, query, catalog())
-        rows, total, page = run_search(db, query, page=0)
+    query, rows, total, page, dropped = find(db, query, catalog())
     state["last"] = query.to_dict()
     _save_search_state(db, uid, state)
-    return render_results(query, rows, total, page, dropped), total > 0 or query.period != "all"
+    return render_results(query, rows, total, page, dropped), total > 0 or query.period != "all" or query.closing >= 0
 
 
 def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> dict:
@@ -334,11 +330,12 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
     today = datetime.now(KST).date()
 
     if action == "q" and len(parts) == 4:
-        resolved = resolve_period(parts[3], today)
+        resolved = resolve_period("all" if parts[3] == "due" else parts[3], today)
         if resolved is None:
             return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
         pcode, plabel, since, until = resolved
         query = SearchQuery(sid=sid, keywords=[], period=pcode, period_label=plabel, since=since, until=until)
+        query.closing = 7 if parts[3] == "due" else -1
         state["last"] = query.to_dict()
         _save_search_state(db, uid, state)
         rows, total, page = run_search(db, query, page=0)
@@ -359,6 +356,9 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
     elif action == "b" and len(parts) == 4 and parts[3] == "all":
         saved.boards = None
         saved.board_label = None
+        if saved.department:
+            saved.keywords.insert(0, saved.department)
+            saved.department = ""
     else:
         return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
 

@@ -1,6 +1,7 @@
 """명령어를 모르는 학생이 평소 말로 부탁할 때."""
 
 import json
+import re
 from datetime import datetime, timedelta
 
 import pytest
@@ -39,6 +40,7 @@ def chat():
         ("알림 꺼줘", "일시정지"),
         ("알림 끄고 싶어요", "일시정지"),
         ("그만 받을래요", "일시정지"),
+        ("알림 다시 켜줘", "일시정지"),
         ("알림이 너무 많아요", "일시정지"),
         ("해지할래요", "구독 해지"),
         ("탈퇴", "구독 해지"),
@@ -67,7 +69,22 @@ def test_requests_open_the_matching_screen(chat, said, expected):
 
 @pytest.mark.parametrize(
     "words",
-    ["수강신청 취소", "학과 변경", "휴학", "졸업", "메뉴얼", "시작하는 창업", "해지 신청", "정보처리기사", "설정 특강"],
+    [
+        "수강신청 취소",
+        "학과 변경",
+        "휴학",
+        "졸업",
+        "메뉴얼",
+        "시작하는 창업",
+        "해지 신청",
+        "정보처리기사",
+        "설정 특강",
+        "안녕하세요 국가장학금 언제까지인가요",
+        "휴학했는데 장학금 받을 수 있나요",
+        "공지 있나요 장학금",
+        "감사위원 모집",
+        "쉬는 날",
+    ],
 )
 def test_words_that_look_for_notices_are_still_searched(words):
     assert command(words, writing=False) == ""
@@ -90,6 +107,64 @@ def test_department_names_search_that_department_board(chat):
     assert "재입학 시행" in screen and "수강신청" not in screen
     # 그 학과 게시판에 없으면 학과를 빼고 찾는다.
     assert "장학생 선발" in chat.send("컴공 장학")
+
+
+def test_widening_the_period_keeps_what_the_student_asked_for(chat):
+    # 기간에만 없는 말은 버리지 않는다.
+    add(chat.db, "235:3", "기숙사 신청", "장학공지", 1)
+    screen = chat.send("이번 주 재입학 신청")
+    assert "기숙사" not in screen and "재입학" in screen
+    assert "기간:" not in screen and "캡스톤디자인" in _widen(chat, "이번 주 컴공 공지")
+    chat.send("이번 주 경영학과 공지")
+    # 모든 게시판으로 넓히면 학과 이름으로 찾는다. 아무 공지나 보여 주지 않는다.
+    everywhere = chat.tap("모든 게시판으로 검색")
+    assert "경영학과" in everywhere and "캡스톤" not in everywhere
+
+
+def _widen(chat: Chat, words: str) -> str:
+    assert "조건에 맞는 저장된 공지가 없어요" in chat.send(words)
+    return chat.tap("전체 기간으로 검색")
+
+
+def test_explicit_filters_are_not_overridden(chat):
+    assert "지난달" in chat.send("/search 게시판:장학공지")
+    assert "수강신청 취소" in chat.send("/search 기간:전체")
+    assert "지난달" in chat.send("/search 기간:전체 최근 장학")
+
+
+def test_closing_soon_uses_the_deadline_not_the_posting_day(chat):
+    def closing(key: str, title: str, days: int) -> None:
+        day = TODAY + timedelta(days=days)
+        shown = f"{day.year}년 {day.month}월 {day.day}일({'월화수목금토일'[day.weekday()]})"
+        notice = Notice(
+            key, title, "장학공지", (TODAY - timedelta(days=14)).isoformat(), "https://www.konkuk.ac.kr/1", ""
+        )
+        publish(chat.db, notice, Facts("요약", shown), baseline=True)
+
+    closing("235:11", "닷새 뒤 장학", 5)
+    closing("235:12", "오늘까지 장학", 0)
+    closing("235:13", "어제까지 장학", -1)
+    closing("235:14", "다음 달 장학", 25)
+    assert re.findall(r"\d\. (\S+ ?\S*) 장학", chat.send("오늘 마감 장학")) == ["오늘까지"]
+    soon = ["오늘까지", "닷새 뒤"]
+    for words in ("마감 임박한 공지", "이번 주 마감", "곧 마감되는 공지 알려줘"):
+        assert re.findall(r"\d\. (\S+ ?\S*) 장학", chat.send(words)) == soon, words
+    chat.send("/search")
+    assert re.findall(r"\d\. (\S+ ?\S*) 장학", chat.tap("7일 안에 마감하는 공지")) == soon
+
+
+@pytest.mark.parametrize(
+    ("asked", "found"),
+    [
+        ("안녕하세요 장학생은 언제까지인가요", "장학생 선발"),
+        ("휴학했는데 장학생 받을 수 있나요", "장학생 선발"),
+        ("감사위원 모집", ""),
+    ],
+)
+def test_long_questions_keep_the_important_word(chat, asked, found):
+    add(chat.db, "234:9", "근로자 모집", "학사공지", 2, "받을 수 있는 급여")
+    screen = chat.send(asked)
+    assert found in screen if found else "찾은 공지가 없어요" in screen
 
 
 def test_cancel_words_while_answering_a_prompt(chat):
@@ -123,7 +198,20 @@ def test_year_and_status_can_be_said_in_words(year, status, saved):
         assert (draft["year"], draft["status"]) == saved
 
 
-@pytest.mark.parametrize("unclear", ["군대 다녀왔어요", "휴학 예정이에요", "복학했어요"])
+@pytest.mark.parametrize(
+    "unclear",
+    [
+        "군대 다녀왔어요",
+        "휴학 예정이에요",
+        "복학했어요",
+        "군필 재학생",
+        "군 복무 마치고 재학 중",
+        "군대 안 갔어요",
+        "입대 예정",
+        "졸업 안 했어요",
+        "졸업하려면 멀었어요",
+    ],
+)
 def test_an_unclear_status_is_asked_again(unclear):
     with connect(":memory:") as db:
         chat = Chat(db, 703)
@@ -134,7 +222,19 @@ def test_an_unclear_status_is_asked_again(unclear):
         assert "[3/5]" in chat.send(unclear)
 
 
-@pytest.mark.parametrize("unclear", ["26학번", "3학년 2학기", "2학년인가 3학년", "올해 복학"])
+@pytest.mark.parametrize(
+    "unclear",
+    [
+        "26학번",
+        "2학년인가 3학년",
+        "올해 복학",
+        "올해 3월 입학했어요",
+        "졸업까지 1년 남았어요",
+        "석사 1년차",
+        "신입생 아니에요",
+        "내년에 3학년",
+    ],
+)
 def test_an_unclear_year_is_asked_again(unclear):
     with connect(":memory:") as db:
         chat = Chat(db, 702)
