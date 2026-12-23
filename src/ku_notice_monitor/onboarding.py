@@ -120,12 +120,16 @@ def _said_year(text: str, major: str = "") -> str:
 
 
 def _other_major(text: str, major: str) -> str:
-    """앞에서 답한 학과(major)를 고치는 말이면 그 학과. "복수전공은 경영이에요"나 "컴공 3학년"은 고치는 말이 아니다."""
+    """앞에서 답한 학과(major)를 고치는 말이면 고친 학과. "컴공 3학년"처럼 다른 말이 섞이면 고치지 않는다."""
     text = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
-    words = [w for w in re.split(r"[\s,，/+&]+", text) if w]
-    if not words or not all(majors.parse(w) for w in words) or _majors_in(text) <= _majors_in(major):
+    words = [w for w in re.split(r"[\s,，/+&()（）\[\]:]+", text) if w]
+    second = [bool(_SECOND_RE.fullmatch(w)) for w in words]
+    if not words or not all(is_label or majors.parse(w) for w, is_label in zip(words, second, strict=True)):
         return ""
-    return text
+    if not _majors_in(text) - _majors_in(major):
+        return ""
+    # "복수전공은 경영이에요"는 주전공을 바꾸는 말이 아니라 보태는 말이다.
+    return f"{major}, {text}" if second[0] and major else text
 
 
 def _said_status(text: str) -> str:
@@ -135,6 +139,9 @@ def _said_status(text: str) -> str:
 
 _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")
 _NO_NAME_RE = re.compile(r"(?:학과|학부|전공|주전공|복수전공|부전공|다전공|전과|문과|이과)[은는이가를도]?")
+
+
+_SECOND_RE = re.compile(r"(?:복수|부|다)전공[은는이가을를으로도]{0,2}|복전[은는이가을를으로도]{0,2}")
 
 
 def _names_major(text: str) -> bool:
@@ -180,6 +187,14 @@ def _major_note(major: str) -> str:
             "대학 공통 공지 중에서 관심 분야와 학년에 맞는 소식을 보내드려요."
         )
     return ""
+
+
+def _has_board(major: str) -> bool:
+    """학과나 단과대 게시판을 하나라도 모으고 있다."""
+    colleges = {b["name"] for b in catalog()} & majors.COLLEGES
+    names = [m.strip() for m in major.split(",")]
+    found = [m for name in names if (m := majors.find(name))]
+    return bool(colleges & set(names)) or any(m.boards or colleges & set(m.colleges) for m in found)
 
 
 def _major_heard(answer: str) -> str:
@@ -511,7 +526,8 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if field == "status" and not button:
             text = _said_status(text)
         if field in ("year", "status") and text not in CHOICES[field]:
-            return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요.")
+            hint = "학과를 고치려면 ‘◀ 이전’을 눌러 주세요." if "_field" not in draft and majors.parse(text) else ""
+            return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요. {hint}".strip())
         if field == "interests":
             if not button and interests.unclear(text):
                 return show("빼고 싶은 것이 있다면 버튼으로 골라 주세요. ‘모두 고르기’를 누른 뒤 하나씩 뺄 수 있어요.")
@@ -522,9 +538,14 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
                 return show(EVERYTHING)
             # 전체 수정을 마치면 기존 게시판 구독은 사라진다.
             kept_boards = "_field" in draft and existing.get("boards")
-            major_known = bool(draft.get("major", existing.get("major")) or kept_boards)
-            if not terms and not (interests.says_nothing(text) and major_known):
-                why = "" if major_known else "학과를 정하지 않아서 관심 분야로 공지를 찾아요. "
+            major = _normalize_major(str(draft.get("major", existing.get("major")) or ""))[0]
+            linked = bool(kept_boards) or _has_board(major)
+            if not terms and not (interests.says_nothing(text) and linked):
+                why = ""
+                if not major:
+                    why = "학과를 정하지 않아서 관심 분야로 공지를 찾아요. "
+                elif not linked:
+                    why = f"{major} 게시판은 아직 모으지 않아서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요. "
                 return show(f"{why}관심 분야를 하나 이상 골라 주세요.")
             if len(", ".join(terms)) > 180:
                 return show("관심 분야를 모두 합쳐 180자 안으로 적어 주세요.")

@@ -113,6 +113,42 @@ def test_college_alone_can_still_be_registered(chat):
     assert (saved["major"], saved["college"]) == ("공과대학", "공과대학")
 
 
+@pytest.mark.parametrize("major", ["철학과", "부동산학과", "영상학과, 사학과"])
+def test_department_without_a_board_needs_an_interest(chat, major):
+    chat.send(major)
+    chat.send("2학년")
+    chat.send("재학")
+    screen = chat.send("없어요")
+    assert "[4/5]" in screen and "보내드릴 공지가 거의 없어요" in screen
+    assert "[5/5]" in chat.send("장학")
+
+
+@pytest.mark.parametrize("major", ["컴공", "철학과, 경영", "첨단융합공학부", "공과대학자유전공학부"])
+def test_department_with_a_board_does_not(chat, major):
+    chat.send(major)
+    chat.send("2학년")
+    chat.send("재학")
+    assert "[5/5]" in chat.send("없어요")
+
+
+def test_college_notice_copied_by_every_department_is_sent_once():
+    with connect(":memory:") as db:
+        phone, school = Phone(db), School()
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        with db:
+            db.execute(
+                "update people set profile=json_set(profile,'$.major','공과대학','$.interests',json('[]')) where chat=7"
+            )
+        boards = (401, 407, 755)
+        for board in boards:
+            school.write(board, "이전 공지")
+        school.visit(db, *boards)
+        for board in boards:
+            school.write(board, "2026학년도 2학기 ‘공과대학 학·석·박사통합연계과정’ 예비선발 모집 안내")
+            school.visit(db, board)
+        assert len(phone.receive()) == 1
+
+
 def test_unknown_second_major_in_brackets_is_reported(chat):
     assert "간호학과’를 학과 목록에서 찾지 못해" in chat.send("컴공(부전공 간호학과)")
 
@@ -148,10 +184,11 @@ def test_year_said_together_with_the_department_keeps_both_majors(chat, typed):
     assert (_normalize_major(draft["major"])[0], draft["year"]) == ("경영학과, 컴퓨터공학부", "3학년")
 
 
-@pytest.mark.parametrize("typed", ["복수전공은 경영이에요", "경영 3학년"])
+@pytest.mark.parametrize("typed", ["저는 경영 3학년", "경영 3학년"])
 def test_other_departments_in_the_year_answer_never_replace_the_major(chat, typed):
     chat.send("컴공")
-    assert "[2/5]" in chat.send(typed)
+    screen = chat.send(typed)
+    assert "[2/5]" in screen and "학과를 고치려면 ‘◀ 이전’을" in screen
     draft = json.loads(chat.db.execute("select draft from people").fetchone()[0])
     assert draft["major"] == "컴공" and "year" not in draft
 
@@ -164,6 +201,10 @@ def test_other_departments_in_the_year_answer_never_replace_the_major(chat, type
         ("경영/컴공", "경영학과, 컴퓨터공학부"),
         ("경영 + 컴공", "경영학과, 컴퓨터공학부"),
         ("경영,", "경영학과"),
+        ("아니, 전자과(복전 경영)", "전기전자공학부, 경영학과"),
+        ("경영 복수전공 전자과", "경영학과, 전기전자공학부"),
+        ("복수전공은 경영이에요", "컴퓨터공학부, 경영학과"),
+        ("컴공 복전 경영", "컴퓨터공학부, 경영학과"),
     ],
 )
 def test_department_corrected_in_the_year_answer(chat, typed, major):

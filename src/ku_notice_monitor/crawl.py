@@ -29,6 +29,11 @@ STALE_DAYS = 30
 MAX_REVISIONS = 2
 MAX_VERSIONS = 10
 MAX_BODY_BYTES = 2_000_000
+_BLOCK_PAGE = ("웹 공격 차단 페이지", "웹 방화벽에 의해 차단")
+# One notice can trip a rule. Three pages in a row mean that the host refuses the bot.
+_BLOCKS_BEFORE_REST = 3
+_BLOCK_REST_SEC = 1800
+_BLOCK_REST_MAX_SEC = 6 * 3600
 KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
@@ -208,6 +213,15 @@ def parse(b: dict, data: bytes) -> list[Notice]:
     return list(result.values())
 
 
+class Blocked(OSError):
+    """The university firewall answered in place of the site. Asking again soon only prolongs that."""
+
+
+def _is_block_page(data: bytes) -> bool:
+    # It arrives as an ordinary 200, so it reads as a changed list or as a robots.txt that allows everything.
+    return len(data) < 5000 and any(words in _decode(data) for words in _BLOCK_PAGE)
+
+
 class Reader:
     def __init__(self, http: aiohttp.ClientSession):
         self.http = http
@@ -215,6 +229,7 @@ class Reader:
         self.next: dict[str, float] = {}
         self.failures: dict[str, int] = {}
         self.page_failures: dict[int, int] = {}
+        self.blocked: dict[str, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -231,6 +246,8 @@ class Reader:
             if not self.rules[host][1].can_fetch(AGENT, url):
                 raise PermissionError(f"robots.txt 수집 차단 ({safe_host}: {parsed.path})")
         wait = self.next.get(host, 0) - time.monotonic()
+        if wait > 10 and self.blocked.get(host):
+            raise Blocked(f"학교 웹 방화벽이 봇을 막아 쉬는 중 ({safe_host}: {wait / 60:.0f}분 남음)")
         if wait > 10:
             raise TimeoutError(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
         if wait > 0:
@@ -243,6 +260,7 @@ class Reader:
                     self.failures[host] = 0
                     return b"", "", ""
                 if r.status == 304 and not robots:
+                    self.failures[host] = self.blocked[host] = 0
                     return None, "", ""
                 if r.status != 200:
                     retry = r.headers.get("Retry-After", "")
@@ -258,7 +276,13 @@ class Reader:
                     buf.extend(chunk)
                     if len(buf) > MAX_BODY_BYTES:
                         raise ValueError(f"응답 크기 초과 ({safe_host}: >{MAX_BODY_BYTES} bytes)")
-                self.failures[host] = 0
+                if _is_block_page(bytes(buf)):
+                    self.blocked[host] = self.blocked.get(host, 0) + 1
+                    if self.blocked[host] >= _BLOCKS_BEFORE_REST:
+                        rest = _BLOCK_REST_SEC * 2 ** min(10, self.blocked[host] - _BLOCKS_BEFORE_REST)
+                        self.next[host] = time.monotonic() + min(_BLOCK_REST_MAX_SEC, rest)
+                    raise Blocked(f"학교 웹 방화벽이 봇을 막음 ({safe_host})")
+                self.failures[host] = self.blocked[host] = 0
                 return bytes(buf), r.headers.get("ETag", ""), r.headers.get("Last-Modified", "")
         except (OSError, aiohttp.ClientError):
             self.failures[host] = min(10, self.failures.get(host, 0) + 1)

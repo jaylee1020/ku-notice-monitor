@@ -107,6 +107,7 @@ class School:
         self.http = MagicMock()
         self.posts: dict[int, list[dict]] = {}
         self.broken: set[int] = set()
+        self.error: type[Exception] = TimeoutError
         self.page_failures: dict[int, int] = {}
         self.calls: list[str] = []
 
@@ -123,7 +124,7 @@ class School:
         parts = urlsplit(url)
         board = int(re.findall(r"/bbs/[\w-]+/(\d+)/", parts.path)[0])
         if board in self.broken:
-            raise TimeoutError
+            raise self.error
         posts = sorted(self.posts.get(board, []), key=lambda p: -p["seq"])
         view = re.search(r"/(\d+)/artclView", parts.path)
         if view:

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
@@ -289,3 +290,72 @@ def test_check_feeds_cli_and_offline_execution(capsys):
     assert report["ok"] == 1 and report["failed"] == 1 and report["total"] == 2
     assert report["results"][0]["ok"] is True and report["results"][0]["count"] == 2
     assert report["results"][1]["ok"] is False and "503" in report["results"][1]["error"]
+
+
+BLOCKED = _resp(
+    chunks=[
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=EUC-KR">'
+        "<title>건국대학교 웹 공격 차단 페이지</title></head><body>"
+        "<h2>해당 페이지는 웹 방화벽에 의해 차단되었습니다.</h2></body></html>".encode("cp949")
+    ]
+)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """잠은 바로 깨고 시계만 앞으로 간다."""
+    now = [10_000.0]
+    fake = MagicMock(monotonic=lambda: now[0], time=time.time)
+    monkeypatch.setattr(crawl, "time", fake)
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(crawl.asyncio, "sleep", sleep)
+    return now
+
+
+def test_reader_asks_less_while_the_school_firewall_blocks_it(clock):
+    """차단 안내는 200으로 온다. 예전에는 '목록 형식 변경'으로 적고 15분마다 모든 게시판에 다시 물었다."""
+    http = MagicMock()
+    http.get.return_value = BLOCKED
+    reader = crawl.Reader(http)
+    url = "https://home.konkuk.ac.kr/bbs/home/1/rssList.do"
+    asked = []
+    for _ in range(4 * 24 * 7):
+        before = http.get.call_count
+        with pytest.raises(crawl.Blocked, match="방화벽"):
+            asyncio.run(reader.fetch(url, {}))
+        asked += [clock[0]] * (http.get.call_count - before)
+        clock[0] += 900
+    day = 86400
+    assert len([at for at in asked if at < 10_000 + day]) <= 9
+    assert 3 <= len([at for at in asked if at >= 10_000 + 6 * day]) <= 4  # 막혀 있어도 풀렸는지는 하루 몇 번 본다
+
+    # 풀리면 바로 예전 간격으로 돌아온다.
+    clock[0] += 6 * 3600
+    http.get.side_effect = [_resp(404), _resp(chunks=[b"<rss/>"]), _resp(chunks=[b"<rss/>"])]
+    for _ in range(2):
+        assert asyncio.run(reader.fetch(url, {}))[0] == b"<rss/>"
+        clock[0] += 900
+
+
+def test_one_blocked_page_does_not_stop_the_other_boards(clock):
+    """글 하나의 주소가 방화벽 규칙에 걸려도 같은 서버의 게시판은 계속 읽는다."""
+    good = _resp(chunks=[b"<rss/>"])
+    http = MagicMock()
+    http.get.side_effect = [_resp(404)] + [BLOCKED, good] * 6
+    reader = crawl.Reader(http)
+    for i in range(6):
+        with pytest.raises(crawl.Blocked):
+            asyncio.run(reader.fetch("https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do", {}))
+        assert asyncio.run(reader.fetch(f"https://www.konkuk.ac.kr/bbs/konkuk/{i}/rssList.do", {}))[0]
+    assert clock[0] < 10_100
+
+
+def test_a_notice_about_the_firewall_is_not_a_block_page(clock):
+    page = "<div class='view-con'>웹 방화벽에 의해 차단된 경우 정보인프라팀으로 문의하세요.</div>"
+    page += "<!-- 메뉴 -->" * 1000
+    http = MagicMock()
+    http.get.side_effect = [_resp(404), _resp(chunks=[page.encode()])]
+    assert asyncio.run(crawl.Reader(http).fetch("https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do", {}))[0]

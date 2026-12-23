@@ -397,13 +397,15 @@ def test_a_long_wait_for_telegram_is_not_reported_as_healthy(db, tmp_path, monke
     assert [(c["ok"], c["failed"]) for c in seen[1:]] == [(0, 1)] * 3
 
 
-def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("error,blocked", [(TimeoutError, False), (crawl.Blocked, True)])
+def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch, error, blocked):
     beat = tmp_path / "beat.json"
     monkeypatch.setenv("HEARTBEAT_PATH", str(beat))
     school = School()
     school.write(235, "공지")
     school.write(775, "공지")
     school.broken.add(775)
+    school.error = error
     seen = []
 
     async def wait(stop: asyncio.Event, timeout: float) -> bool:
@@ -427,7 +429,7 @@ def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch):
         patch.object(runtime, "_wait_or_stop", wait),
     ):
         asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
-    assert [[b["name"] for b in boards] for boards in seen] == [["컴퓨터공학부"], []]
+    assert [[(b["name"], b["blocked"]) for b in boards] for boards in seen] == [[("컴퓨터공학부", blocked)], []]
 
 
 def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
@@ -459,6 +461,20 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
 def test_what_changed_in_the_body(old, new, expected):
     change = what_changed("행사 안내", old, "행사 안내", new, "2026-12-15")
     assert expected in change if expected else change == ""
+
+
+def test_change_note_says_what_the_number_is_about():
+    def note(old: str, new: str) -> str:
+        return what_changed("안내", old, "안내", new, "2026-12-15")
+
+    office = "신청방법: 포털에서 신청\n문의: 학생복지팀 3번 창구"
+    assert "“문의: 학생복지팀 5번 창구로 변경”" in note(office, office.replace("3번 창구", "5번 창구로 변경"))
+    pay = "장학금액: 학기당 100만 원을 두 번에 나누어 지급하며 성적에 따라 달라질 수 있음"
+    body = f"선발인원: 3명\n{pay}\n성적: 직전 학기 15학점 이상"
+    both = note(body, body.replace("3명", "4명").replace("15학점", "12학점"))
+    assert "선발인원: 4명" in both and "12학점 이상" in both
+    long = body.replace("나누어 지급하며", "나누지 않고 한꺼번에 학생 본인 계좌로 지급하며").replace("3명", "4명")
+    assert "선발인원: 4명" in note(body, long)
 
 
 def test_a_changed_title_shows_the_old_one():

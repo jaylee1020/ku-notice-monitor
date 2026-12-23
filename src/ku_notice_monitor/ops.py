@@ -487,6 +487,12 @@ def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     }
 
 
+_FIREWALL = (
+    "학교 웹 방화벽이 봇을 막고 있습니다. 봇은 요청을 줄이며 다시 시도합니다. "
+    "하루가 지나도 그대로면 학교 정보인프라팀(infra@konkuk.ac.kr)에 봇의 서버 주소를 알리고 풀어 달라고 하세요"
+)
+
+
 def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
     """A fresh heartbeat only means that the process ran. Also check that it reads the boards."""
     if heartbeat.get("status") == "stopped":
@@ -496,14 +502,24 @@ def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
     if heartbeat.get("status") == "starting" and isinstance(began, (int, float)) and time.time() - began > max_stale:
         issues.append("봇이 켜지다가 거듭 멈추는 것 같습니다. 아직 게시판을 한 바퀴도 읽지 못했습니다. 로그를 보세요")
     ok, failed = heartbeat.get("boards_ok"), heartbeat.get("boards_failed")
+    listed = heartbeat.get("failing_boards")
+    failing = [board for board in listed if isinstance(board, dict)] if isinstance(listed, list) else []
     if isinstance(ok, int) and isinstance(failed, int) and 0 < failed >= ok:
-        issues.append(f"게시판 {ok + failed}개 가운데 {failed}개를 읽지 못했습니다. 네트워크와 학교 사이트를 보세요")
-    failing = heartbeat.get("failing_boards")
-    for board in failing if isinstance(failing, list) and not issues else []:
-        since = board.get("since") if isinstance(board, dict) else None
+        why = "네트워크와 학교 사이트를 보세요"
+        if 2 * sum(bool(board.get("blocked")) for board in failing) >= failed:
+            why = _FIREWALL
+        issues.append(f"게시판 {ok + failed}개 가운데 {failed}개를 읽지 못했습니다. {why}")
+    walled = 0
+    for board in failing if not issues else []:
+        since = board.get("since")
         if isinstance(since, (int, float)) and time.time() - since >= BOARD_DOWN_SEC:
+            if board.get("blocked"):
+                walled += 1
+                continue
             hours = int((time.time() - since) // 3600)
             issues.append(f"‘{board.get('name')}’ 게시판을 {hours}시간째 읽지 못했습니다. 주소가 바뀌었는지 확인하세요")
+    if walled:
+        issues.append(f"게시판 {walled}개를 하루 넘게 읽지 못했습니다. {_FIREWALL}")
     return issues
 
 

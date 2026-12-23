@@ -12,6 +12,7 @@ _NOTE = "✏️ "
 EDITED = "[수정] "
 _UNREAD = "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
 _TRIVIAL_LEN = 15
+_NEAR = 12  # 바뀐 두 곳이 이만큼 가까우면 한 덩어리로 보여 준다.
 _WEIGHTY_RE = re.compile(r"\d|취소|마감|연장|연기|중단|종료|불가|제외|가능|추가|변경|정정|대상|필수|않|없|못")
 
 
@@ -28,6 +29,18 @@ def _is_cut(text: str, other: str, known: bool | None) -> bool:
     return len(text) <= 310 and (len(text) >= 200 or len(other) > len(text) + 100)
 
 
+def _in_context(text: str, start: int, end: int) -> str:
+    """"75학점"만 보이면 무엇이 바뀌었는지 모른다. 짧은 말은 같은 줄의 앞말과 뒷말을 붙인다."""
+    left = text.rfind("\n", 0, start) + 1
+    right = text.find("\n", end) if "\n" in text[end:] else len(text)
+    if end - start < 20:
+        words = [m.start() + left for m in re.finditer(r"\S+", text[left:start])]
+        start = min((w for w in words if start - w <= 16), default=start)
+        ends = [m.end() + end for m in re.finditer(r"\S+", text[end:right])]
+        end = max((e for e in ends if e - end <= 8), default=end)
+    return text[start:end]
+
+
 def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     before, old_places = _squeeze(old)
     after, new_places = _squeeze(new)
@@ -38,6 +51,7 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
     after = after[: len(before) + (200 if old_cut else 2000)]
+    spans: list[list[int]] = []
     added: list[str] = []
     removed: list[str] = []
     for op, a1, a2, b1, b2 in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
@@ -51,12 +65,21 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
             start, end = new_places[b1], new_places[b2 - 1] + 1
             start = max(new.rfind(" ", 0, start), new.rfind("\n", 0, start)) + 1
             tail = re.search(r"\s", new[end:])
-            added.append(new[start : end + tail.start() if tail else len(new)])
+            end = end + tail.start() if tail else len(new)
+            added.append(new[start:end])
+            if spans and start - spans[-1][1] <= _NEAR and "\n" not in new[spans[-1][1] : start]:
+                # "3번 창구"가 "5번 창구로 변경"이 되면 "5번"과 "창구로 변경"을 떼지 않는다.
+                spans[-1][1] = max(end, spans[-1][1])
+            else:
+                spans.append([start, end])
     changed = " ".join(added + removed)
     if len(changed) <= _TRIVIAL_LEN and not _WEIGHTY_RE.search(changed):
         return ""
     if added:
-        return f"본문이 바뀌었어요: “{clip(max(added, key=len), 80)}”"
+        # 긴 말 하나만 보이면 다른 곳에서 바뀐 날짜나 번호를 놓친다. 뜻이 큰 말을 먼저 두 곳까지 적는다.
+        quotes = list(dict.fromkeys(clip(_in_context(new, start, end), 80) for start, end in spans))
+        shown = sorted(quotes, key=lambda q: (not _WEIGHTY_RE.search(q), -len(q)))[:2]
+        return "본문이 바뀌었어요: " + ", ".join(f"“{q}”" for q in quotes if q in shown)
     return f"본문에서 빠졌어요: “{clip(max(removed, key=len), 80)}”"
 
 

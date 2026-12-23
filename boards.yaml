@@ -586,3 +586,13 @@ boards:
     list_url: https://sgedu.konkuk.ac.kr/bbs/sgedu/509/artclList.do
     enabled: true
     default_selected: false
+
+  # === 아직 모으지 않는 학과 ===
+  # 아래 학과는 누리집 주소만 알고 공지 게시판 번호를 확인하지 못했다(2026-12-24, 학교 웹 방화벽이 조회를 막음).
+  # 브라우저로 공지 게시판을 열어 주소의 /bbs/<이름>/<번호>/를 확인한 뒤 위와 같은 꼴로 추가하고,
+  # scripts/check_feeds.py --board <번호>로 읽히는지 본다. 이 학과 학생에게는 가입할 때 관심 분야를 꼭 고르게 한다.
+  #   중어중문 china, 철학 philo, 사학 khistory, 지리 kugeo, 문화콘텐츠 culturecontents, 융합인재 dola,
+  #   글로벌비즈니스 dois, 국제통상 ic, 문화미디어 culture-media, 의상디자인 apparel, 리빙디자인 livingdesign,
+  #   현대미술 contemporaryart, 영상 movingimages, 매체연기 mediaacting, 동물자원 anis, 식품과학 foodbio,
+  #   식품유통 kufsm, 환경보건 ehs, 산림조경 fla, 식량자원 cropscience (모두 .konkuk.ac.kr)
+  #   산업경영융합 /sites/aif, 컴퓨터소프트웨어 /sites/COMSW, AI디자인 /sites/AID (www.konkuk.ac.kr)

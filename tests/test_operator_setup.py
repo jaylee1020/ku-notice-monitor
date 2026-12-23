@@ -201,3 +201,22 @@ def test_operations_tool_starts_quickly_and_alone():
     """cron이 30분마다 부른다. 봇 코드를 함께 읽어도 따로 떨어져 실행돼야 한다."""
     done = subprocess.run([sys.executable, "scripts/ops.py", "--help"], cwd=ROOT, capture_output=True, text=True)
     assert done.returncode == 0 and "health" in done.stdout
+
+
+def test_health_names_the_school_firewall(tmp_path):
+    """막힌 까닭을 모르면 운영자는 멀쩡한 네트워크와 게시판 주소만 들여다본다."""
+    path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
+    connect(str(path)).close()
+
+    def issues(ok: int, blocked: int, other: int, hours: int = 1) -> list[str]:
+        since = time.time() - hours * 3600
+        down = blocked + other
+        boards = [{"id": i, "name": f"게시판{i}", "since": since, "blocked": i < blocked} for i in range(down)]
+        write_heartbeat(beat, {"boards_ok": ok, "boards_failed": down, "failing_boards": boards})
+        return health_check(path, heartbeat_path=beat)["issues"]
+
+    assert "정보인프라팀" in issues(0, 44, 0)[0]
+    assert "네트워크" in issues(0, 2, 42)[0]
+    assert issues(24, 20, 0) == []
+    late = issues(24, 18, 2, hours=30)
+    assert len(late) == 3 and "18개" in late[-1] and "방화벽" in late[-1]

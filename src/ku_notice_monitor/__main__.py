@@ -18,7 +18,7 @@ import certifi
 from . import grade
 from .brief import clip
 from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cursor_stale, touch_crawl_cursor
-from .crawl import Reader, catalog, collect
+from .crawl import Blocked, Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
@@ -429,6 +429,7 @@ async def run(db: sqlite3.Connection) -> None:
             chat = {"ok": 0, "failed": 0, "code": 0}
             heard = dict(chat)
             failing: dict[int, float] = {}
+            walled: set[int] = set()
             protected_boards: set[int] = set()
             if catchup_enabled() and is_cursor_stale(db):
                 protected_boards.update(board["id"] for board in boards)
@@ -458,11 +459,13 @@ async def run(db: sqlite3.Connection) -> None:
                             await collect(db, reader, board, catchup=guard)
                             protected_boards.discard(board["id"])
                             failing.pop(board["id"], None)
+                            walled.discard(board["id"])
                             boards_ok += 1
                         except Exception as error:
                             # Also an unexpected parser error: one board must not end the whole process.
                             boards_failed += 1
                             failing.setdefault(board["id"], time.time())
+                            (walled.add if isinstance(error, Blocked) else walled.discard)(board["id"])
                             logger.warning(
                                 "수집 보류",
                                 extra={"board_id": board["id"], "error": type(error).__name__},
@@ -502,7 +505,12 @@ async def run(db: sqlite3.Connection) -> None:
                             "boards_ok": boards_ok,
                             "boards_failed": boards_failed,
                             "failing_boards": [
-                                {"id": b["id"], "name": b.get("name", ""), "since": round(failing[b["id"]])}
+                                {
+                                    "id": b["id"],
+                                    "name": b.get("name", ""),
+                                    "since": round(failing[b["id"]]),
+                                    "blocked": b["id"] in walled,
+                                }
                                 for b in boards
                                 if b["id"] in failing
                             ],
