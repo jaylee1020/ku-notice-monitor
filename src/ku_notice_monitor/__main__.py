@@ -15,7 +15,7 @@ import aiohttp
 import certifi
 
 from .brief import clip
-from .catchup import CatchupSession, catchup_enabled, is_cursor_stale, touch_crawl_cursor
+from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cursor_stale, touch_crawl_cursor
 from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
@@ -392,7 +392,12 @@ async def run(db: sqlite3.Connection) -> None:
 
             async def crawl() -> None:
                 nonlocal last_prune
+                awake = time.time()
                 while not stop_event.is_set():
+                    if catchup_enabled() and time.time() - awake >= catchup_stale_hours() * 3600:
+                        # The computer slept for days. Treat it like a restart after an outage.
+                        protected_boards.update(board["id"] for board in boards)
+                        CatchupSession().hold_backlog(db)
                     started = time.monotonic()
                     boards_ok = 0
                     boards_failed = 0
@@ -451,6 +456,7 @@ async def run(db: sqlite3.Connection) -> None:
                             **metrics,
                         },
                     )
+                    awake = time.time()
                     await _wait_or_stop(stop_event, interval)
 
             async def serve(action) -> None:
@@ -525,7 +531,11 @@ def main() -> None:
         raise SystemExit("실행 중단 · TELEGRAM_BOT_TOKEN 미설정")
     path = os.getenv("DATABASE_PATH", "ku-v2.sqlite3")
     with open(path + ".lockfile", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.error("실행 중단: 같은 DB를 쓰는 봇이 이미 실행 중")
+            raise SystemExit("실행 중단 · 같은 DB를 쓰는 봇이 이미 실행 중이에요") from None
         db = connect(path)
         try:
             asyncio.run(run(db))

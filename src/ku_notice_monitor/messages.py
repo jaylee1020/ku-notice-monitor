@@ -73,7 +73,7 @@ def card(
     if summary and summary.strip() != title.strip():
         lines.extend(["", summary[:900]])
     else:
-        lines.extend(["", "본문을 글로 읽지 못했어요. 그림이나 첨부파일일 수 있으니 원문에서 확인해 주세요."])
+        lines.extend(["", "본문을 글로 읽지 못했어요. 그림이나 첨부파일, 링크만 있을 수 있어요. 원문을 확인해 주세요."])
     if reason:
         lines.extend(["", f"왜 나에게? {reason[:180]}"])
     rows = []

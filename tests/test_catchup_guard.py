@@ -294,7 +294,7 @@ def test_runtime_run_activates_catchup_guard_on_stale_restart(tmp_path, monkeypa
     db.close()
 
 
-def test_format_missed_summary_truncates_large_backlog() -> None:
+def test_format_missed_summary_splits_a_large_backlog() -> None:
     notices = [
         Notice(
             f"234:{i}",
@@ -303,13 +303,19 @@ def test_format_missed_summary_truncates_large_backlog() -> None:
             f"2026-12-{10 + (i % 9):02d}",
             f"https://www.konkuk.ac.kr/bbs/konkuk/234/{i}/artclView.do",
         )
-        for i in range(25)
+        for i in range(300)
     ]
-    body = format_missed_summary(notices, 24.0)
-    assert "놓친 공지 25건 요약" in body["text"]
-    assert "외 15건은 /search 로 확인하실 수 있어요." in body["text"]
-    assert len(body["text"]) <= 4000
-    assert body["link_preview_options"] == {"is_disabled": True}
+    messages = format_missed_summary([(n, "") for n in notices[:25]])
+    assert len(messages) == 1 and "놓친 공지 25건 요약\n" in messages[0]["text"]
+    assert all(f"공지사항 테스트 {i} " in messages[0]["text"] for i in range(25))
+    assert "/search" not in messages[0]["text"]
+
+    messages = format_missed_summary([(n, "") for n in notices])
+    assert len(messages) == 5
+    shown = sum(m["text"].count("https://") for m in messages)
+    assert f"외 {300 - shown}건은 /search 로 확인하실 수 있어요." in messages[-1]["text"]
+    for m in messages:
+        assert len(m["text"]) <= 4000 and m["link_preview_options"] == {"is_disabled": True}
 
 
 def test_reserved_mail_survives_restart_and_digest_drain(tmp_path):

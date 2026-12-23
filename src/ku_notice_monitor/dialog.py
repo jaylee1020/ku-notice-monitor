@@ -17,6 +17,7 @@ from .onboarding import (
 from .onboarding import _normalize_major as _normalize_major
 from .search import (
     SearchQuery,
+    forgive,
     help_message,
     parse_query,
     personal_recent,
@@ -24,7 +25,7 @@ from .search import (
     resolve_period,
     run_search,
 )
-from .select import has_term
+from .select import has_term, quoted
 from .store import KST, next_digest_due
 
 COMMANDS = {
@@ -40,6 +41,7 @@ COMMANDS = {
     "cancel": "작성 중인 설정 취소",
     "unsubscribe": "알림 중지와 구독 해지 안내",
 }
+MAX_PLAIN_SEARCH = 60
 MAX_EXCLUDES = 20
 MAX_EXCLUDE_LEN = 30
 
@@ -292,26 +294,31 @@ def _save_search_state(db: sqlite3.Connection, uid: int, state: dict) -> None:
     db.execute("update people set search_state=? where chat=?", (json.dumps(state, ensure_ascii=False), uid))
 
 
-def _handle_search_cmd(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> dict:
+def _expired_search(why: str) -> dict:
+    return reply(f"{why} 다시 검색해 주세요.", ("다시 검색", "input:search"), ("처음 화면", "/start"))
+
+
+def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, int]:
+    """The screen and the number of notices found."""
     uid = int(user["chat"])
     state = _load_search_state(user)
     seq = int(state.get("seq", 0)) + 1
     sid = format(seq, "x")
     state["seq"] = seq
-    if not arg.strip():
-        _save_search_state(db, uid, state)
-        return help_message(sid)
-    today = datetime.now(KST).date()
-    query, error = parse_query(arg, catalog(), today, sid)
+    query, error = parse_query(arg, catalog(), datetime.now(KST).date(), sid)
     if error is not None:
-        return reply(error, ("다시 검색", "input:search"), ("처음 화면", "/start"))
+        return reply(error, ("다시 검색", "input:search"), ("처음 화면", "/start")), 0
     if query is None:
         _save_search_state(db, uid, state)
-        return help_message(sid)
+        return help_message(sid), 0
+    rows, total, page = run_search(db, query, page=0)
+    dropped: list[str] = []
+    if not total and query.keywords:
+        query, dropped = forgive(db, query)
+        rows, total, page = run_search(db, query, page=0)
     state["last"] = query.to_dict()
     _save_search_state(db, uid, state)
-    rows, total, page = run_search(db, query, page=0)
-    return render_results(query, rows, total, page)
+    return render_results(query, rows, total, page, dropped), total
 
 
 def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> dict:
@@ -320,7 +327,7 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
     uid = int(user["chat"])
     parts = data.split(":")
     if len(parts) < 3:
-        return reply("만료되었거나 알 수 없는 검색 버튼이에요. /search 로 다시 검색해 주세요.")
+        return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
     action, sid = parts[1], parts[2]
     state = _load_search_state(user)
     today = datetime.now(KST).date()
@@ -328,7 +335,7 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
     if action == "q" and len(parts) == 4:
         resolved = resolve_period(parts[3], today)
         if resolved is None:
-            return reply("만료되었거나 알 수 없는 검색 버튼이에요. /search 로 다시 검색해 주세요.")
+            return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
         pcode, plabel, since, until = resolved
         query = SearchQuery(sid=sid, keywords=[], period=pcode, period_label=plabel, since=since, until=until)
         state["last"] = query.to_dict()
@@ -338,7 +345,7 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
 
     saved = SearchQuery.from_dict(state.get("last"))
     if saved is None or saved.sid != sid:
-        return reply("만료된 검색 결과예요. /search 로 다시 검색해 주세요.")
+        return _expired_search("만료된 검색 결과예요.")
 
     target_page = 0
     if action == "p" and len(parts) == 4 and parts[3].isdecimal():
@@ -352,7 +359,7 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
         saved.boards = None
         saved.board_label = None
     else:
-        return reply("만료되었거나 알 수 없는 검색 버튼이에요. /search 로 다시 검색해 주세요.")
+        return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
 
     state["last"] = saved.to_dict()
     _save_search_state(db, uid, state)
@@ -538,6 +545,8 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     def save(field, value):
         db.execute(f"update people set {field}=? where chat=?", (value, uid))
 
+    if not button and text in ("/pause", "/resume", "/recent"):
+        text, button = text[1:], True
     if button and text == "stop:ask":
         return reply(
             "정말 해지할까요?\n내 정보, 설정, 받은 알림 기록을 모두 지우고 새 공지를 보내지 않아요. 되돌릴 수 없어요.",
@@ -636,11 +645,11 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     if button and text == "personal":
         return personal_recent(db, profile, catalog(), datetime.now(KST).date()) if registered else welcome()
     if button and text == "recent":
-        return _handle_search_cmd(db, user, "기간:7일")
+        return _search(db, user, "기간:7일")[0]
     if button and text.startswith("srch:"):
         return _handle_search_cb(db, user, text)
     if text == "/search" or (not button and text.startswith("/search ")):
-        return _handle_search_cmd(db, user, text[len("/search") :].strip())
+        return _search(db, user, text[len("/search") :].strip())[0]
     if button and text.startswith("exclude:"):
         return _handle_exclude_cb(db, user, text)
     if not button and (text == "/exclude" or text.startswith("/exclude ")):
@@ -671,7 +680,9 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         if custom:
             start, end = map(int, custom.groups())
             if start == end:
-                return reply("시작과 종료 시각을 다르게 입력해 주세요. 예: /settings 23-7")
+                return reply(
+                    "시작과 종료 시각을 다르게 입력해 주세요. 예: /settings 23-7", ("알림 설정", "/settings")
+                )
             save("start", start)
             save("end", end)
         if text in ("night", "off"):
@@ -681,11 +692,14 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         quiet = "꺼짐" if start is None or end is None else f"{start}시~{end}시"
         delivery = format_delivery(str(user["mode"] or "immediate"), int(user["digest_hour"]), int(user["digest_day"]))
         hint = "" if registered else "아직 구독 전이에요. 아래는 내 정보 저장 후 적용될 설정이에요.\n"
+        if state != "active":
+            hint += "쉬는 동안 올라온 공지는 따로 보내지 않아요. 다시 받은 뒤 ‘맞춤 공지 보기’에서 확인해 주세요.\n"
         return reply(
             hint
             + f"⚙️ 알림 {'수신 중' if state == 'active' else '일시정지'} · {delivery} · 방해 금지 {quiet} (한국 시간)\n"
             "방해 금지 시간에 온 알림은 끝난 뒤 보내드려요. 직접 설정하려면 /settings 23-7 처럼 입력하세요.",
             ("일시정지", "pause") if state == "active" else ("다시 받기", "resume"),
+            *([("맞춤 공지 보기", "personal")] if registered else []),
             ("알림 방식·요약", "digest:menu"),
             ("밤 10시~아침 8시", "night"),
             ("방해 금지 끄기", "off"),
@@ -699,8 +713,15 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         return answer
     if not registered:
         return welcome("도움이 필요하면 /help 를 눌러 주세요.")
+    hello = "아래에서 할 일을 골라 주세요. 전체 메뉴는 /help 에 있어요."
+    if not button and not text.startswith("/") and len(text) <= MAX_PLAIN_SEARCH:
+        # Students type "국가근로" right into the chat. Treat it as a search.
+        screen, total = _search(db, user, text)
+        if total:
+            return screen
+        hello = f"{quoted(text, '으로', '로')} 찾은 공지가 없어요. {hello}"
     return reply(
-        "아래에서 할 일을 골라 주세요. 전체 메뉴는 /help 에 있어요.",
+        hello,
         ("공지 검색", "/search"),
         ("내 정보", "/profile"),
         ("알림 설정", "/settings"),

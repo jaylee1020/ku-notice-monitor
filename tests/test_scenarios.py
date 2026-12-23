@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import fcntl
 import json
 import re
 import sqlite3
@@ -275,6 +276,18 @@ class TestDelivery:
         text = "\n".join(phone.receive(at=time.time() + 86400 * 2))
         assert [text.count(f"장학생 모집 {i}호\n") for i in range(12)] == [1] * 12
 
+    def test_summary_after_a_long_outage_lists_every_matching_notice(self, phone, school):
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        school.write(235, "이전 공지", days_ago=9)
+        school.visit(phone.db, 235)
+        for i in range(40):
+            school.write(235, f"제{i}호 재단 장학생 모집", days_ago=4)
+        school.visit(phone.db, 235, after_outage=True)
+        messages = phone.receive()
+        text = "\n".join(messages)
+        assert [text.count(f"제{i}호 재단") for i in range(40)] == [1] * 40
+        assert len(messages) <= 5 and all(len(m) <= 4096 for m in messages)
+
 
 class TestReadability:
     """메시지 가독성"""
@@ -306,6 +319,18 @@ class TestReadability:
         text = phone.receive(at=time.time() + 86400 * 2)[0]
         assert text.count("https://") == 3
 
+    def test_summary_after_an_outage_puts_open_deadlines_first(self, phone, school):
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        school.write(235, "이전 공지", days_ago=9)
+        school.visit(phone.db, 235)
+        for name, days in (("지난", -1), ("느긋한", 20), ("급한", 2)):
+            due = TODAY + timedelta(days=days)
+            school.write(235, f"{name} 장학생 모집", f"신청기간: {due:%Y. %m. %d.}까지", days_ago=4)
+        school.visit(phone.db, 235, after_outage=True)
+        text = "\n".join(phone.receive())
+        assert text.index("급한") < text.index("느긋한") < text.index("지난")
+        assert "D-2" in text and "마감 지났어요" in text
+
 
 class TestSettings:
     """검색·설정"""
@@ -318,6 +343,17 @@ class TestSettings:
         phone.tap("검색어 입력")
         phone.say("국가 근로")
         assert "국가근로" in phone.text
+
+    def test_plain_words_are_searched_right_away(self, phone, school):
+        school.write(235, "2027학년도 1학기 국가근로장학생 신청")
+        school.visit(phone.db, 235)
+        phone.join("컴퓨터공학부", "1학년", "재학", "취업")
+        assert "국가근로장학생 신청" in phone.say("국가근로")
+        assert "국가근로장학생 신청" in phone.say("국가근로는 언제까지야?")
+        phone.say("고마워")
+        assert any("내 정보" in b for b in phone.buttons())
+        assert "따로 보내지 않아요" in phone.say("/pause")
+        assert "수신 중" in phone.say("/resume") and any("맞춤 공지" in b for b in phone.buttons())
 
     def test_no_result_offers_a_way_forward(self, phone):
         phone.say("/search 없는단어 기간:7일")
@@ -450,6 +486,15 @@ class TestOperation:
         now = time.time()
         monkeypatch.setattr(time, "time", lambda: now + 7200)
         assert not health_check(path, heartbeat_path=beat)["ok"]
+
+    def test_starting_a_second_bot_says_why_it_stops(self, tmp_path, monkeypatch):
+        path = tmp_path / "ku.sqlite3"
+        monkeypatch.setenv("DATABASE_PATH", str(path))
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy")
+        with open(f"{path}.lockfile", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with pytest.raises(SystemExit, match="이미 실행 중"):
+                runtime.main()
 
     def test_every_command_in_the_guides_exists(self):
         text = "\n".join((ROOT / p).read_text(encoding="utf-8") for p in ("README.md", "docs/self-hosting.md"))
