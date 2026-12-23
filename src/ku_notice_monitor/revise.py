@@ -19,7 +19,9 @@ def _squeeze(text: str) -> tuple[str, list[int]]:
 
 def _is_cut(text: str, other: str, known: bool | None) -> bool:
     """RSS는 태그까지 세어 300자에서 자른다. 기록이 없는 옛 글은 길이로 짐작한다."""
-    return 200 <= len(text) <= 310 or len(other) > len(text) + 100 if known is None else known
+    if known is not None:
+        return known
+    return len(text) <= 310 and (len(text) >= 200 or len(other) > len(text) + 100)
 
 
 def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
@@ -31,8 +33,6 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     # 잘린 글의 뒤쪽은 견주지 않는다. 다 읽은 글이면 끝에 덧붙이거나 뺀 말도 바뀐 점이다.
     if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
-    if new_cut:
-        before = before[: len(after) + 200]
     after = after[: len(before) + (200 if old_cut else 2000)]
     added: list[str] = []
     removed: list[str] = []

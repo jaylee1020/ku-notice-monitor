@@ -196,6 +196,9 @@ def test_a_migrated_row_without_a_deadline_does_not_stop_the_board(phone):
         ("1차 12. 31.까지, 2차 2027. 1. 15.까지", "1차 12. 31.까지, 2차 2027. 1. 15.까지"),
         ("예산 소진 시까지", "예산 소진 시까지"),
         ("1월 5일(화)", "2027년 1월 5일(화)"),
+        ("마감일: 2026. 12. 31.(목) 18:00", "12월 31일(목) 18:00"),
+        ("모집기간: 2026. 12. 21. ~ 12. 31.", "12월 31일(목)"),
+        ("2026. 12. 31.(목) 18:00까지 제출", "12월 31일(목) 18:00"),
         # 다 읽지 못했거나 조건이 붙었으면 원문을 그대로 보여 준다.
         ("2026. 12. 28. ~ 31.", "2026. 12. 28. ~ 31."),
         ("2026. 12. 28.(월) 10:00 ~ 17:00", "2026. 12. 28.(월) 10:00 ~ 17:00"),
@@ -231,7 +234,7 @@ def test_a_different_correction_is_sent_even_after_another_one(phone):
     assert send(phone.db, "235:9#rev:b", f"[수정] {title}", second) == 1
 
 
-@pytest.mark.parametrize("mark", ["[모집 취소]", "[마감 연장]"])
+@pytest.mark.parametrize("mark", ["[모집 취소]", "[마감 연장]", "[추가]", "[신청마감]", "[모집종료]", "(마감)"])
 @pytest.mark.parametrize("body", [LONG, ""])
 def test_news_in_the_title_alone_reaches_everyone(phone, mark, body):
     title = "2027학년도 동문 장학생 모집 안내"
@@ -240,6 +243,11 @@ def test_news_in_the_title_alone_reaches_everyone(phone, mark, body):
     assert send(phone.db, "235:9#rev:a", f"[수정] {mark} {title}", body) == 1
     # 학과가 취소·연장 소식을 새 글로 올릴 때도 같다.
     assert send(phone.db, "775:3", f"{mark} {title}", body, board="컴퓨터공학부") == 0
+
+
+def test_spacing_in_the_title_is_not_news(phone):
+    assert send(phone.db, "235:1", "2027학년도 동문 장학생 추가모집 안내", LONG) == 1
+    assert send(phone.db, "407:1", "2027학년도 동문 장학생 추가 모집 안내", LONG, board="전기전자공학부") == 0
 
 
 def test_a_deadline_note_in_the_copied_title_is_not_news(phone):
@@ -262,6 +270,7 @@ def test_a_correction_beyond_the_stored_part_of_the_copy_is_sent(phone):
     "a,b,different",
     [
         ("12월 31일(목) 밤 12시", "12월 31일(목) 24:00", False),
+        ("12월 31일(목) 밤 23:59", "12월 31일(목) 23:59", False),
         ("12월 31일(목) 자정", "12월 31일(목) 24:00", False),
         ("12월 31일(목) 낮 12시", "12월 31일(목) 밤 12시", True),
         ("12월 31일(목) 오후 6시", "12월 31일(목) 18:00", False),
@@ -296,6 +305,17 @@ def test_a_text_kept_before_cuts_were_recorded_is_not_news():
     old = "대상: 재학생. " + "가나다라 " * 28
     assert what_changed("안내", old, "안내", old + "예전부터 있던 뒤쪽 글 " * 60, "2026-12-15") == ""
     assert "취소" in what_changed("안내", old, "안내", old + "모집이 취소되었습니다.", "2026-12-15")
+    long = old * 6
+    assert 310 < len(long) < 2000
+    assert what_changed("안내", long, "안내", long + "모집이 취소되었습니다. 환불은 " * 9, "2026-12-15")
+
+
+def test_a_deletion_seen_only_through_the_first_300_characters():
+    paragraph = "지워질 문단에는 현장 접수 장소와 준비물이 적혀 있습니다. " * 9
+    head, tail = "가나다라 마바사 " * 5, "".join(f"{i}번째 문장은 그대로 남습니다. " for i in range(50))
+    old, new = head + paragraph + tail, (head + tail)[:290]
+    change = what_changed("안내", old, "안내", new, "2026-12-15", old_cut=False, new_cut=True)
+    assert change.startswith("본문에서 빠졌어요")
 
 
 def test_a_paragraph_removed_from_a_long_notice_does_not_show_old_text_as_new():
@@ -313,6 +333,10 @@ def test_a_paragraph_removed_from_a_long_notice_does_not_show_old_text_as_new():
         "1~4학년 재학생, 4학년 2학기 제외",
         "재학생, 4학년 2학기 재학생 제외",
         "2학년, 3학년, 4학년 2학기 제외",
+        # 누가 제외인지 알 수 없는 목록은 아무도 막지 않는다.
+        "전체 학생 (졸업예정자, 4학년 2학기 제외)",
+        "재학생 (1학년, 4학년 2학기 재학생 제외)",
+        "학부생 (휴학생, 4학년 2학기 제외)",
     ],
 )
 def test_the_people_before_an_excluded_semester_are_still_invited(target):

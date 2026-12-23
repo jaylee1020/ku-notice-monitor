@@ -134,6 +134,11 @@ def find_deadline(title: str, body: str, published: str) -> str:
     return _show(last, base) if last else ""
 
 
+_PLAIN_RE = re.compile(
+    r"부터|까지|이내|마감|신청|접수|제출|모집|지원|응모|등록|원서|서류|기한|기간|일시|일|[\s.,:()]"
+)
+
+
 def tidy(raw: str, published: str) -> str:
     """다른 데서 읽은 마감 문구를 같은 모양으로 적는다.
 
@@ -146,7 +151,7 @@ def tidy(raw: str, published: str) -> str:
     rest = raw
     for found in reversed(dates):
         rest = rest[: found.start] + " " + rest[found.end :]
-    if re.sub(r"부터|까지|마감|신청|접수|기한|기간|[\s.,:()]", "", rest):
+    if _PLAIN_RE.sub("", rest):
         return ""
     # "12. 28.부터 1. 5.까지"의 앞 날짜는 마감이 아니다.
     last = [d for d in dates if d.until or d.spanned] or dates
@@ -183,7 +188,7 @@ def _minutes(time: str) -> int | None:
     if not m:
         return {"정오": 720, "자정": 1440}.get(time)
     hour = int(m[1])
-    if time.startswith("밤") or (hour < 12 and time.startswith(("오후", "낮"))):
+    if (hour <= 12 and time.startswith("밤")) or (hour < 12 and time.startswith(("오후", "낮"))):
         hour += 12
     return hour * 60 + int(m[2] or 0)
 

@@ -308,7 +308,8 @@ _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*
 _REPOST_WINDOW_DAYS = 30
 # 제목에서 이 말이 새로 보이면 같은 공지라도 새 소식이다.
 _TITLE_NEWS_RE = re.compile(
-    r"취소|연장|연기|중단|변경|정정|재공고|재모집|추가\s*(?:모집|선발|신청|접수)|조기\s*마감|(?:모집|접수)\s*마감|\[\s*마감\s*\]"
+    r"취소|연장|연기|중단|변경|정정|종료|재공고|재모집|추가(?:모집|선발|신청|접수)|(?:조기|모집|접수|신청)마감"
+    r"|(?<=[\[(])(?:마감|추가)(?=[\])])"
 )
 _MAJOR_BOARDS = {str(board) for major in majors.MAJORS for board in major.boards}
 _REPOST_MIN_BODY = 40
@@ -835,10 +836,11 @@ def _drop_semesters(text: str) -> str:
 
     def others(m: re.Match[str]) -> str:
         before, after = m["before"], ", ".join(re.findall(_PERSON, m["after"]))
-        # "재학생, 4학년 2학기 제외"의 재학생은 대상이고, "졸업예정자, 4학년 2학기 재학생 제외"의 졸업예정자는 아니다.
-        if before and m["who"] and not re.search(r"재학생|학년", before):
-            return f"{before} {after} {m['no']}" if after else f"{before.rstrip(' ,·ㆍ/및또는')} {m['no']}"
-        return f"{before} ; {after} {m['no']}" if after else f"{before} "
+        # "졸업예정자, 4학년 2학기 재학생 제외"의 졸업예정자는 제외지만, "재학생, 4학년 2학기 제외"의 재학생은
+        # 대상일 수 있다. 어느 쪽인지 모르면 대상으로도 제외로도 읽지 않는다.
+        if m["who"] and not re.search(r"재학생|학년", before):
+            after = ", ".join([*re.findall(_PERSON, before), *([after] if after else [])])
+        return f" ; {after} {m['no']}" if after else " "
 
     return _SEMESTER_LIMIT_RE.sub(others, text)
 
@@ -1299,6 +1301,10 @@ def _title_key(title: str) -> str:
     return re.sub(r"안내|공고|공지|시행|[\W_]+", "", text).casefold()
 
 
+def _title_news(title: str) -> set[str]:
+    return set(_TITLE_NEWS_RE.findall("".join(title.split())))
+
+
 def _same_text(a: str, b: str) -> bool:
     """짧은 글의 대부분이 긴 글에 들어 있고 차수와 날짜가 어긋나지 않으면 옮겨 적은 글이다."""
     short, long = sorted((a, b), key=len)
@@ -1340,7 +1346,7 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
         key = str(row["key"])
         if key.partition("#rev:")[0] == base or not key[:1].isdigit() or _title_key(row["title"]) != title:
             continue
-        if set(_TITLE_NEWS_RE.findall(n.title)) - set(_TITLE_NEWS_RE.findall(row["title"])):
+        if _title_news(n.title) - _title_news(row["title"]):
             continue
         if conflict((deadline, n.published), (row["deadline"], row["published"])):
             continue
