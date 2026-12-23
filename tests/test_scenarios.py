@@ -26,6 +26,7 @@ from ku_notice_monitor.dialog import handle
 from ku_notice_monitor.ops import backup_db, health_check, restore_db, write_heartbeat
 from ku_notice_monitor.select import Facts, Notice, local_facts, publish
 from ku_notice_monitor.store import KST, connect
+from scripts import ops as ops_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 TODAY = datetime.now(KST).date()
@@ -279,6 +280,17 @@ class TestDelivery:
         assert phone.receive() == []
         text = "\n".join(phone.receive(at=time.time() + 86400 * 2))
         assert [text.count(f"장학생 모집 {i}호\n") for i in range(12)] == [1] * 12
+
+    def test_weekly_digest_student_hears_before_the_deadline(self, phone, school):
+        """요약은 닷새 뒤에 가고 접수는 이틀 뒤에 끝난다."""
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        phone.tap("알림 방식 선택", "주간 요약", "월화수목금토일"[(TODAY.weekday() + 5) % 7])
+        school.write(235, "이전 공지")
+        school.visit(phone.db, 235)
+        end = TODAY + timedelta(days=2)
+        school.write(235, "재단 장학생 모집", f"신청기간: {end:%Y. %m. %d.} 18:00까지")
+        school.visit(phone.db, 235)
+        assert "재단 장학생 모집" in "\n".join(phone.receive())
 
     def test_summary_after_a_long_outage_lists_every_matching_notice(self, phone, school):
         phone.join("컴퓨터공학부", "1학년", "재학", "장학")
@@ -595,6 +607,23 @@ class TestOperation:
             asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
         assert "학생이 보낸 메시지를 받지 못하고" in reports[1] and "웹훅" in reports[1]
         assert reports[3] == "[]"
+
+    def test_operator_is_told_when_the_bot_stops(self, tmp_path, monkeypatch):
+        path, sent = tmp_path / "ku.sqlite3", []
+        connect(str(path)).close()
+
+        async def call(self, method: str, **payload):
+            sent.append((method, payload))
+            return True
+
+        monkeypatch.setattr(runtime.Telegram, "call", call)
+        monkeypatch.setenv("OPERATOR_CHAT_ID", "77")
+        monkeypatch.delenv("HEARTBEAT_PATH", raising=False)
+        for status in ("ok", "stopped", "stopped", "ok", "ok"):
+            write_heartbeat(Path(f"{path}.heartbeat.json"), {"status": status, "boards_ok": 44, "boards_failed": 0})
+            ops_cli.main(["health", "--db", str(path), "--notify"])
+        assert [(m, p["chat_id"]) for m, p in sent] == [("sendMessage", 77)] * 2
+        assert "멈춰" in sent[0][1]["text"] and "정상" in sent[1][1]["text"]
 
     def test_starting_a_second_bot_says_why_it_stops(self, tmp_path, monkeypatch):
         path = tmp_path / "ku.sqlite3"

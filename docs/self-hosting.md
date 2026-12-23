@@ -12,23 +12,51 @@
 
 ## 2. 설치와 환경변수 설정
 
-저장소 루트를 작업 디렉터리로 사용한다.
+기존 v1 DB가 있으면 설치한 뒤 켜기 전에 [8장](#8-무손실-마이그레이션-체크리스트)대로 옮긴다.
+
+### 봇 만들기
+
+1. 텔레그램에서 [@BotFather](https://t.me/BotFather)에게 `/newbot`을 보내고 이름과 아이디(`…bot`)를 정한다. 답으로 온 토큰은 비밀번호처럼 다룬다.
+2. `/setjoingroups`에서 `Disable`을 고른다. 건대봇은 개인 대화에서만 동작한다.
+3. 명령 메뉴와 소개 글은 봇이 켜질 때 스스로 등록한다. 프로필 사진만 `/setuserpic`으로 넣는다.
+
+학생에게는 `https://t.me/<봇 아이디>` 링크를 알려 준다.
+
+### 서버에 설치하기
+
+전용 계정에는 집 폴더가 있어야 한다. `uv`가 캐시와 Python을 그곳에 두기 때문이다. DB와 백업도 같은 폴더에 둔다.
 
 ```sh
-uv sync --locked
+sudo useradd --system --create-home --home-dir /var/lib/ku-notice-monitor --shell /usr/sbin/nologin kubot
+sudo chmod 700 /var/lib/ku-notice-monitor
+sudo git clone https://github.com/jaylee1020/ku-notice-monitor.git /opt/ku-notice-monitor
+sudo chown -R kubot:kubot /opt/ku-notice-monitor
+cd /opt/ku-notice-monitor
+sudo -u kubot -H /usr/local/bin/uv sync --locked
+sudo install -o kubot -g kubot -m 600 .env.example /etc/ku-notice-monitor.env
 ```
 
-환경변수 템플릿은 [`.env.example`](../.env.example)에 정리되어 있다. 봇은 `.env` 파일을 **자동으로 읽지 않으므로**, 셸 `export`, `systemd`의 `EnvironmentFile`, 컨테이너 env 등으로 직접 주입해야 한다.
+`/etc/ku-notice-monitor.env`를 열어 두 값을 채운다. `DATABASE_PATH`는 절대 경로로 적는다. 상대 경로면 실행한 폴더마다 다른 DB를 쓴다.
 
 ```sh
-cp .env.example /etc/ku-notice-monitor.env
-chmod 600 /etc/ku-notice-monitor.env
+TELEGRAM_BOT_TOKEN=<BotFather가 준 토큰>
+DATABASE_PATH=/var/lib/ku-notice-monitor/ku-v2.sqlite3
 ```
 
-권장 보안 설정:
+아래 문서의 관리 명령은 모두 전용 계정과 이 환경변수로 실행한다. 다른 계정으로 만들거나 복구한 DB는 봇이 열지 못한다. 짧게 쓰도록 셸에 함수를 만들어 둔다(다시 접속하면 다시 만든다). 전용 계정을 쓰지 않는 환경이면 `kubot` 대신 `uv run python`을 쓴다.
 
-- 환경변수 파일과 SQLite DB(`DATABASE_PATH`) 및 백업 파일은 전용 실행 계정만 읽을 수 있도록 권한을 제한한다(`chmod 600`).
-- DB에는 사용자 프로필·관심사·발송 이력이 평문으로 저장된다.
+```sh
+cd /opt/ku-notice-monitor
+kubot() { sudo -u kubot -H /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python "$@"; }
+```
+
+켜기 전에 점검한다. 메시지는 보내지 않는다.
+
+```sh
+kubot scripts/preflight.py --new --all-boards
+```
+
+환경변수 템플릿은 [`.env.example`](../.env.example)에 정리되어 있다. 봇은 `.env` 파일을 **자동으로 읽지 않으므로**, `uv run --env-file`, `systemd`의 `EnvironmentFile`, 컨테이너 env 등으로 직접 주입해야 한다. DB에는 사용자 프로필·관심사·발송 이력이 평문으로 저장되므로 환경변수 파일, DB, 백업은 전용 계정만 읽게 둔다.
 
 ### 지원 환경변수
 
@@ -40,6 +68,7 @@ chmod 600 /etc/ku-notice-monitor.env
 | `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `LOG_FORMAT` | `text` | `text` 또는 구조화 `json` |
 | `HEARTBEAT_PATH` | `<DATABASE_PATH>.heartbeat.json` | 원자적 상태 기록 JSON 경로 |
+| `OPERATOR_CHAT_ID` | (비어 있음) | `ops.py health --notify`가 문제를 알릴 텔레그램 대화 번호 |
 | `GEMINI_API_KEY` | (비어 있음) | 비워 두면 API 호출 0회(로컬 규칙 모드) |
 | `GEMINI_MODEL` | `gemini-helium` | 공지당 1회 공유 요약 모델 |
 | `GEMINI_DECISION_MODEL` | `gemini-decision-2` | 후보별 개인화 판정 모델 |
@@ -101,27 +130,38 @@ sudo systemctl status ku-notice-monitor
 sudo journalctl -u ku-notice-monitor -f
 ```
 
+켜진 뒤 첫 수집에서는 게시판마다 기준만 잡고 알림을 보내지 않는다. 그다음에 올라온 공지부터 보낸다. 봇에게 `/start`를 보내 답이 오면 정상이다.
+
+새 버전으로 올릴 때는 백업하고, 코드를 받아 다시 시작한다.
+
+```sh
+kubot scripts/ops.py backup --keep 14
+sudo -u kubot -H git pull --ff-only
+sudo -u kubot -H /usr/local/bin/uv sync --locked
+sudo systemctl restart ku-notice-monitor
+```
+
 `SIGTERM` 또는 `SIGINT`를 받으면 진행 중인 발송을 최대 22초 기다려 기록하고 나머지 작업을 정리한 뒤 heartbeat 종료 상태를 기록하고 DB를 안전하게 닫는다. `TimeoutStopSec`는 30초보다 줄이지 않는다.
 
 ## 5. 운영 CLI (`scripts/ops.py`)
 
-기본 `--db`는 `DATABASE_PATH` 환경변수, 미지정 시 `ku-v2.sqlite3`이다.
+`kubot`은 [2장](#서버에-설치하기)에서 만든 함수다. 기본 `--db`는 `DATABASE_PATH` 환경변수, 미지정 시 `ku-v2.sqlite3`이다.
 
 ```sh
 # 1) 상태 점검 (정상이면 exit 0, 이상 시 exit 1)
-uv run python scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json]
+kubot scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json] [--notify]
 
 # 2) 온라인 백업 (WAL 안전, integrity_check 검증, 권한 0600, 오래된 정기 백업 자동 정리, 복구 전 안전 백업은 유지)
-uv run python scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]
+kubot scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]
 
 # 3) 검증된 복구 (기본으로 기존 DB 안전 백업 생성 후 복구)
-uv run python scripts/ops.py restore BACKUP [--db PATH] [--no-safety-backup]
+kubot scripts/ops.py restore BACKUP [--db PATH] [--no-safety-backup]
 
 # 4) 읽기 전용 통계 조회
-uv run python scripts/ops.py stats [--db PATH] [--json]
+kubot scripts/ops.py stats [--db PATH] [--json]
 
 # 5) 만료된 캐시 행 정리 (people/posts/mail/receipts/reservations는 절대 삭제하지 않음)
-uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days N]
+kubot scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days N]
 ```
 
 ## 6. 로그와 헬스체크 모니터링
@@ -131,15 +171,17 @@ uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days
 - 봇은 시작 직후와 각 수집 주기 완료 시 `HEARTBEAT_PATH`(기본 `<DATABASE_PATH>.heartbeat.json`)를 원자적으로 갱신(`0600`)한다. 기록 항목에는 시각(`ts`, `kst`), `boards_ok`, `boards_failed`, `crawl_duration_sec`, `pending_mail`, `active_users` 등이 포함된다.
 - `ops.py health`는 DB를 읽기 전용으로 열어 `PRAGMA quick_check`, 통계, heartbeat 경과 시간을 확인한다. 봇이 종료된 상태이거나, 게시판 절반 이상을 읽지 못했거나, 한 게시판을 24시간 넘게 읽지 못했거나, 학생이 보낸 메시지를 받아 오지 못했을 때도 이상으로 본다. 읽지 못한 게시판 이름은 `failing_boards`에 남는다. 기본 `--max-stale`는 `2400`초(40분)다.
 
-`cron` 정기 백업·헬스체크 예시(`kubot` 사용자 crontab):
+봇이 멈추면 학생은 공지가 없는 줄 안다. 운영자가 먼저 알 수 있게 점검 결과를 운영자의 텔레그램으로 받는다. 봇에게 `/id`를 보내 나온 번호를 `/etc/ku-notice-monitor.env`의 `OPERATOR_CHAT_ID`에 넣고, 아래 `cron`을 등록한다(`sudo crontab -u kubot -e`).
 
 ```cron
 # 매일 새벽 04:10 온라인 백업 (최근 14개 보관)
-10 4 * * * cd /opt/ku-notice-monitor && /usr/local/bin/uv run --no-sync python scripts/ops.py backup --db /var/lib/ku-notice-monitor/ku-v2.sqlite3 --dir /var/lib/ku-notice-monitor/backups --keep 14
+10 4 * * * cd /opt/ku-notice-monitor && /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python scripts/ops.py backup --keep 14
 
-# 30분마다 헬스체크 (이상 시 exit 1, stderr/로그로 알림 연결)
-*/30 * * * * cd /opt/ku-notice-monitor && /usr/local/bin/uv run --no-sync python scripts/ops.py health --db /var/lib/ku-notice-monitor/ku-v2.sqlite3 --json >> /var/log/ku-notice-monitor-health.jsonl 2>&1
+# 30분마다 점검하고, 문제가 생기거나 풀리면 운영자에게 알림
+*/30 * * * * cd /opt/ku-notice-monitor && /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python scripts/ops.py health --notify > /var/lib/ku-notice-monitor/health.log 2>&1
 ```
+
+`--notify`는 봇 프로세스를 거치지 않고 직접 보내므로 봇이 멈춰도 알림이 온다. 같은 문제는 하루에 한 번만 다시 알린다. 디스크가 가득 차 알린 내용을 적지 못하면 점검할 때마다 알린다. 서버 자체가 꺼지거나 인터넷이 끊기면 알림도 오지 않는다. 알린 내용은 `<DATABASE_PATH>.alert.json`에 남는다.
 
 `prune`은 봇 실행 중 24시간마다 자동으로 수행되지만, 보관 기간을 달리 조정하려면 `scripts/ops.py prune`을 수동 실행할 수 있다.
 
@@ -150,31 +192,26 @@ uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days
 WAL 모드 실행 중에도 안전하게 백업할 수 있다.
 
 ```sh
-uv run python scripts/ops.py backup \
-  --db /var/lib/ku-notice-monitor/ku-v2.sqlite3 \
-  --dir /var/lib/ku-notice-monitor/backups \
-  --keep 14
+kubot scripts/ops.py backup --keep 14
 ```
 
-백업 과정은 임시 파일(`0600`)에 SQLite 온라인 `backup()` API로 복제한 뒤 `PRAGMA integrity_check == 'ok'`를 통과해야만 원자적으로 교체한다. 가능하면 백업 파일을 주기적으로 다른 저장소(오프사이트)에도 복사해 둔다.
+백업은 DB 옆의 `backups/`에 쌓이고, `--keep`보다 오래된 것은 지운다. 기본은 7개이므로 직접 백업할 때도 `cron`과 같은 수를 적는다. 백업 과정은 임시 파일(`0600`)에 SQLite 온라인 `backup()` API로 복제한 뒤 `PRAGMA integrity_check == 'ok'`를 통과해야만 원자적으로 교체한다. 가능하면 백업 파일을 주기적으로 다른 저장소(오프사이트)에도 복사해 둔다.
 
 ### 검증된 복구
 
 1. 실행 중인 봇을 먼저 중지한다(`sudo systemctl stop ku-notice-monitor`).
 2. 백업 파일로 복구한다(기본으로 기존 DB의 안전 백업이 먼저 생성된다). 봇이 실행 중이면 복구를 거부한다. 기존 DB가 손상돼 백업할 수 없으면 원본 바이트를 `backups/*-pre-restore-*.damaged`로 보관한다.
    ```sh
-   uv run python scripts/ops.py restore \
-     /var/lib/ku-notice-monitor/backups/ku-v2-YYYYMMDD-HHMMSS.sqlite3 \
-     --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   kubot scripts/ops.py restore /var/lib/ku-notice-monitor/backups/ku-v2-YYYYMMDD-HHMMSS.sqlite3
    ```
    `restore`는 백업의 `integrity_check`, `user_version >= 200`, 필수 테이블(`people`, `posts`, `mail`, `receipts`, `cursor_state`)을 먼저 검증하므로 손상되거나 잘못된 파일로는 대상 DB를 덮어쓰지 않는다.
 3. 복구한 DB의 사용자 수와 공지 수를 확인한다.
    ```sh
-   uv run python scripts/ops.py stats --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   kubot scripts/ops.py stats
    ```
 4. 봇을 다시 시작하고(`sudo systemctl start ku-notice-monitor`) 첫 수집이 끝난 뒤 상태를 점검한다. 봇이 멈춘 동안에는 `health`가 이상으로 표시된다.
    ```sh
-   uv run python scripts/ops.py health --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   kubot scripts/ops.py health
    ```
 
 ## 8. 무손실 마이그레이션 체크리스트
@@ -182,13 +219,16 @@ uv run python scripts/ops.py backup \
 ### v1 → v2 (`user_version` 1~5 → 201)
 
 기존 봇과 DB 쓰기를 멈춘 뒤 실행한다. 리허설과 최종 이관의 대상 경로는 다르게 잡는다.
-기존 웹훅이 있다면 전환 전에 해제한다. 토큰은 실행 환경에서 주입한다.
+기존 웹훅이 있다면 전환 전에 해제한다. 원본은 전용 계정이 읽을 수 있는 폴더에 복사해서 쓴다. `-wal` 파일이 있으면 함께 복사해야 마지막 기록이 빠지지 않는다.
 
 ```sh
-export DATABASE_PATH=/path/ku-v2.sqlite3
-uv run python scripts/migrate.py /path/service.sqlite3 "$DATABASE_PATH" &&
-uv run python scripts/verify_migration.py /path/service.sqlite3 "$DATABASE_PATH" &&
-uv run python scripts/preflight.py --all-boards
+sudo install -d -o kubot -g kubot -m 700 /var/lib/ku-notice-monitor/v1
+sudo sh -c 'install -o kubot -g kubot -m 600 /path/service.sqlite3* /var/lib/ku-notice-monitor/v1/'
+V1=/var/lib/ku-notice-monitor/v1/service.sqlite3
+V2=/var/lib/ku-notice-monitor/ku-v2.sqlite3
+kubot scripts/migrate.py "$V1" "$V2" &&
+kubot scripts/verify_migration.py "$V1" "$V2" &&
+kubot scripts/preflight.py --all-boards
 ```
 
 - 이관 전 출력되는 자동 백업(기본 대상 폴더의 `backups/`, 권한 0600)과 원본을 보관한다.
@@ -208,16 +248,16 @@ uv run python scripts/preflight.py --all-boards
 
 ```sh
 # 전체 활성 게시판 점검
-uv run python scripts/check_feeds.py
+kubot scripts/check_feeds.py
 
 # 특정 게시판 ID만 점검 (반복 지정 가능)
-uv run python scripts/check_feeds.py --board 234 --board 235
+kubot scripts/check_feeds.py --board 234 --board 235
 
 # www.konkuk.ac.kr 게시판 ID 범위 스캔
-uv run python scripts/check_feeds.py --scan-konkuk 230-260
+kubot scripts/check_feeds.py --scan-konkuk 230-260
 
 # 추가 URL 및 JSON 리포트
-uv run python scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do
+kubot scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do
 ```
 
 모든 점검 대상이 정상이면 종료 코드 `0`, 실패가 있으면 `1`을 반환한다. 수동 실행용 워크플로인 [`.github/workflows/feed-check.yml`](../.github/workflows/feed-check.yml)에서도 같은 CLI를 호출한다.

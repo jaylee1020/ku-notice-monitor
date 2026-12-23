@@ -3,6 +3,7 @@
 import sqlite3
 from datetime import date, datetime, timedelta
 
+from .brief import quoted
 from .deadline import days_left, show_day
 from .store import DEFAULT_DIGEST_DAY, DEFAULT_DIGEST_HOUR, KST
 
@@ -65,11 +66,15 @@ def card(
     deadline: str,
     reason: str,
     today: date | None = None,
+    early: bool = False,
 ) -> dict:
+    """early: 요약으로 받는 학생에게 요약보다 먼저 보내는 공지."""
     lines = [f"📌 {title[:240]}", f"{board} · {published or '날짜 미상'}"]
     if deadline:
         left = time_left(deadline, published or "", today or datetime.now(KST).date())
         lines.append(f"⏰ 마감 · {deadline[:100]}{left}")
+        if early and "지났어요" not in left:
+            lines.append("마감이 가까워 요약보다 먼저 보내요.")
     if summary and summary.strip() != title.strip():
         lines.extend(["", summary[:900]])
     else:
@@ -114,7 +119,9 @@ def preview(user: sqlite3.Row, profile: dict, registered: bool) -> dict:
     today = datetime.now(KST).date()
     topic = next((str(x).strip()[:24] for x in profile.get("interests") or [] if str(x).strip()), "")
     title = f"{topic or '장학금'} 프로그램 신청 안내"
-    reason = f"관심 분야 ‘{topic}’과 관련된 공지예요." if topic else "관심 분야를 장학으로 설정한 경우예요."
+    reason = "관심 분야를 장학으로 설정한 경우예요."
+    if topic:
+        reason = f"관심 분야 {quoted(topic, '과', '와')} 관련된 공지예요."
     sample = card(
         0,
         title,
@@ -156,7 +163,7 @@ def notification_check(user: sqlite3.Row, registered: bool) -> dict:
     else:
         reason = "설정한 조건에 맞는 새 공지가 있을 때만 보내드려요."
         if user["mode"] in ("daily", "weekly"):
-            reason += " 요약 시각까지 기다려 주세요."
+            reason += " 요약 시각에 모아서 보내고, 요약 날이나 그 전에 마감하는 공지는 바로 보내요."
         start, end = user["start"], user["end"]
         hour = datetime.now(KST).hour
         if start is not None and end is not None and (hour - start) % 24 < (end - start) % 24:

@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 
 from . import grade, phrases
+from .brief import quoted
 from .crawl import catalog
 from .messages import WEEKDAYS, format_delivery, notification_check, notification_sample, preview, reply, welcome
 from .messages import card as card
@@ -26,8 +27,8 @@ from .search import (
     resolve_period,
     run_search,
 )
-from .select import has_term, quoted
-from .store import KST, next_digest_due
+from .select import has_term
+from .store import KST, hurry, next_digest_due
 
 COMMANDS = {
     "start": "처음 시작하거나 이어서 설정하기",
@@ -105,6 +106,7 @@ def _digest_menu(mode: str, hour: int, day: int, notice: str | None = None) -> d
     if mode in ("daily", "weekly"):
         nxt = datetime.fromtimestamp(next_digest_due(time.time(), mode, hour, day), KST)
         lines.append(f"다음 요약 예정: {nxt:%m/%d} ({WEEKDAYS[nxt.weekday()]}) {nxt:%H:%M}")
+        lines.append("요약 날이나 그 전에 마감하는 공지는 바로 보내요.")
     lines.append("새 공지가 있을 때만 보내요. 요약을 고르면 아래에서 시간을 바꿀 수 있어요.")
     if notice:
         lines.extend(["", notice])
@@ -136,8 +138,9 @@ def _digest_menu(mode: str, hour: int, day: int, notice: str | None = None) -> d
 
 def _apply_digest(db: sqlite3.Connection, uid: int, mode: str, hour: int, day: int) -> None:
     db.execute("update people set mode=?, digest_hour=?, digest_day=? where chat=?", (mode, hour, day, uid))
-    due = 0.0 if mode == "immediate" else next_digest_due(time.time(), mode, hour, day)
+    due = next_digest_due(time.time(), mode, hour, day)
     db.execute("update mail set due=? where chat=? and sent is null and payload is null", (due, uid))
+    hurry(db, uid)
 
 
 def _exclude_menu(excludes: list[str], has_profile: bool, notice: str | None = None) -> dict:
@@ -606,6 +609,9 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         if button and text == "notify:test" and registered:
             return notification_sample()
         return notification_check(user, registered)
+    if text == "/id":
+        # 운영자가 OPERATOR_CHAT_ID에 넣을 번호. 학생에게는 필요 없어 도움말에 적지 않는다.
+        return reply(f"이 대화의 번호예요.\n\n{uid}", ("처음 화면", "/start"))
     if text == "/unsubscribe":
         return reply(
             "잠시 쉬고 싶다면 일시정지를 누르세요. 내 정보는 그대로 남아요.\n\n"

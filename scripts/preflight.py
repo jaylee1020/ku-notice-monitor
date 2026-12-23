@@ -134,14 +134,19 @@ def check_env(env: Mapping[str, str], db_override: Path | None = None) -> tuple[
     return checks, db_path, token
 
 
-def check_database(db_path: Path) -> list[dict[str, Any]]:
+def check_database(db_path: Path, *, new: bool = False) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
+    if new and not db_path.exists():
+        folder = db_path.resolve().parent
+        if not folder.is_dir() or not os.access(folder, os.W_OK):
+            return [_result("DB 폴더", STATUS_FAIL, f"폴더가 없거나 쓸 수 없습니다: {folder}")]
+        return [_result("DB 폴더", STATUS_PASS, f"처음 켤 때 새 DB를 만듭니다: {db_path}")]
     if not db_path.exists() or not db_path.is_file():
         checks.append(
             _result(
                 "DB 파일 · 버전 · 무결성",
                 STATUS_FAIL,
-                f"DB 파일이 없습니다: {db_path} (이관 전이라면 scripts/migrate.py 먼저 실행)",
+                f"DB 파일이 없습니다: {db_path} (처음 설치라면 --new, 이관 전이라면 scripts/migrate.py 먼저 실행)",
             )
         )
         return checks
@@ -387,13 +392,14 @@ async def run_preflight(
     sample_size: int = DEFAULT_SAMPLE_SIZE,
     all_boards: bool = False,
     skip_network: bool = False,
+    new: bool = False,
     boards: list[dict[str, Any]] | None = None,
     http: aiohttp.ClientSession | None = None,
     reader: Reader | None = None,
 ) -> dict[str, Any]:
     resolved_env = os.environ if env is None else env
     checks, resolved_db, token = check_env(resolved_env, db_override=db_path)
-    checks.extend(check_database(resolved_db))
+    checks.extend(check_database(resolved_db, new=new))
 
     board_catalog = catalog() if boards is None else boards
     effective_sample = len(board_catalog) if all_boards else sample_size
@@ -452,6 +458,7 @@ def format_report(report: dict[str, Any], *, as_json: bool = False) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="건대봇 v2 재가동 사전 점검 CLI")
     parser.add_argument("--db", type=Path, default=None, help="점검할 SQLite DB 경로 (기본: DATABASE_PATH)")
+    parser.add_argument("--new", action="store_true", help="처음 설치: DB 파일이 아직 없어도 됨")
     parser.add_argument(
         "--sample",
         type=int,
@@ -474,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
             sample_size=args.sample,
             all_boards=args.all_boards,
             skip_network=args.skip_network,
+            new=args.new,
         )
     )
     print(format_report(report, as_json=args.json))

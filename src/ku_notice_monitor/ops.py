@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,6 +23,7 @@ REQUIRED_V2_TABLES = frozenset({"people", "posts", "mail", "receipts", "cursor_s
 MIN_V2_SCHEMA_VERSION = 200
 BOARD_DOWN_SEC = 86400
 DEFAULT_MAX_STALE_SEC = 2400
+ALERT_AGAIN_SEC = 86400
 DEFAULT_BACKUP_KEEP = 7
 
 _BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
@@ -400,6 +401,17 @@ def write_heartbeat(path: Path, payload: dict[str, object]) -> None:
         raise
 
 
+def starting_since(path: Path | None) -> float:
+    """켜지다가 거듭 죽는 봇도 기록은 늘 새것이다. 처음 켜기 시작한 때를 이어받아 헤매는 시간을 잰다."""
+    now = time.time()
+    try:
+        before = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return now
+    since = before.get("since") if isinstance(before, dict) and before.get("status") == "starting" else None
+    return float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) else now
+
+
 def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     """Collect read-only operational metrics from a v2 database connection."""
     tables = _table_names(db)
@@ -475,11 +487,14 @@ def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     }
 
 
-def _crawl_issues(heartbeat: dict[str, object]) -> list[str]:
+def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
     """A fresh heartbeat only means that the process ran. Also check that it reads the boards."""
     if heartbeat.get("status") == "stopped":
-        return ["봇이 멈춰 있습니다 (정상 종료). 점검이 끝났다면 다시 시작하세요"]
+        return ["봇이 멈춰 있습니다. 직접 멈춘 것이 아니라면 로그에서 까닭을 보고 다시 시작하세요"]
     issues = []
+    began = heartbeat.get("since")
+    if heartbeat.get("status") == "starting" and isinstance(began, (int, float)) and time.time() - began > max_stale:
+        issues.append("봇이 켜지다가 거듭 멈추는 것 같습니다. 아직 게시판을 한 바퀴도 읽지 못했습니다. 로그를 보세요")
     ok, failed = heartbeat.get("boards_ok"), heartbeat.get("boards_failed")
     if isinstance(ok, int) and isinstance(failed, int) and 0 < failed >= ok:
         issues.append(f"게시판 {ok + failed}개 가운데 {failed}개를 읽지 못했습니다. 네트워크와 학교 사이트를 보세요")
@@ -552,19 +567,23 @@ def health_check(
                     issues.append("하트비트 파일 형식이 올바르지 않습니다")
                 else:
                     heartbeat = parsed
-                    issues.extend(_crawl_issues(parsed) + _chat_issues(parsed))
+                    issues.extend(_crawl_issues(parsed, max_stale_sec) + _chat_issues(parsed))
                     raw_ts = parsed.get("ts")
                     if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
                         issues.append("하트비트 ts 필드가 누락되었거나 올바르지 않습니다")
                     else:
                         age = max(0.0, time.time() - float(raw_ts))
                         heartbeat_age_sec = round(age, 2)
-                        if age > max_stale_sec:
+                        # 멈춘 봇의 기록이 오래되는 것은 당연하다. 새 문제로 다시 알리지 않는다.
+                        if age > max_stale_sec and parsed.get("status") != "stopped":
                             issues.append(
                                 f"하트비트가 오래되었습니다 ({heartbeat_age_sec:.0f}초 > {max_stale_sec}초)"
                             )
             except (OSError, ValueError) as exc:
                 issues.append(f"하트비트 읽기 실패: {exc}")
+        else:
+            # 봇이 한 번도 켜지지 않았거나, 다른 경로에 쓰는 기록을 찾고 있다. 어느 쪽이든 봇이 살아 있는지 알 수 없다.
+            issues.append(f"봇이 실행된 기록이 없습니다: {hb_path}. 봇을 켰는지, HEARTBEAT_PATH가 같은지 확인하세요")
 
     return {
         "ok": len(issues) == 0,
@@ -573,6 +592,48 @@ def health_check(
         "heartbeat": heartbeat,
         "heartbeat_age_sec": heartbeat_age_sec,
     }
+
+
+def _alert_message(issues: list[str], told: dict[str, object]) -> str:
+    """운영자에게 보낼 말. 이미 알린 문제만 있으면 하루에 한 번만 다시 알린다."""
+    known = told.get("issues")
+    if not issues:
+        return "✅ 건대봇이 다시 정상이에요." if known else ""
+    sent = told.get("told_at")
+    quiet = isinstance(sent, (int, float)) and time.time() - sent < ALERT_AGAIN_SEC
+    if isinstance(known, list) and set(_issue_kinds(issues)) <= set(known) and quiet:
+        return ""
+    return "🚨 건대봇에 문제가 있어요.\n\n" + "\n".join(f"· {issue}" for issue in issues)
+
+
+def _issue_kinds(issues: list[str]) -> list[str]:
+    """"3시간째"가 "4시간째"로 바뀌었다고 새 문제는 아니다."""
+    return sorted({re.sub(r"\d+", "", issue) for issue in issues})
+
+
+def alert_operator(result: dict[str, object], state_path: Path, send: Callable[[str], None]) -> bool:
+    """점검 결과가 나빠졌거나 나아졌을 때만 send로 알린다. 보내지 못하면 다음 점검 때 다시 알린다."""
+    found = result.get("issues")
+    issues = [str(issue) for issue in found] if isinstance(found, list) else []
+    told: dict[str, object] = {}
+    try:
+        parsed = json.loads(state_path.read_text(encoding="utf-8"))
+        told = parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        pass
+    heartbeat = result.get("heartbeat")
+    if not issues and isinstance(heartbeat, dict) and heartbeat.get("status") == "starting":
+        # 막 켜졌을 뿐이다. 게시판을 한 바퀴 읽어 봐야 나았는지 안다.
+        return False
+    message = _alert_message(issues, told)
+    if message:
+        send(redact_secrets(message))
+        told["told_at"] = time.time()
+    kinds = _issue_kinds(issues)
+    if message or kinds != (told.get("issues") or []):
+        # 풀린 문제는 잊어야 다시 생겼을 때 알린다.
+        write_heartbeat(state_path, {"issues": kinds, "told_at": told.get("told_at")})
+    return bool(message)
 
 
 def prune_runtime_tables(

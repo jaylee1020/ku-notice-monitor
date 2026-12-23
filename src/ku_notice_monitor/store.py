@@ -4,11 +4,14 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from .deadline import days_left
 
 KST = ZoneInfo("Asia/Seoul")
 SCHEMA_VERSION = 201
@@ -80,6 +83,50 @@ def next_digest_due(now: float, mode: str, hour: int = DEFAULT_DIGEST_HOUR, day:
     if target <= local:
         target += timedelta(days=7)
     return target.timestamp()
+
+
+# 요약을 기다리지 않고 한 건씩 먼저 보낼 공지는 발송 시각을 음수로 적는다. 다시 시도할 시각은 그 절댓값이다.
+AHEAD_OF_DIGEST = -1.0
+
+
+def _digest_of(now: float, user: sqlite3.Row) -> float:
+    return next_digest_due(now, str(user["mode"] or ""), int(user["digest_hour"]), int(user["digest_day"]))
+
+
+def delivery_due(now: float, user: sqlite3.Row, deadline: str, published: str) -> float:
+    """공지를 보낼 시각. 요약을 실제로 받는 날이나 그 전에 마감하는 공지는 요약을 기다리지 않는다."""
+    due = _digest_of(now, user)
+    if not due:
+        return due
+    arrives = datetime.fromtimestamp(due, KST)
+    start, end = user["start"], user["end"]
+    if start is not None and end is not None and (arrives.hour - start) % 24 < (end - start) % 24:
+        # 방해 금지 시간의 요약은 그 시간이 끝나야 간다.
+        arrives += timedelta(hours=(end - arrives.hour) % 24)
+    today = datetime.fromtimestamp(now, KST).date()
+    left = days_left(deadline, published, today)
+    return AHEAD_OF_DIGEST if left is not None and 0 <= left <= (arrives.date() - today).days else due
+
+
+def hurry(db: sqlite3.Connection, chat: int | None = None) -> int:
+    """요약을 기다리는 공지 가운데 그 전에 마감하는 것을 앞당긴다. 설정이 바뀌었거나 예전 판이 넣어 둔 공지도 살핀다."""
+    now = time.time()
+    waiting = db.execute(
+        """select m.chat,m.post,m.due,p.deadline,p.published,u.mode,u.digest_hour,u.digest_day,u.start,u.end
+ from mail m join people u using(chat) join posts p on p.id=m.post
+ where m.sent is null and m.payload is null and m.bundled is null and m.due>?
+ and u.mode in ('daily','weekly') and p.deadline!='' and (? is null or m.chat=?)""",
+        (now, chat, chat),
+    ).fetchall()
+    early = [
+        (AHEAD_OF_DIGEST, row["chat"], row["post"])
+        for row in waiting
+        # 나눠 보내는 요약의 나머지나 다시 시도할 요약은 다음 요약을 기다리는 것이 아니다.
+        if row["due"] == _digest_of(now, row)
+        and delivery_due(now, row, row["deadline"], row["published"] or "") == AHEAD_OF_DIGEST
+    ]
+    db.executemany("update mail set due=? where chat=? and post=?", early)
+    return len(early)
 
 
 def _migrate_v2(db: sqlite3.Connection) -> None:

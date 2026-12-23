@@ -292,11 +292,12 @@ def test_collect_stats_heartbeat_and_health_check(tmp_path):
     assert gemini["month_estimated_usd"] == pytest.approx(0.0095)
     db.close()
 
-    # Healthy DB without heartbeat file -> ok=True, heartbeat=None
+    # A bot that never ran is not healthy, even with an intact DB.
     hb_path = tmp_path / "service.sqlite3.heartbeat.json"
     res_no_hb = health_check(db_path, heartbeat_path=hb_path)
-    assert res_no_hb["ok"] is True
-    assert res_no_hb["issues"] == []
+    assert res_no_hb["ok"] is False
+    assert "실행된 기록이 없습니다" in str(res_no_hb["issues"])
+    assert health_check(db_path)["ok"] is True
     assert res_no_hb["heartbeat"] is None
     assert res_no_hb["heartbeat_age_sec"] is None
 

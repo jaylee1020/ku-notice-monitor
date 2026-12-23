@@ -9,6 +9,7 @@ import ssl
 import time
 from datetime import date, datetime
 from pathlib import Path
+from typing import NoReturn
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -20,8 +21,8 @@ from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cu
 from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
-from .ops import prune_runtime_tables, setup_logging, write_heartbeat
-from .store import connect
+from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
+from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
 _PRUNE_INTERVAL_SEC = 86400.0
@@ -186,18 +187,27 @@ def format_digest(mode: str, items: list[sqlite3.Row], today: date | None = None
     return {"text": text, "link_preview_options": {"is_disabled": True}}, selected
 
 
+def _space_out(db: sqlite3.Connection, chat: int) -> None:
+    """한 대화에는 1초에 한 통만 보낸다. 요약보다 먼저 보낼 공지의 음수 표시는 남긴다."""
+    db.execute(
+        """update mail set due=case when due<0 then min(due,-?1) else max(due,?1) end
+           where chat=?2 and sent is null and bundled is null""",
+        (time.time() + 1, chat),
+    )
+
+
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
     local = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul"))
     hour = local.hour
     row = db.execute(
-        """select m.chat,m.post,m.reason,m.attempts,m.payload,u.mode,
+        """select m.chat,m.post,m.reason,m.attempts,m.payload,m.due,u.mode,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join people u using(chat) join posts p on p.id=m.post
- where m.sent is null and m.bundled is null and m.due<=? and u.state='active' and m.attempts<8
+ where m.sent is null and m.bundled is null and abs(m.due)<=? and m.due<=? and u.state='active' and m.attempts<8
  and (u.start is null or u.end is null or u.start=u.end or (? - u.start +24)%24 >= (u.end-u.start+24)%24)
  order by m.due,m.rowid limit 1""",
-        (now, hour),
+        (now, now, hour),
     ).fetchone()
     if not row:
         return False
@@ -207,12 +217,14 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     raw_payload = row["payload"]
     mode = str(row["mode"] or "immediate")
 
-    if not raw_payload and mode in ("daily", "weekly"):
+    early = row["due"] < 0
+    if not raw_payload and mode in ("daily", "weekly") and not early:
         items = db.execute(
             """select m.chat,m.post,m.reason,m.attempts,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join posts p on p.id=m.post
- where m.chat=? and m.sent is null and m.bundled is null and m.due<=? and m.attempts<8 and m.payload is null
+ where m.chat=? and m.sent is null and m.bundled is null and m.due between 0 and ? and m.attempts<8
+ and m.payload is null
  order by m.rowid""",
             (chat, now),
         ).fetchall()
@@ -239,10 +251,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
                     "update mail set sent=?, attempts=?, due=? where chat=? and post=?",
                     (sent, nxt_attempts, next_due, chat, item["post"]),
                 )
-            db.execute(
-                "update mail set due=max(due,?) where chat=? and sent is null and bundled is null",
-                (time.time() + 1, chat),
-            )
+            _space_out(db, chat)
         return True
 
     next_attempts = row["attempts"] + 1
@@ -258,7 +267,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
                 body = None
     else:
         fields = ("post", "title", "board", "published", "url", "summary", "deadline", "reason")
-        body = card(**{k: row[k] for k in fields}, today=local.date())
+        body = card(**{k: row[k] for k in fields}, today=local.date(), early=early)
     if not isinstance(body, dict) or not body.get("text"):
         with db:
             db.execute("update mail set attempts=8 where chat=? and post=?", (chat, row["post"]))
@@ -277,11 +286,9 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     with db:
         db.execute(
             "update mail set sent=?, attempts=?,due=? where chat=? and post=?",
-            (sent, next_attempts, time.time() + delay, chat, row["post"]),
+            (sent, next_attempts, (time.time() + delay) * (-1 if early else 1), chat, row["post"]),
         )
-        db.execute(
-            "update mail set due=max(due,?) where chat=? and sent is null and bundled is null", (time.time() + 1, chat)
-        )
+        _space_out(db, chat)
     return True
 
 
@@ -362,6 +369,7 @@ async def run(db: sqlite3.Connection) -> None:
         hb_path,
         {
             "status": "starting",
+            "since": starting_since(hb_path),
             "boards_ok": 0,
             "boards_failed": 0,
             "crawl_duration_sec": 0.0,
@@ -430,6 +438,8 @@ async def run(db: sqlite3.Connection) -> None:
                             )
                     # Also recover any reserved rows left by an interrupted run.
                     try:
+                        with db:
+                            hurry(db)
                         asked = grade.ask(db)
                         if asked:
                             logger.info("새 학년 확인 요청", extra={"users": asked})
@@ -552,27 +562,43 @@ async def run(db: sqlite3.Connection) -> None:
                 pass
 
 
+def _give_up(why: str) -> NoReturn:
+    logger.error("실행 중단: " + why)
+    raise SystemExit("실행 중단 · " + why) from None
+
+
 def main() -> None:
     os.umask(0o077)
     setup_logging()
     if not (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip():
-        logger.error("실행 중단: TELEGRAM_BOT_TOKEN 미설정")
-        raise SystemExit("실행 중단 · TELEGRAM_BOT_TOKEN 미설정")
+        _give_up("TELEGRAM_BOT_TOKEN 미설정")
     path = os.getenv("DATABASE_PATH", "ku-v2.sqlite3")
-    with open(path + ".lockfile", "a") as lock:
+    try:
+        lock_file = open(path + ".lockfile", "a")
+    except OSError as error:
+        _give_up(f"DATABASE_PATH의 폴더가 없거나 쓸 수 없어요 · {path} · {type(error).__name__}")
+    with lock_file as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            logger.error("실행 중단: 같은 DB를 쓰는 봇이 이미 실행 중")
-            raise SystemExit("실행 중단 · 같은 DB를 쓰는 봇이 이미 실행 중이에요") from None
-        db = connect(path)
+            _give_up("같은 DB를 쓰는 봇이 이미 실행 중이에요")
+        new = not os.path.exists(path)
+        try:
+            db = connect(path)
+        except (sqlite3.Error, ValueError) as error:
+            _give_up(f"DB를 열 수 없어요 · {path} · {error}")
+        if new:
+            # 경로를 잘못 적으면 구독자가 모두 사라진 것처럼 보인다.
+            logger.warning("새 DB를 만들었어요. 쓰던 DB가 있다면 DATABASE_PATH를 확인하세요", extra={"db": path})
+        logger.info("봇 시작", extra={"db": path, **_heartbeat_metrics(db)})
         try:
             asyncio.run(run(db))
         except KeyboardInterrupt:
             logger.info("사용자 중단으로 종료합니다")
         except Exception as error:
-            logger.error("실행 중단", extra={"error": type(error).__name__})
-            raise SystemExit("실행 중단 · " + type(error).__name__) from None
+            if isinstance(error, Failure) and error.code == 401:
+                _give_up("텔레그램이 봇 토큰을 거절했어요(401). TELEGRAM_BOT_TOKEN을 확인하세요")
+            _give_up(type(error).__name__)
         finally:
             db.close()
 

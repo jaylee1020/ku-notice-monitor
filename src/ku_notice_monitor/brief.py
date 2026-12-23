@@ -58,6 +58,13 @@ _POOR_RE = re.compile(
 )
 
 
+def quoted(word: str, closed: str, opened: str) -> str:
+    """‘인턴’과, ‘봉사’와. 받침이 있으면 closed, 없으면 opened. ㄹ받침 뒤에는 "으로"를 안 쓴다."""
+    last = ord(word[-1]) - 0xAC00 if word else -1
+    final = last % 28 if 0 <= last < 11172 else 0
+    return f"‘{word}’{closed if final and (closed != '으로' or final != 8) else opened}"
+
+
 def clip(text: str, limit: int) -> str:
     """낱말 중간에서 끊지 않고, 줄였으면 …를 붙인다."""
     text = " ".join(text.split())
