@@ -470,8 +470,10 @@ def test_endless_edits_stop_at_a_limit(phone):
     school.write(235, "이전 공지")
     school.visit(phone.db, 235)
     school.write(235, "재단 장학생 모집", "문의 1번")
+    got = []
     for i in range(30):
         school.edit(235, body=f"문의 {i}번 창구")
         school.visit(phone.db, 235)
-    assert len(phone.receive()) == 1 + crawl.MAX_REVISIONS
+        got += phone.receive()
+    assert len(got) == 1 + crawl.MAX_REVISIONS
     assert phone.db.execute("select count(*) from posts where key like '%#rev:%'").fetchone()[0] <= crawl.MAX_VERSIONS

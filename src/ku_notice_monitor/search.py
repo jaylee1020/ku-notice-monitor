@@ -241,7 +241,7 @@ def _spoken(words: list[str]) -> tuple[list[str], str, int]:
 
 def _at_department(q: SearchQuery, word: str, catalog_boards: list[dict]) -> SearchQuery | None:
     """그 학과 게시판에서 찾는다. 공지에는 "컴공"이라고 쓰지 않고, "경영학과"라는 글자는 남의 공지에 더 많다."""
-    major = majors.find(word) if q.boards is None else None
+    major = majors.named(word) if q.boards is None else None
     names = [str(b["name"]) for b in catalog_boards if major and int(b["id"]) in major.boards]
     if not major or not names:
         return None

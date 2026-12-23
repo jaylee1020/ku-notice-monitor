@@ -1,0 +1,191 @@
+"""복수전공생, 편입생, 대학원생처럼 버튼만으로는 다 말하지 못하는 사람이 가입한다."""
+
+import json
+import time
+from datetime import timedelta
+
+import pytest
+from test_first_chat import Chat
+from test_scenarios import TODAY, Phone, School
+
+from ku_notice_monitor import majors
+from ku_notice_monitor.catchup import CatchupSession
+from ku_notice_monitor.onboarding import _normalize_major
+from ku_notice_monitor.select import Notice, local_facts, match
+from ku_notice_monitor.store import connect
+
+
+@pytest.fixture
+def chat():
+    with connect(":memory:") as db:
+        chat = Chat(db, 801)
+        chat.send("/start")
+        chat.send("edit", button=True)
+        yield chat
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("수교과", "수학교육과"),
+        ("영교과", "영어교육과"),
+        ("전자과", "전기전자공학부"),
+        ("전기과", "전기전자공학부"),
+        ("행정과", "행정학과"),
+        ("경제과", "경제학과"),
+        ("건축과", "건축학부"),
+        ("부동산과", "부동산학과"),
+        ("신방과", "미디어커뮤니케이션학과"),
+        ("컴과", "컴퓨터공학부"),
+        ("컴퓨터공학부(복전 경영)", "컴퓨터공학부, 경영학과"),
+        ("경영학과 (부전공: 컴공)", "경영학과, 컴퓨터공학부"),
+        ("컴공+경영", "컴퓨터공학부, 경영학과"),
+        ("경영&컴공", "경영학과, 컴퓨터공학부"),
+        ("컴공(3학년)", "컴퓨터공학부"),
+        # 우리 학교에 없는 학과는 짐작하지 않는다.
+        ("간호학과", "간호학과"),
+        ("에너지공학과", "에너지공학과"),
+    ],
+)
+def test_names_students_use(typed, expected):
+    assert _normalize_major(typed)[0] == expected
+
+
+def test_short_names_are_not_read_in_notices():
+    assert majors.named("행정과") and not majors.find("행정과")
+
+
+def test_every_department_is_still_found_by_its_own_name():
+    for major in majors.MAJORS:
+        assert majors.parse(major.name) == [major]
+
+
+def test_shows_which_department_was_understood(chat):
+    assert "학과: 경영학과, 컴퓨터공학부" in chat.send("경영학과인데 컴공 복수전공해요")
+
+
+def test_department_can_be_corrected_right_away(chat):
+    assert "‘간호’를 학과 목록에서 찾지 못해" in chat.send("간호")
+    screen = chat.send("전자과")
+    assert "[2/5]" in screen and "학과: 전기전자공학부" in screen
+    chat.send("3학년")
+    chat.send("재학")
+    chat.send("장학")
+    chat.send("건너뛰기")
+    saved = json.loads(chat.db.execute("select profile from people").fetchone()[0])
+    assert (saved["major"], saved["college"], saved["year"]) == ("전기전자공학부", "공과대학", "3학년")
+
+
+def test_editing_only_the_year_never_touches_the_department(chat):
+    for answer in ("컴공", "3학년", "재학", "장학", "건너뛰기"):
+        chat.send(answer)
+    chat.send("field:year", button=True)
+    assert "학년 항목을 골라" in chat.send("경영학과")
+    chat.send("4학년")
+    saved = json.loads(chat.db.execute("select profile from people").fetchone()[0])
+    assert (saved["major"], saved["year"]) == ("컴퓨터공학부", "4학년")
+
+
+@pytest.mark.parametrize("typed", ["공대", "공과대학", "공대예요", "공과대학이에요"])
+def test_college_alone_opens_its_departments(chat, typed):
+    screen = chat.send(typed)
+    assert "[1/5]" in screen and "공과대학에서 학과를 골라" in screen
+    assert "컴퓨터공학부" in chat.buttons()
+
+
+@pytest.mark.parametrize(
+    ("typed", "year"),
+    [
+        ("대학원생이에요", ""),
+        ("석사 2학기", ""),
+        ("석박통합과정 3년차입니다", ""),
+        ("박사과정", ""),
+        ("졸업생이에요", ""),
+        ("3학년으로 편입했어요", "3학년"),
+        ("3학년 편입생", "3학년"),
+    ],
+)
+def test_year_of_graduate_and_transfer_students(chat, typed, year):
+    chat.send("컴공")
+    assert "[3/5]" in chat.send(typed)
+    assert json.loads(chat.db.execute("select draft from people").fetchone()[0])["year"] == year
+
+
+def test_graduate_students_learn_how_to_get_graduate_notices(chat):
+    chat.send("컴공")
+    chat.send("대학원생이에요")
+    assert "‘대학원, 장학’처럼" in chat.send("재학")
+    chat.send("대학원, 장학")
+    chat.send("건너뛰기")
+    saved = json.loads(chat.db.execute("select profile from people").fetchone()[0])
+    saved["year_of"] = TODAY.year
+    for title in ("2026학년도 2학기 대학원 강의평가 및 성적공개 안내", "대학원 학위청구논문 심사비 납부 안내"):
+        notice = Notice(f"234:{title}", title, "일반대학원", TODAY.isoformat(), "https://a", "대상: 대학원생")
+        assert match(saved, notice, local_facts(notice))
+        assert not match({**saved, "year": "3학년", "interests": ["장학"]}, notice, local_facts(notice))
+
+
+def test_undergraduates_do_not_see_the_graduate_hint(chat):
+    chat.send("컴공")
+    chat.send("3학년")
+    assert "대학원" not in chat.send("재학")
+
+
+class TestEditedBeforeDelivery:
+    """요약이나 방해 금지가 끝나기를 기다리는 사이에 학교가 글을 고친다."""
+
+    @pytest.fixture
+    def phone(self):
+        with connect(":memory:") as db:
+            yield Phone(db)
+
+    def notice(self, phone: Phone, school: School) -> None:
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        school.write(235, "이전 공지")
+        school.visit(phone.db, 235)
+        school.write(235, "재단 장학생 모집", self.body(20))
+        school.visit(phone.db, 235)
+
+    def body(self, days: int) -> str:
+        return f"대상: 재학생\n신청기간: {TODAY + timedelta(days=days):%Y. %m. %d.}까지"
+
+    def test_only_the_latest_version_is_sent(self, phone):
+        school = School()
+        self.notice(phone, school)
+        for days in (25, 30):
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1 and "D-30" in got[0]
+        assert phone.receive() == []
+
+    def test_a_delivered_notice_still_gets_its_correction(self, phone):
+        school = School()
+        self.notice(phone, school)
+        assert len(phone.receive()) == 1
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        assert "마감이 바뀌었어요" in phone.receive()[0]
+
+    def test_other_students_and_records_stay(self, phone):
+        school = School()
+        self.notice(phone, school)
+        sent = Phone(phone.db, 8)
+        with phone.db:
+            phone.db.execute("insert into people(chat,state,profile) select 8,state,profile from people where chat=7")
+            phone.db.execute("insert into mail(chat,post,reason,sent) select 8,post,reason,1 from mail where chat=7")
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        assert len(phone.receive()) == 2  # 7은 고친 글 한 통, 8은 이미 받은 글의 수정 알림 한 통
+        assert sent.db.execute("select count(*) from mail where chat=8 and sent is not null").fetchone()[0] == 2
+        assert phone.db.execute("select count(*) from mail").fetchone()[0] == 4
+
+    def test_summary_after_an_outage_lists_it_once(self, phone):
+        school = School()
+        self.notice(phone, school)
+        with phone.db:
+            phone.db.execute("update posts set published='2026-01-01' where key like '235:%' and title!='이전 공지'")
+        CatchupSession(now=time.time()).hold_backlog(phone.db)
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235, after_outage=True)
+        assert "\n".join(phone.receive()).count("재단 장학생 모집") == 1

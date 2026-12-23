@@ -51,7 +51,13 @@ MAJORS: tuple[Major, ...] = (
     Major("철학과", "문과대학", (), (), ("철학",)),
     Major("사학과", "문과대학", (), (), ("사학",)),
     Major("지리학과", "문과대학", (), (), ("지리", "지리학")),
-    Major("미디어커뮤니케이션학과", "문과대학", (375,), ("미디어커뮤니케이션", "미컴"), ("미디어", "미컴과")),
+    Major(
+        "미디어커뮤니케이션학과",
+        "문과대학",
+        (375,),
+        ("미디어커뮤니케이션", "미컴"),
+        ("미디어", "미컴과", "신방", "신문방송", "신문방송학과"),
+    ),
     Major("문화콘텐츠학과", "문과대학", (), ("문화콘텐츠",), ("문콘", "문화콘텐츠과")),
     # 이과대학
     Major("수학과", "이과대학", (727,), (), ("수학",)),
@@ -81,7 +87,7 @@ MAJORS: tuple[Major, ...] = (
         "공과대학",
         (407,),
         ("전기전자공학과", "전기전자공학", "전기전자"),
-        ("전전", "전자공학과", "전기공학과", "전자전기", "전자공학", "전기공학"),
+        ("전전", "전자공학과", "전기공학과", "전자전기", "전자공학", "전기공학", "전자", "전기"),
     ),
     Major(
         "화공·생명·에너지공학부",
@@ -95,7 +101,7 @@ MAJORS: tuple[Major, ...] = (
         "공과대학",
         (775,),
         ("컴퓨터공학과", "컴퓨터공학", "컴공", "소프트웨어학과", "인공지능컴퓨터공학부"),
-        ("컴퓨터", "컴공과", "cse", "소프트웨어", "소프트웨어공학과"),
+        ("컴퓨터", "컴공과", "컴과", "cse", "소프트웨어", "소프트웨어공학과"),
     ),
     Major(
         "인공지능학과",
@@ -109,7 +115,7 @@ MAJORS: tuple[Major, ...] = (
         "공과대학",
         (405,),
         ("첨단융합공학부", "항공우주정보시스템공학과", "스마트운행체공학과", "기계항공공학부"),
-        ("항공우주", "항공우주공학과", "모빌리티", "항모", "항공우주정보시스템", "스마트운행체"),
+        ("항공우주", "항공우주공학과", "항우", "모빌리티", "항모", "항공우주정보시스템", "스마트운행체"),
     ),
     Major("재료공학과", "공과대학", (409,), ("첨단융합공학부",), ("재료공학", "재료", "신소재")),
     Major(
@@ -117,7 +123,7 @@ MAJORS: tuple[Major, ...] = (
         "공과대학",
         (790,),
         ("생물공학", "첨단융합공학부"),
-        ("생공", "화장품공학과"),
+        ("생공", "화장품공학과", "화장품"),
     ),
     Major("산업공학과", "공과대학", (413,), ("산업공학", "산공", "첨단융합공학부"), ("산공과",)),
     Major("첨단융합공학부", "공과대학"),
@@ -148,7 +154,7 @@ MAJORS: tuple[Major, ...] = (
         "융합과학기술원",
         (),
         ("첨단바이오공학", "줄기세포재생공학과", "의생명공학과"),
-        ("첨단바이오", "줄기세포재생", "의생명", "의생공", "줄재공"),
+        ("첨단바이오", "줄기세포재생", "줄기세포", "의생명", "의생공", "줄재공", "줄재"),
         next_college=_CONV,
     ),
     Major(
@@ -165,7 +171,7 @@ MAJORS: tuple[Major, ...] = (
         "융합과학기술원",
         (),
         ("융합생명공학", "생명공학부"),
-        ("융합생명", "융생공", "생명공학과", "생명공학"),
+        ("융합생명", "융생공", "융생", "생명공학과", "생명공학"),
         next_name="융합생명공학전공",
         next_college=_CONV,
     ),
@@ -200,7 +206,7 @@ MAJORS: tuple[Major, ...] = (
         "생명과학대학",
         (),
         ("동물자원·식품과학·유통학부", "축산식품생명공학과", "식품융합학부"),
-        ("식품과학", "식품공학", "축산식품"),
+        ("식품과학", "식품공학", "축산식품", "축식생"),
         next_name="식품공학전공",
         next_college=_CONV,
     ),
@@ -226,7 +232,7 @@ MAJORS: tuple[Major, ...] = (
         "생명과학대학",
         (),
         ("환경보건·산림조경학부", "산림조경학과", "환경생태과학부"),
-        ("산림조경",),
+        ("산림조경", "산조"),
         next_college=_CONV,
     ),
     Major(
@@ -283,6 +289,14 @@ MAJORS: tuple[Major, ...] = (
     ),
 )
 COLLEGES = frozenset(c for m in MAJORS for c in m.colleges)
+_COLLEGE_NAMES = {
+    **{short: c for c in COLLEGES for short in (c, c.replace("대학", "대"))},
+    "공대": "공과대학",
+    "사회대": "사회과학대학",
+    "사과대": "사회과학대학",
+    "예디대": "예술디자인대학",
+    "생명대": "생명과학대학",
+}
 
 _BY_KEY: dict[str, Major] = {}
 for _group in (lambda m: (m.name,), lambda m: (m.next_name,), lambda m: m.aliases, lambda m: m.terms):
@@ -308,12 +322,24 @@ def find(text: str) -> Major | None:
     return _BY_KEY.get(_key(text))
 
 
+def named(word: str) -> Major | None:
+    """학생이 부르는 이름. "수교과", "행정과"처럼 줄임말에 "과"를 붙여도 알아듣는다. 공지를 읽을 때는 쓰지 않는다."""
+    key = _key(word)
+    return _BY_KEY.get(key) or (_BY_KEY.get(key[:-1]) if len(key) > 2 and key.endswith("과") else None)
+
+
+def college(answer: str, today: date) -> str:
+    """"공대", "사범대학이에요"처럼 단과대만 말했으면 그 이름. 학과 목록을 보여 줄 수 있는 단과대만 본다."""
+    name = _COLLEGE_NAMES.get(re.sub(r"(?:입니다|이?에요|예요|이요|요)$", "", _key(answer)), "")
+    return name if any(name == offered_by for _, offered_by in offered(today)) else ""
+
+
 def parse(text: str) -> list[Major]:
     """"건국대 컴퓨터공학부 3학년이에요"처럼 다른 말이 섞여도 학과를 찾는다."""
-    whole = find(text)
+    whole = named(text)
     if whole:
         return [whole]
-    found = [find(_FILLER_RE.sub("", _FILLER_RE.sub("", word))) for word in text.split()]
+    found = [named(_FILLER_RE.sub("", _FILLER_RE.sub("", word))) for word in text.split()]
     return list(dict.fromkeys(m for m in found if m))
 
 

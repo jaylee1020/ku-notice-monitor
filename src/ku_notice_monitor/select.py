@@ -1392,6 +1392,15 @@ def publish(
             if not reason:
                 continue
             rows.append((chat, post_id, reason, delivery_due(now, row, f.deadline or "", n.published)))
+        base, edited, _ = n.key.partition("#rev:")
+        if edited:
+            # 아직 보내지 않은 앞의 글은 고친 글로 갈음한다. 요약 한 통에 예전 마감과 새 마감이 함께 나오지 않는다.
+            db.executemany(
+                """update mail set bundled=? where chat=? and sent is null and payload is null
+                   and coalesce(bundled,0)=0 and attempts<8
+                   and post in (select id from posts where key=? or (key>=? and key<?)) and post!=?""",
+                [(post_id, chat, base, f"{base}#rev:", f"{base}#rev;", post_id) for chat, *_ in rows],
+            )
         if bundle:
             return db.executemany(
                 "insert into mail(chat,post,reason,due,bundled) values(?,?,?,?,0)", rows
