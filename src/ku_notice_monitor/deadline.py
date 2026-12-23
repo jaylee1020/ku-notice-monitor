@@ -135,23 +135,32 @@ def find_deadline(title: str, body: str, published: str) -> str:
 
 
 def tidy(raw: str, published: str) -> str:
-    """다른 데서 읽은 마감 문구를 같은 모양으로 적는다. 날짜가 없거나 마감이 여럿이면 빈 글자."""
+    """다른 데서 읽은 마감 문구를 같은 모양으로 적는다.
+
+    날짜 하나로 다 읽은 때만 바꾼다. "예산 소진 시까지", "12. 28. ~ 31.", "1차·2차"처럼 남는 말이 있으면 빈 글자."""
     try:
         base = date.fromisoformat(published[:10])
     except ValueError:
         return ""
     dates = list(_dates(raw, base))
+    rest = raw
+    for found in reversed(dates):
+        rest = rest[: found.start] + " " + rest[found.end :]
+    if re.sub(r"부터|까지|마감|신청|접수|기한|기간|[\s.,:()]", "", rest):
+        return ""
     # "12. 28.부터 1. 5.까지"의 앞 날짜는 마감이 아니다.
-    last = [d for d in dates if d.until] or [d for d in dates if d.spanned] or dates
+    last = [d for d in dates if d.until or d.spanned] or dates
     return _show(last[0], base) if len({d.day for d in last}) == 1 else ""
 
 
 _SHOWN_RE = re.compile(rf"(?:(\d{{4}})년 )?(\d{{1,2}})월 (\d{{1,2}})일\(([{WEEKDAYS}])\)\s*({_TIME})?")
 
 
-def _shown(deadline: str | None, published: str) -> tuple[date, str] | None:
+def _shown(deadline: str | None, published: str | None) -> tuple[date, str] | None:
     """저장된 마감의 날짜와 시각. 예전 판이 원문 그대로 저장한 것도 읽는다."""
-    m = _SHOWN_RE.fullmatch(deadline or "") or _SHOWN_RE.fullmatch(tidy(deadline or "", published))
+    if not deadline or not published:
+        return None
+    m = _SHOWN_RE.fullmatch(deadline) or _SHOWN_RE.fullmatch(tidy(deadline, published))
     if not m:
         return None
     try:
@@ -174,7 +183,7 @@ def _minutes(time: str) -> int | None:
     if not m:
         return {"정오": 720, "자정": 1440}.get(time)
     hour = int(m[1])
-    if re.match(r"오후|밤|낮", time) and hour < 12:
+    if time.startswith("밤") or (hour < 12 and time.startswith(("오후", "낮"))):
         hour += 12
     return hour * 60 + int(m[2] or 0)
 

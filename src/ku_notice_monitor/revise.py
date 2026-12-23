@@ -17,29 +17,28 @@ def _squeeze(text: str) -> tuple[str, list[int]]:
     return "".join(text[i] for i in places), places
 
 
-def _is_cut(text: str, known: bool | None) -> bool:
+def _is_cut(text: str, other: str, known: bool | None) -> bool:
     """RSS는 태그까지 세어 300자에서 자른다. 기록이 없는 옛 글은 길이로 짐작한다."""
-    return 200 <= len(text) <= 310 if known is None else known
+    return 200 <= len(text) <= 310 or len(other) > len(text) + 100 if known is None else known
 
 
-def _body_change(old: str, new: str, shorter_cut: bool) -> str:
+def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     before, old_places = _squeeze(old)
     after, new_places = _squeeze(new)
     if not before or not after:
         # 한쪽을 못 읽었으면 견줄 수 없다. 놓치는 것보다 한 번 더 알리는 게 낫다.
         return "" if before == after else "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
-    # 짧은 쪽이 잘린 글이면 그 뒤쪽은 견주지 않는다. 다 읽은 글이면 끝에 덧붙인 말도 바뀐 점이다.
-    cut = min(len(before), len(after)) if shorter_cut else 0
-    if cut and before[:cut] == after[:cut]:
+    # 잘린 글의 뒤쪽은 견주지 않는다. 다 읽은 글이면 끝에 덧붙이거나 뺀 말도 바뀐 점이다.
+    if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
-    if cut:
-        before, after = before[: cut + 200], after[: cut + 200]
-    after = after[: len(before) + 2000]
+    if new_cut:
+        before = before[: len(after) + 200]
+    after = after[: len(before) + (200 if old_cut else 2000)]
     added: list[str] = []
     removed: list[str] = []
     for op, a1, a2, b1, b2 in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
-        at_end = cut and a2 == len(before) and b2 == len(after)
-        if op == "equal" or (at_end and (a1 == a2 or b1 == b2)):
+        at_end = a2 == len(before) and b2 == len(after)
+        if op == "equal" or (at_end and ((op == "insert" and old_cut) or (op == "delete" and new_cut))):
             continue
         if a2 > a1:
             removed.append(old[old_places[a1] : old_places[a2 - 1] + 1])
@@ -80,8 +79,8 @@ def what_changed(
     new_cut: bool | None = None,
 ) -> str:
     """known은 이전 글을 본문 전체로 읽었을 때 저장한 마감, cut은 본문이 앞부분만 있는지다."""
-    old_cut = len(old_body) >= STORED_LEN or _is_cut(old_body, old_cut)
-    new_cut = _is_cut(new_body, new_cut)
+    old_cut = len(old_body) >= STORED_LEN or _is_cut(old_body, new_body, old_cut)
+    new_cut = _is_cut(new_body, old_body, new_cut)
     known = tidy(known, published)
     before = known or find_deadline(old_title, old_body, published)
     after = find_deadline(new_title, new_body, published)
@@ -92,4 +91,4 @@ def what_changed(
         return f"마감이 바뀌었어요: {before} → {after}"
     if "".join(old_title.split()) != "".join(new_title.split()):
         return f"제목이 바뀌었어요. 이전 제목: {clip(old_title, 80)}"
-    return _body_change(old_body, new_body, old_cut if len(old_body) <= len(new_body) else new_cut)
+    return _body_change(old_body, new_body, old_cut, new_cut)

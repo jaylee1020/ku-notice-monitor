@@ -10,11 +10,11 @@ from test_gap_and_reposts import LONG, send
 from test_scenarios import Phone
 
 from ku_notice_monitor import crawl
-from ku_notice_monitor.deadline import find_deadline
+from ku_notice_monitor.deadline import conflict, find_deadline
 from ku_notice_monitor.onboarding import _normalize_major
 from ku_notice_monitor.ops import health_check, write_heartbeat
 from ku_notice_monitor.revise import what_changed
-from ku_notice_monitor.select import Facts, Notice, analyze, match
+from ku_notice_monitor.select import Facts, Notice, analyze, match, publish
 from ku_notice_monitor.store import connect
 
 
@@ -196,6 +196,12 @@ def test_a_migrated_row_without_a_deadline_does_not_stop_the_board(phone):
         ("1차 12. 31.까지, 2차 2027. 1. 15.까지", "1차 12. 31.까지, 2차 2027. 1. 15.까지"),
         ("예산 소진 시까지", "예산 소진 시까지"),
         ("1월 5일(화)", "2027년 1월 5일(화)"),
+        # 다 읽지 못했거나 조건이 붙었으면 원문을 그대로 보여 준다.
+        ("2026. 12. 28. ~ 31.", "2026. 12. 28. ~ 31."),
+        ("2026. 12. 28.(월) 10:00 ~ 17:00", "2026. 12. 28.(월) 10:00 ~ 17:00"),
+        ("1차 ~ 12. 31., 2차 ~ 2027. 1. 15.까지", "1차 ~ 12. 31., 2차 ~ 2027. 1. 15.까지"),
+        ("~ 12. 31., ~ 2027. 1. 15.까지", "~ 12. 31., ~ 2027. 1. 15.까지"),
+        ("2026. 12. 31.(목)까지 (예산 소진 시 조기 마감)", "2026. 12. 31.(목)까지 (예산 소진 시 조기 마감)"),
     ],
 )
 def test_gemini_deadline_keeps_its_meaning(db, monkeypatch, said, shown):
@@ -236,6 +242,37 @@ def test_news_in_the_title_alone_reaches_everyone(phone, mark, body):
     assert send(phone.db, "775:3", f"{mark} {title}", body, board="컴퓨터공학부") == 0
 
 
+def test_a_deadline_note_in_the_copied_title_is_not_news(phone):
+    title = "2027학년도 동문 장학생 모집 안내"
+    assert send(phone.db, "235:1", title, LONG) == 1
+    assert send(phone.db, "407:1", f"{title} (12/31 마감)", LONG, board="전기전자공학부") == 0
+
+
+def test_a_correction_beyond_the_stored_part_of_the_copy_is_sent(phone):
+    """긴 중단 뒤에는 앞 300자만 저장한 사본이 있다. 고친 곳이 그 뒤라면 사본을 받은 학생은 모른다."""
+    title, intro = "2027학년도 동문 장학생 모집 안내", LONG * 4
+    copy = Notice("407:1", title, "전기전자공학부", "2026-12-15", "", intro[:290], cut=True)
+    assert publish(phone.db, copy, Facts("")) == 1
+    assert send(phone.db, "235:9", title, intro + "\n신청기간: 12. 20. ~ 2027. 1. 15.") == 0
+    fixed = intro + "\n신청기간: 12. 20. ~ 2027. 1. 22."
+    assert send(phone.db, "235:9#rev:a", f"[수정] {title}", fixed) == 1
+
+
+@pytest.mark.parametrize(
+    "a,b,different",
+    [
+        ("12월 31일(목) 밤 12시", "12월 31일(목) 24:00", False),
+        ("12월 31일(목) 자정", "12월 31일(목) 24:00", False),
+        ("12월 31일(목) 낮 12시", "12월 31일(목) 밤 12시", True),
+        ("12월 31일(목) 오후 6시", "12월 31일(목) 18:00", False),
+        ("12월 31일(목) 오후 6시", "12월 31일(목) 17:00", True),
+        ("12월 31일(목)", "", False),
+    ],
+)
+def test_times_written_differently(a, b, different):
+    assert conflict((a, "2026-12-15"), (b, "2026-12-15")) is different
+
+
 def test_a_college_board_copy_is_sent_once(db):
     """사범대학 게시판은 여러 학과가 함께 쓰는 공통 게시판이다."""
     student = Phone(db)
@@ -252,6 +289,36 @@ def test_whether_a_text_was_cut_is_remembered():
     assert "취소" in what_changed("안내", complete, "안내", cancelled, "2026-12-15", old_cut=False)
     full = cut + "마감과 문의처를 적은 뒤쪽 글 " * 9
     assert what_changed("안내", cut, "안내", full, "2026-12-15", old_cut=True) == ""
+
+
+def test_a_text_kept_before_cuts_were_recorded_is_not_news():
+    """기록이 없는 옛 글이 새 글보다 훨씬 짧으면 잘린 글로 본다. 조금 덧붙인 말은 알린다."""
+    old = "대상: 재학생. " + "가나다라 " * 28
+    assert what_changed("안내", old, "안내", old + "예전부터 있던 뒤쪽 글 " * 60, "2026-12-15") == ""
+    assert "취소" in what_changed("안내", old, "안내", old + "모집이 취소되었습니다.", "2026-12-15")
+
+
+def test_a_paragraph_removed_from_a_long_notice_does_not_show_old_text_as_new():
+    middle = "아홉째 문단은 곧 지워질 안내이며 현장 접수를 받지 않습니다. " * 5
+    full = "가나다라 마바사 " * 100 + middle + "아자차카 타파하 " * 114
+    assert 2000 < len(full) < 2000 + len(middle)
+    change = what_changed("안내", full[:2000], "안내", full.replace(middle, ""), "2026-12-15", old_cut=True)
+    assert change.startswith("본문에서 빠졌어요") and "현장 접수" in change
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "재학생, 4학년 2학기 제외",
+        "1~4학년 재학생, 4학년 2학기 제외",
+        "재학생, 4학년 2학기 재학생 제외",
+        "2학년, 3학년, 4학년 2학기 제외",
+    ],
+)
+def test_the_people_before_an_excluded_semester_are_still_invited(target):
+    n = Notice("235:1", "장학생 모집", "장학공지", "2026-12-15", "", f"지원대상: {target}")
+    person = dict(major="", college="", year="2학년", status="재학", interests=["장학"], bio="")
+    assert match(person, n, Facts(""))
 
 
 def test_an_existing_database_gains_the_column_without_losing_anything(tmp_path):

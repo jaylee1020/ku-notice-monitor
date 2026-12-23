@@ -281,10 +281,11 @@ _PERSON = (
 _PERSON_LIST_RE = re.compile(rf"({_PERSON}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})+)\s*{_NEGATED}")
 _SEMESTER = (
     r"[1-6]\s*학년\s*[12]\s*학기(?:\s*(?:[~∼～〜,·ㆍ/-]|및|또는|부터)\s*(?:[1-6]\s*학년\s*)?[12]\s*학기)*"
-    r"(?:\s*(?:이상|이후|까지|재학생|휴학생|학생|이수자|등록자))*"
+    r"(?:\s*(?:이상|이후|까지))?\s*(?P<who>(?:재학생|휴학생|학생|이수자|등록자)?)"
 )
 _SEMESTER_LIMIT_RE = re.compile(
-    rf"((?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*)*){_SEMESTER}((?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})*)\s*({_NEGATED})"
+    rf"(?P<before>(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*)*){_SEMESTER}"
+    rf"(?P<after>(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})*)\s*(?P<no>{_NEGATED})"
 )
 # 프로필로 판단할 수 없는 말. 목록 사이에 끼면 뒤의 "휴학생 불가"를 읽지 못한다.
 _NOISE_RE = re.compile(
@@ -306,7 +307,9 @@ _TEACHING_RE = re.compile(r"교직|교원\s*자격|교육\s*실습")
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
 _REPOST_WINDOW_DAYS = 30
 # 제목에서 이 말이 새로 보이면 같은 공지라도 새 소식이다.
-_TITLE_NEWS_RE = re.compile(r"취소|연장|연기|중단|변경|종료|마감|추가|재공고|재모집|정정")
+_TITLE_NEWS_RE = re.compile(
+    r"취소|연장|연기|중단|변경|정정|재공고|재모집|추가\s*(?:모집|선발|신청|접수)|조기\s*마감|(?:모집|접수)\s*마감|\[\s*마감\s*\]"
+)
 _MAJOR_BOARDS = {str(board) for major in majors.MAJORS for board in major.boards}
 _REPOST_MIN_BODY = 40
 _REPOST_MIN_TITLE = 8
@@ -831,8 +834,11 @@ def _drop_semesters(text: str) -> str:
     """"4학년 2학기 재학생 제외"는 4학년 1학기를 막지 않는다. 프로필로는 학기를 알 수 없으니 막지 않고 보낸다."""
 
     def others(m: re.Match[str]) -> str:
-        people = [p for side in (m[1], m[2]) for p in re.findall(_PERSON, side)]
-        return f"{', '.join(people)} {m[3]}" if people else " "
+        before, after = m["before"], ", ".join(re.findall(_PERSON, m["after"]))
+        # "재학생, 4학년 2학기 제외"의 재학생은 대상이고, "졸업예정자, 4학년 2학기 재학생 제외"의 졸업예정자는 아니다.
+        if before and m["who"] and not re.search(r"재학생|학년", before):
+            return f"{before} {after} {m['no']}" if after else f"{before.rstrip(' ,·ㆍ/및또는')} {m['no']}"
+        return f"{before} ; {after} {m['no']}" if after else f"{before} "
 
     return _SEMESTER_LIMIT_RE.sub(others, text)
 
@@ -1347,9 +1353,11 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
             shared = not (_is_major_board(key, row["board"]) and _is_major_board(base, n.board))
             same = len(title) >= _REPOST_MIN_TITLE and shared and key.partition(":")[0] != base.partition(":")[0]
         if same and base != n.key:
-            # 고친 글은, 받은 글에 고친 내용이 이미 있을 때만 다시 보내지 않는다.
-            cut = None if row["cut"] is None else bool(row["cut"])
-            same = not what_changed(n.title, stored, n.title, n.body, n.published, row["deadline"] or "", cut, n.cut)
+            # 고친 글은, 받은 글을 끝까지 견줘 고친 내용이 이미 있을 때만 다시 보내지 않는다.
+            whole = row["cut"] == 0 and len(stored) < STORED_LEN
+            same = whole and not what_changed(
+                n.title, stored, n.title, n.body, n.published, row["deadline"] or "", False, n.cut
+            )
         if not same:
             continue
         chats.update(
