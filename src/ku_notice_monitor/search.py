@@ -4,6 +4,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
+from . import majors
 from .brief import clip
 from .messages import reply, time_left
 from .select import PARTICLE_RE, Facts, Notice, match, quoted
@@ -23,6 +24,23 @@ _PRESETS: tuple[tuple[str, str, int | None], ...] = (
     ("7d", "최근 7일", 7),
     ("30d", "최근 30일", 30),
     ("all", "전체 기간", None),
+)
+
+
+# 평소 말로 적은 기간. "이번 주 장학금"은 최근 7일의 장학금 공지다.
+_PERIOD_WORDS = {
+    "오늘": "오늘",
+    "어제": "어제",
+    "이번주": "7일",
+    "금주": "7일",
+    "최근": "30일",
+    "요즘": "30일",
+    "이번달": "30일",
+}
+# 무엇을 찾는지 알려 주지 않는 말. 남겨 두면 "공지"라는 글자가 없는 공지가 빠진다.
+_VAGUE = frozenset(
+    "공지 공지사항 소식 글 올라온 새 새로운 최신 뭐 알려줘 알려주세요 보여줘 보여주세요 찾아줘 찾아주세요 "
+    "있어 있어요 있나요 있나 있음 언제 언제야 언제까지 언제까지야 언제에요 언제예요 언제인가요".split()
 )
 
 
@@ -179,6 +197,29 @@ def _parse_period(value: str, today: date) -> tuple[str, str, str | None, str | 
     return None
 
 
+def _spoken(words: list[str]) -> tuple[list[str], str]:
+    """기간을 뜻하는 말과 알맹이 없는 말을 덜어 낸다. 그것뿐이면 최근 7일이다."""
+    said: list[str] = []
+    for word in words:
+        if said and said[-1] == "이번" and word.strip("?!.,~") in ("주", "달"):
+            said[-1] += word
+        else:
+            said.append(word)
+    bare = [w.strip("?!.,~") for w in said]
+    period = next((_PERIOD_WORDS[w] for w in bare if w in _PERIOD_WORDS), "")
+    kept = [w for w, b in zip(said, bare, strict=True) if b not in _PERIOD_WORDS and b not in _VAGUE]
+    if len(words) == 1 and not period:
+        return words, ""
+    return (kept, period) if kept else ([], period or "7일")
+
+
+def _department(words: list[str], boards: list[dict]) -> tuple[list[str], str]:
+    """그 학과 게시판. 공지에는 "컴공"이라고 쓰지 않고, "경영학과"라는 글자는 남의 공지에 더 많다."""
+    major = majors.find(words[0].strip("?!.,~")) if len(words) == 1 else None
+    names = [str(b["name"]) for b in boards if major and int(b["id"]) in major.boards]
+    return names, major.name if major and names else ""
+
+
 def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> tuple[SearchQuery | None, str | None]:
     cleaned = raw.replace("\x00", "").strip()
     if not cleaned:
@@ -214,6 +255,13 @@ def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> 
             continue
         keywords.append(tok)
 
+    keywords, spoken = _spoken(keywords)
+    if spoken and since is None and until is None:
+        period, period_label, since, until = _parse_period(spoken, today) or (period, period_label, since, until)
+    if boards is None and len(keywords) == 1 and re.search(r"(?:과|학부)$", keywords[0]):
+        found, label = _department(keywords, catalog_boards)
+        if found:
+            keywords, boards, board_label = [], found, label
     if len(keywords) > MAX_KEYWORDS:
         return None, f"키워드는 최대 {MAX_KEYWORDS}개까지 입력할 수 있어요."
     if not keywords and boards is None and since is None and until is None:
@@ -297,10 +345,11 @@ def _navigation() -> list[dict[str, str]]:
     ]
 
 
-def forgive(db: sqlite3.Connection, q: SearchQuery) -> tuple[SearchQuery, list[str]]:
+def forgive(db: sqlite3.Connection, q: SearchQuery, catalog_boards: list[dict]) -> tuple[SearchQuery, list[str]]:
     """Rescue a sentence such as "장학금은 언제까지야?": drop particles and words no notice contains."""
     kept: list[str] = []
     dropped: list[str] = []
+    named: list[str] = []
     for word in q.keywords:
         bare = word.strip("?!.,~ ")
         for form in dict.fromkeys((bare, PARTICLE_RE.sub("", bare))):
@@ -309,6 +358,13 @@ def forgive(db: sqlite3.Connection, q: SearchQuery) -> tuple[SearchQuery, list[s
                 break
         else:
             dropped.append(bare or word)
+            if not q.boards and _department([bare], catalog_boards)[0]:
+                named.append(bare)
+    if named:
+        boards, label = _department(named[:1], catalog_boards)
+        there = replace(q, keywords=kept, boards=boards, board_label=label)
+        if run_search(db, there)[1]:
+            return there, [w for w in dropped if w != named[0]]
     return (replace(q, keywords=kept), dropped) if kept else (q, [])
 
 

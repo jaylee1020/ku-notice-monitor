@@ -103,7 +103,7 @@ def test_every_notice_arrives_exactly_once_whatever_breaks(tmp_path, monkeypatch
 INPUTS = (
     "/start /help /profile /search /exclude /digest /settings /preview /check /cancel /unsubscribe /stop /pause "
     "/resume /recent /x 컴퓨터공학부 없는학과 2학년 안녕 🙂 ' % \x00 게시판:없음 기간:7일"
-).split(" ") + ["/search 장학 기간:7일", "/exclude 외국인, 홍보", "/digest weekly 월 8", "/settings 7 7", "가" * 300]
+).split(" ") + ["알림 꺼줘", "이번 주 장학금", "컴공 공지", "/search 장학 기간:7일", "/exclude 외국인, 홍보", "/digest weekly 월 8", "/settings 7 7", "가" * 300]
 
 
 @pytest.mark.parametrize("seed", range(8))

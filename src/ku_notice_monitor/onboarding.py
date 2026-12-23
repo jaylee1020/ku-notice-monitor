@@ -71,6 +71,33 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
+def _said_year(text: str) -> str:
+    """"3", "3학년이에요", "신입생"."""
+    if re.search("신입생|새내기", text):
+        return "1학년"
+    found = re.findall(r"(?<!\d)([1-6])(?!\d)\s*(?:학년)?", text)
+    return f"{found[0]}학년" if len(found) == 1 and "학기" not in text else text
+
+
+# 앞에서부터 처음 맞는 것. "군휴학"은 휴학보다, "졸업 예정"은 졸업보다 먼저 본다.
+_STATUSES = (
+    ("군휴학", r"군|입대"),
+    ("졸업예정", r"졸업(?:을)?(?:예정|유예|준비|앞)|졸예|수료"),
+    ("휴학", r"휴학"),
+    ("졸업", r"졸업"),
+    ("재학", r"재학|다니|다녀"),
+    ("기타", r"기타"),
+)
+
+
+def _said_status(text: str) -> str:
+    """"재학 중이에요", "군대 갔어요". 둘 이상 말하거나 예정이라면 짐작하지 않고 고르게 한다."""
+    said = text.replace(" ", "")
+    if re.search(r"복학|전역|제대|다녀왔|휴학(?:할|예정|하려)|아니|말고|(?:안|못)[다휴졸]", said):
+        return text
+    return next((status for status, pattern in _STATUSES if re.search(pattern, said)), text)
+
+
 _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")
 _NO_NAME_RE = re.compile(r"(?:학과|학부|전공|복수전공|부전공|다전공)[은는이가를도]?")
 
@@ -420,11 +447,10 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             text = text.split(":", 1)[1].strip()
         if not text or text.startswith("/") or len(text) > 180:
             return show("아래 버튼을 누르거나 180자 안으로 적어 주세요.")
-        if field == "year" and re.fullmatch("[1-6]", text):
-            text += "학년"
-        if field == "status":
-            text = text.replace(" ", "")
-            text = {"재학생": "재학", "휴학생": "휴학", "졸업생": "졸업"}.get(text, text)
+        if field == "year" and not button:
+            text = _said_year(text)
+        if field == "status" and not button:
+            text = _said_status(text)
         if field in ("year", "status") and text not in CHOICES[field]:
             return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요.")
         if field == "interests":
