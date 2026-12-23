@@ -6,10 +6,10 @@ import sqlite3
 from datetime import datetime
 
 from . import grade, interests, majors
+from .brief import quoted
 from .crawl import catalog
 from .grade import school_year
 from .messages import delivery_status, reply, welcome
-from .select import quoted
 from .store import KST
 
 

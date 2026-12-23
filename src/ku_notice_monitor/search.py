@@ -5,11 +5,11 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 from . import majors
-from .brief import clip
+from .brief import clip, quoted
 from .deadline import days_left
 from .interests import topic
 from .messages import reply, time_left
-from .select import PARTICLE_RE, Facts, Notice, match, quoted
+from .select import PARTICLE_RE, Facts, Notice, match
 from .store import KST
 
 PAGE_SIZE = 5

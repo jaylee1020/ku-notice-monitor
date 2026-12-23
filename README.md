@@ -22,7 +22,7 @@
 | `/profile` | 프로필과 알림 상태 확인, 한 항목 또는 전체 수정. 전체 수정 중에는 `유지` 버튼으로 기존 값을 사용할 수 있다. 새 학년도(3월)가 되면 올해 학년을 버튼으로 한 번 묻고, 답하기 전에는 다닐 수 있는 학년의 공지를 모두 보낸다. |
 | `/cancel` | 현재 입력을 취소한다. 기존에 저장한 프로필은 그대로 유지된다. |
 | `/search` | 저장된 공지의 최신본 검색. **검색어 입력** 버튼, 키워드, `게시판:`, `기간:`(예: `30일`, `2026-12-01~2026-12-19`) 필터와 페이지 이동을 지원한다. 가입한 뒤에는 명령 없이 `국가근로`, `이번 주 장학금`, `컴공 공지`, `오늘 마감`처럼 말로 보내도 검색한다. |
-| `/digest` | 발송 방식 선택(즉시 알림 · 하루 요약 · 주간 요약). 예: `/digest weekly 월 9`는 매주 월요일 09시(KST)에 묶어 보낸다. |
+| `/digest` | 발송 방식 선택(즉시 알림 · 하루 요약 · 주간 요약). 예: `/digest weekly 월 9`는 매주 월요일 09시(KST)에 묶어 보낸다. 다음 요약 날이나 그 전에 마감하는 공지는 기다리지 않고 바로 보낸다. |
 | `/exclude` | 제외 키워드 관리. `/exclude`(목록·인라인 버튼), `/exclude 키워드1, 키워드2`(추가), `/exclude 삭제 <키워드>`, `/exclude 초기화`를 지원한다. 새로 추가한 단어는 아직 보내지 않은 요약 대기 공지에도 적용한다. |
 | `/settings` | 일시정지/재개 및 방해 금지 시간대(KST) 설정. 예: `/settings 23-7`은 23시부터 익일 07시 직전까지 발송을 미룬다. |
 | `/pause`, `/resume`, `/recent` | 일시정지, 다시 받기, 최근 7일 공지. 화면의 버튼과 같다. |
@@ -75,7 +75,7 @@ uv run python scripts/evaluate.py
 - `dialog.py`: 개인 대화의 명령과 버튼, 검색·제외어 입력, 요약·설정·해지를 처리한다. `onboarding.py`는 가입과 프로필 수정, `messages.py`는 첫 화면·알림 카드·수신 확인을 담당한다.
 - `ops.py` / `__main__.py`: 수집·대화·발송(즉시 카드 및 하루/주간 요약 묶음)을 동시에 실행한다. 토큰/API 키를 마스킹하는 구조화 로깅(`LOG_LEVEL`, `LOG_FORMAT=text|json`), `SIGTERM`/`SIGINT` 정상 종료, 원자적 JSON heartbeat(`HEARTBEAT_PATH`), 주기적 만료 캐시 정리를 지원한다. 연결 실패·429·5xx는 복구될 때까지 간격을 늘려 재시도하고, 전달 여부를 알 수 없는 응답 유실은 최대 8회까지만 재시도한다. 400은 즉시 포기하고 403은 차단 처리한다. 종료 신호를 받으면 진행 중인 발송을 기록한 뒤 멈춘다. Telegram 수락 후 응답이 유실되거나 강제 종료되면 중복 발송될 수 있다.
 - `scripts/ops.py`: 운영 CLI
-  - `uv run python scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json]`
+  - `uv run python scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json] [--notify]`: `--notify`는 문제가 생기거나 풀리면 `OPERATOR_CHAT_ID`로 알린다.
   - `uv run python scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]`
   - `uv run python scripts/ops.py restore BACKUP [--db PATH] [--no-safety-backup]`
   - `uv run python scripts/ops.py stats [--db PATH] [--json]`

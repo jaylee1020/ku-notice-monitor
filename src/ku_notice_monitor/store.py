@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .deadline import days_left
+
 KST = ZoneInfo("Asia/Seoul")
 SCHEMA_VERSION = 201
 DEFAULT_DIGEST_HOUR = 21
@@ -80,6 +82,21 @@ def next_digest_due(now: float, mode: str, hour: int = DEFAULT_DIGEST_HOUR, day:
     if target <= local:
         target += timedelta(days=7)
     return target.timestamp()
+
+
+# 요약을 기다리지 않고 바로, 한 건씩 보낼 공지의 발송 시각.
+AHEAD_OF_DIGEST = -1.0
+
+
+def delivery_due(now: float, mode: str, hour: int, day: int, deadline: str, published: str) -> float:
+    """공지를 보낼 시각. 다음 요약 날이나 그 전에 마감하는 공지는 요약을 기다리지 않는다."""
+    due = next_digest_due(now, mode, hour, day)
+    if not due:
+        return due
+    today = datetime.fromtimestamp(now, KST).date()
+    left = days_left(deadline, published, today)
+    wait = (datetime.fromtimestamp(due, KST).date() - today).days
+    return AHEAD_OF_DIGEST if left is not None and 0 <= left <= wait else due
 
 
 def _migrate_v2(db: sqlite3.Connection) -> None:

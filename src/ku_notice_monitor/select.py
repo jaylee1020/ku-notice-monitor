@@ -16,11 +16,11 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from . import interests, majors
-from .brief import brief
+from .brief import brief, quoted
 from .deadline import conflict, find_deadline, tidy
 from .grade import possible
 from .revise import STORED_LEN, what_changed
-from .store import KST, next_digest_due
+from .store import KST, delivery_due
 
 _FAMILIES: tuple[tuple[str, ...], ...] = (
     ("장학", "학비", "등록금", "생활비", "근로", "국가근로", "교내근로", "국가장학", "학자금"),
@@ -966,13 +966,6 @@ def _families_in(text: str) -> set[int]:
     return {idx for idx, words in enumerate(_FAMILIES) if any(has_term(lowered, w) for w in words)}
 
 
-def quoted(word: str, closed: str, opened: str) -> str:
-    """‘인턴’과, ‘봉사’와. 받침이 있으면 closed, 없으면 opened. ㄹ받침 뒤에는 "으로"를 안 쓴다."""
-    last = ord(word[-1]) - 0xAC00 if word else -1
-    final = last % 28 if 0 <= last < 11172 else 0
-    return f"‘{word}’{closed if final and (closed != '으로' or final != 8) else opened}"
-
-
 def _wanted(p: dict) -> list[str]:
     """관심 분야로 적은 말이 뜻하는 주제와 찾을 말. 예전에 문장째 저장한 관심사도 여기서 읽는다."""
     terms = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
@@ -1398,10 +1391,8 @@ def publish(
             if not reason:
                 continue
             mode = str(row["mode"] or "immediate")
-            due = (
-                0.0
-                if mode == "immediate"
-                else next_digest_due(now, mode, int(row["digest_hour"]), int(row["digest_day"]))
+            due = delivery_due(
+                now, mode, int(row["digest_hour"]), int(row["digest_day"]), f.deadline or "", n.published
             )
             rows.append((chat, post_id, reason, due))
         if bundle:

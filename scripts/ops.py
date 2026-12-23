@@ -1,17 +1,24 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sqlite3
+import ssl
 import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import aiohttp
+import certifi
+
+from ku_notice_monitor.__main__ import Failure, Telegram
 from ku_notice_monitor.ops import (
     DEFAULT_BACKUP_KEEP,
     DEFAULT_MAX_STALE_SEC,
+    alert_operator,
     backup_db,
     collect_stats,
     health_check,
@@ -54,6 +61,27 @@ def _print_stats(stats: dict[str, Any]) -> None:
     )
 
 
+def _send_to_operator(text: str) -> None:
+    async def send() -> None:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=20),
+            connector=aiohttp.TCPConnector(ssl=ssl.create_default_context(cafile=certifi.where())),
+        ) as http:
+            await Telegram(http).call("sendMessage", chat_id=int(os.environ["OPERATOR_CHAT_ID"]), text=text)
+
+    asyncio.run(send())
+
+
+def _notify(result: dict[str, Any], db_path: Path) -> None:
+    """봇이 멈춰 있어도 이 점검이 직접 보내므로 운영자는 알 수 있다."""
+    if not (os.getenv("OPERATOR_CHAT_ID") or "").strip().isdecimal():
+        raise ValueError("OPERATOR_CHAT_ID가 없습니다. 봇에게 /id 를 보내 나온 번호를 넣으세요")
+    try:
+        alert_operator(result, Path(str(db_path) + ".alert.json"), _send_to_operator)
+    except Failure as error:
+        raise ValueError(f"운영자에게 알리지 못했습니다 (텔레그램 오류 {error.code})") from None
+
+
 def _cmd_health(args: argparse.Namespace) -> int:
     hb_path = args.heartbeat if args.heartbeat is not None else _default_heartbeat_path(args.db)
     result = health_check(args.db, heartbeat_path=hb_path, max_stale_sec=args.max_stale)
@@ -78,6 +106,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         stats = result.get("stats")
         if isinstance(stats, dict) and stats:
             _print_stats(stats)
+    if args.notify:
+        _notify(result, args.db)
     return 0 if result["ok"] else 1
 
 
@@ -135,6 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.add_argument("--heartbeat", type=Path, default=None)
     p_health.add_argument("--max-stale", type=int, default=DEFAULT_MAX_STALE_SEC)
     p_health.add_argument("--json", action="store_true")
+    p_health.add_argument("--notify", action="store_true", help="문제가 생기거나 풀리면 운영자의 텔레그램으로 알림")
     p_health.set_defaults(func=_cmd_health)
 
     p_backup = sub.add_parser("backup", help="WAL 안전 온라인 백업")
