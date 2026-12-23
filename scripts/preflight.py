@@ -356,7 +356,11 @@ async def check_telegram_get_me(
         async with http.get(url.removesuffix("getMe") + "getWebhookInfo", allow_redirects=False) as resp:
             data = await resp.json()
             hook = data.get("result") if isinstance(data, dict) else None
-            if isinstance(hook, dict) and hook.get("url"):
+            if not isinstance(hook, dict) or not data.get("ok"):
+                return _result(
+                    "텔레그램 getMe", STATUS_WARN, f"@{username} 연결 정상 · 남은 웹훅이 있는지는 확인하지 못했습니다"
+                )
+            if hook.get("url"):
                 # The address itself may hold a secret, so do not show it.
                 return _result(
                     "텔레그램 getMe",

@@ -1,8 +1,10 @@
 """멈춘 사이 밀려난 공지, 옮겨 올린 글, 알림 카드 요약의 회귀 테스트."""
 
 import asyncio
+import contextlib
 import json
 import re
+import sqlite3
 import time
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +17,7 @@ from ku_notice_monitor import crawl
 from ku_notice_monitor.brief import LINE, MAX_LINES, brief, clip
 from ku_notice_monitor.catchup import CatchupSession
 from ku_notice_monitor.deadline import show_day
+from ku_notice_monitor.dialog import handle
 from ku_notice_monitor.messages import card, time_left
 from ku_notice_monitor.revise import what_changed
 from ku_notice_monitor.select import Notice, local_facts, publish
@@ -61,11 +64,14 @@ def test_recovery_does_not_send_notices_older_than_the_records(phone, board):
     assert all(f"새 장학생 모집 {i}\n" in sent for i in range(25))
 
 
-def test_any_message_after_unblocking_brings_notices_back(phone):
-    """차단을 푼 학생이 시작 버튼 대신 바로 말을 걸어도 다시 받는다."""
+@pytest.mark.parametrize("content", [{"text": "국가근로"}, {"sticker": {}}])
+def test_any_message_after_unblocking_brings_notices_back(phone, content):
+    """차단을 푼 학생이 시작 버튼 대신 바로 말을 걸거나 스티커를 보내도 다시 받는다."""
     with phone.db:
         phone.db.execute("update people set state='blocked'")
-    phone.say("국가근로")
+    chat = {"id": 7, "type": "private"}
+    with phone.db:
+        handle(phone.db, {"message": {"chat": chat, "from": chat, **content}})
     assert send(phone.db, "235:1", "교내 장학생 모집", published=TODAY.isoformat()) == 1
     assert len(phone.receive()) == 1
 
@@ -127,14 +133,56 @@ def test_a_gap_that_stays_unreadable_is_dropped_after_some_days(phone):
         school.visit(phone.db, 235)
     gap = "select count(*) from cache where url like '%#gap'"
     assert phone.db.execute(gap).fetchone()[0] == 1
-    with phone.db:
-        phone.db.execute("update cache set modified=? where url like '%#gap'", (str(time.time() - 4 * 86400),))
+    for _ in range(crawl._GAP_LATER_RETRIES - 1):
+        school.visit(phone.db, 235)
+    assert phone.db.execute(gap).fetchone()[0] == 1
     school.visit(phone.db, 235)
     assert phone.db.execute(gap).fetchone()[0] == 0
 
 
-def test_old_notices_found_late_come_in_one_summary(phone):
-    """며칠 응답하지 않던 게시판이 돌아왔을 때 카드가 쏟아지지 않는다."""
+def test_a_maintenance_page_does_not_close_the_gap(phone):
+    """둘째 쪽이 잠깐 점검 화면을 보여 줘도 나중에 다시 읽는다."""
+    school = School()
+    school.write(262, "예전 장학 공지")
+    school.visit(phone.db, 262)
+    for i in range(25):
+        school.write(262, f"새 장학생 모집 {i}")
+    read = school.fetch
+
+    async def maintenance(url, headers, robots=False):
+        return (b"<html>maintenance</html>", "", "") if "?" in url else await read(url, headers, robots)
+
+    school.fetch = maintenance  # type: ignore[method-assign]
+    for _ in range(4):
+        with contextlib.suppress(ValueError):
+            school.visit(phone.db, 262)
+    assert len(phone.receive()) == 20
+    school.fetch = read  # type: ignore[method-assign]
+    school.visit(phone.db, 262)
+    assert len(phone.receive()) == 5
+
+
+def test_an_edit_seen_while_a_gap_is_open_still_says_what_changed(phone):
+    school = School()
+    school.write(262, "예전 장학 공지", days_ago=9)
+    school.visit(phone.db, 262)
+    school.write(262, "교내 장학생 모집", "신청기간: 2026. 12. 1. ~ 2026. 12. 30.", days_ago=3)
+    school.visit(phone.db, 262)
+    assert len(phone.receive()) == 1
+    for i in range(22):
+        school.write(262, f"새 장학생 모집 {i}")
+    with phone.db:
+        phone.db.execute("insert into cache values(?,?,?)", (crawl.listing(BOARDS[262]) + "#gap", "1000", "0"))
+    school.posts[262][1].update(title="교내 장학생 모집(기간 연장)")
+    school.visit(phone.db, 262)
+    changed = [text for text in phone.receive() if "기간 연장" in text]
+    assert len(changed) == 1 and "✏️" in changed[0]
+
+
+@pytest.mark.parametrize("grouping,messages", [("1", 21), ("0", 30)])
+def test_old_notices_found_late_come_in_one_summary(phone, monkeypatch, grouping, messages):
+    """며칠 응답하지 않던 게시판이 돌아왔을 때 카드가 쏟아지지 않는다. 묶기를 끄면 모두 카드로 온다."""
+    monkeypatch.setenv("CATCHUP_GUARD", grouping)
     school = School()
     school.write(235, "예전 장학 공지", days_ago=9)
     school.visit(phone.db, 235)
@@ -143,7 +191,7 @@ def test_old_notices_found_late_come_in_one_summary(phone):
     school.visit(phone.db, 235)
     CatchupSession().flush(phone.db)
     texts = phone.receive()
-    assert len(texts) == 21
+    assert len(texts) == messages
     assert all(f"새 장학생 모집 {i:02d}" in "\n".join(texts) for i in range(30))
 
 
@@ -308,6 +356,45 @@ def test_waking_from_sleep_sends_one_summary_instead_of_many_cards(
     assert [sum(not r[0] for r in rows), sum(bool(r[0]) for r in rows)] == [cards, summaries]
     if summaries:
         assert "놓친 공지 3건" in json.loads(rows[-1][0])["text"]
+
+
+@pytest.mark.parametrize("error", [runtime.Failure(429, 9999), sqlite3.OperationalError("database is locked")])
+def test_a_long_wait_for_telegram_is_not_reported_as_healthy(db, tmp_path, monkeypatch, error):
+    """한 번 실패한 뒤 오래 기다리는 동안에는 새 실패도 성공도 없다. 그래도 정상이라고 하지 않는다."""
+    beat = tmp_path / "beat.json"
+    monkeypatch.setenv("HEARTBEAT_PATH", str(beat))
+    school = School()
+    school.write(235, "공지")
+    seen: list[dict] = []
+
+    async def wait(stop: asyncio.Event, timeout: float) -> bool:
+        if timeout == 900:
+            await asyncio.sleep(0.01)
+            seen.append(json.loads(beat.read_text(encoding="utf-8"))["chat"])
+            if len(seen) == 4:
+                stop.set()
+        elif timeout > 1:
+            await stop.wait()
+        else:
+            await asyncio.sleep(0.01)
+        return stop.is_set()
+
+    async def failing(_db, _api) -> bool:
+        raise error
+
+    async def idle(_db, _api) -> bool:
+        return False
+
+    with (
+        patch.object(runtime, "Telegram", return_value=MagicMock(call=AsyncMock(return_value=True))),
+        patch.object(runtime, "Reader", return_value=school),
+        patch.object(runtime, "catalog", return_value=[BOARDS[235]]),
+        patch.object(runtime, "poll", failing),
+        patch.object(runtime, "drain", idle),
+        patch.object(runtime, "_wait_or_stop", wait),
+    ):
+        asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
+    assert [(c["ok"], c["failed"]) for c in seen[1:]] == [(0, 1)] * 3
 
 
 def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch):

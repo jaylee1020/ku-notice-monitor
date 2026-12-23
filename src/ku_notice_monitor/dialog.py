@@ -504,6 +504,8 @@ def handle(db: sqlite3.Connection, update: dict) -> tuple[int, dict] | None:
     sender = (callback.get("from") or {}).get("id") if callback else (msg.get("from") or chat).get("id")
     if chat.get("type") != "private" or not isinstance(uid, int) or isinstance(uid, bool) or sender != uid:
         return None
+    # Any message proves that the student unblocked the bot. Not everyone presses start again.
+    db.execute("update people set state='active' where chat=? and state='blocked'", (uid,))
     raw_text = callback.get("data") if callback else msg.get("text")
     text = str(raw_text or "").strip()
     if not text:
@@ -578,10 +580,6 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         )
     profile = _load_json_dict(user["profile"])
     registered = has_subscription(profile)
-    if user["state"] == "blocked":
-        # Any message proves that the student unblocked the bot. Not everyone presses start again.
-        save("state", "active")
-        user = db.execute("select * from people where chat=?", (uid,)).fetchone()
     if text == "/start" and not user["draft"]:
         return profile_menu(user, profile) if registered else welcome()
     if text == "/profile":

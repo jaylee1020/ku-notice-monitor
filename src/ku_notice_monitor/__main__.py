@@ -388,6 +388,7 @@ async def run(db: sqlite3.Connection) -> None:
             last_prune = 0.0
             # How often this bot could ask Telegram for new messages since the last heartbeat.
             chat = {"ok": 0, "failed": 0, "code": 0}
+            heard = dict(chat)
             failing: dict[int, float] = {}
             protected_boards: set[int] = set()
             if catchup_enabled() and is_cursor_stale(db):
@@ -395,7 +396,7 @@ async def run(db: sqlite3.Connection) -> None:
                 CatchupSession().hold_backlog(db)
 
             async def crawl() -> None:
-                nonlocal last_prune
+                nonlocal last_prune, heard
                 awake = time.time()
                 while not stop_event.is_set():
                     if catchup_enabled() and time.time() - awake >= catchup_stale_hours() * 3600:
@@ -450,6 +451,9 @@ async def run(db: sqlite3.Connection) -> None:
                         except sqlite3.DatabaseError as error:
                             logger.warning("런타임 테이블 정리 실패", extra={"error": type(error).__name__})
                     metrics = _heartbeat_metrics(db)
+                    if chat["ok"] or chat["failed"]:
+                        # Otherwise it still waits out a long limit. Then the last result stands.
+                        heard = dict(chat)
                     _emit_heartbeat(
                         hb_path,
                         {
@@ -462,7 +466,7 @@ async def run(db: sqlite3.Connection) -> None:
                                 if b["id"] in failing
                             ],
                             "crawl_duration_sec": duration,
-                            "chat": dict(chat),
+                            "chat": heard,
                             **metrics,
                         },
                     )
@@ -495,6 +499,8 @@ async def run(db: sqlite3.Connection) -> None:
                     except sqlite3.OperationalError as error:
                         # e.g. "database is locked" during a backup or migration; retry instead of exiting.
                         logger.warning("DB 일시 오류", extra={"error": type(error).__name__})
+                        if action is poll:
+                            chat.update(failed=chat["failed"] + 1, code=0)
                         await _wait_or_stop(stop_event, 5)
 
             tasks: list[asyncio.Task[None]] = [

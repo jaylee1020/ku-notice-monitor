@@ -173,6 +173,16 @@ def test_preflight_env_and_db_failure_and_warning_states(tmp_path: Path) -> None
     assert rep_missing["ok"] is False
 
 
+def test_preflight_does_not_pass_when_the_webhook_is_unknown() -> None:
+    http = _mock_get_me_session(None)
+    http.get.return_value.__aenter__.return_value.json.side_effect = [
+        {"ok": True, "result": {"id": 1, "username": "ku_bot"}},
+        {"ok": False, "error_code": 429},
+    ]
+    check = asyncio.run(preflight.check_telegram_get_me(VALID_TOKEN, http=http, skip_network=False))
+    assert check["status"] == "WARN" and "확인하지 못했습니다" in check["detail"]
+
+
 def test_preflight_notices_a_webhook_left_by_the_old_bot(tmp_path: Path) -> None:
     db_path = tmp_path / "ok.sqlite3"
     _make_v2_db(db_path)

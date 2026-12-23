@@ -18,7 +18,7 @@ import yaml
 from bs4 import BeautifulSoup, Tag
 
 from .brief import brief
-from .catchup import CatchupSession
+from .catchup import CatchupSession, catchup_enabled
 from .revise import STORED_LEN, what_changed
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
@@ -42,8 +42,9 @@ _RSS_CUT_LEN = 270
 _GAP_RSS_ROWS = 200
 _GAP_PAGES = 6
 _GAP_RETRIES = 3
-_GAP_DAYS = 3
-# A cache row with this ending keeps the last notice before an unread gap and when it was found.
+# Then once per visit, about three days at the usual interval. Time while the bot is off does not count.
+_GAP_LATER_RETRIES = 288
+# A cache row with this ending keeps the last notice before an unread gap and the later retries.
 _GAP_MARK = "#gap"
 _DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
 
@@ -349,21 +350,21 @@ async def _pushed_off(
             seen.update(n.key for n in older)
             if not older or _seq(older[-1]) <= newest:
                 break
-    except (ValueError, PermissionError):
-        pass  # No further page.
-    except (OSError, TimeoutError, aiohttp.ClientError):
+    except PermissionError:
+        pass  # robots.txt will not allow it later either.
+    except (OSError, TimeoutError, ValueError, aiohttp.ClientError):
+        # A ValueError is a page that is not a list, e.g. a maintenance notice.
         # Retry the whole board next time, so that everything arrives together. A page that keeps
         # failing must not hold back new notices: remember where the gap starts and go on.
         failures = reader.page_failures[b["id"]] = reader.page_failures.get(b["id"], 0) + 1
         if not gap and failures < _GAP_RETRIES:
             raise
-        complete = gap is not None and time.time() - float(gap["modified"]) > _GAP_DAYS * 86400
-        if complete:
-            logger.warning("밀려난 공지 확인 포기", extra={"board_id": b["id"]})
-        elif not gap:
-            logger.warning("밀려난 공지 확인 미룸", extra={"board_id": b["id"]})
-            with db:
-                db.execute("insert into cache values(?,?,?)", (url + _GAP_MARK, str(newest), str(time.time())))
+        tries = int(gap["modified"]) + 1 if gap else 0
+        complete = tries >= _GAP_LATER_RETRIES
+        if complete or not gap:
+            logger.warning("밀려난 공지 확인 " + ("포기" if complete else "미룸"), extra={"board_id": b["id"]})
+        with db:
+            db.execute("insert or replace into cache values(?,?,?)", (url + _GAP_MARK, str(newest), str(tries)))
     reader.page_failures.pop(b["id"], None)
     if found:
         logger.info("밀려난 공지 확인", extra={"board_id": b["id"], "count": len(found)})
@@ -393,12 +394,7 @@ async def collect(
         pushed_off, complete = await _pushed_off(db, reader, b, notices, gap)
         notices += pushed_off
         late = {n.key for n in pushed_off}
-
-    def is_missed(n: Notice) -> bool:
-        """An old notice found late goes into one summary instead of a card of its own."""
-        guard = catchup or (CatchupSession() if n.key in late else None)
-        return guard is not None and not guard.is_recent(n)
-
+    late_guard = CatchupSession() if late and catchup_enabled() else None
     days = [d for n in notices if (d := _day(n.published))]
     newest = max(days) if days else None
     for n in reversed(notices):
@@ -444,7 +440,7 @@ async def collect(
             ).fetchall()
             if len(versions) > MAX_VERSIONS or rev_key in (v["key"] for v in versions):
                 continue
-            missed = is_missed(n)
+            missed = catchup is not None and not catchup.is_recent(n)
             if not missed:
                 await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
@@ -478,7 +474,8 @@ async def collect(
             # First crawl of a board, or an old pinned notice we never recorded: remember, do not send.
             publish(db, n, Facts(""), True, fingerprint=fp)
             continue
-        if is_missed(n):
+        guard = catchup or (late_guard if n.key in late else None)
+        if guard is not None and not guard.is_recent(n):
             fallback_facts = local_facts(n)
             publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
             continue
