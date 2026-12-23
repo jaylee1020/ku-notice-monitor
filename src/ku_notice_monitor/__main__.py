@@ -22,6 +22,7 @@ from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
+from .revise import since_last_seen
 from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -152,11 +153,11 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
 MAX_DIGEST_LEN = 4000
 
 
-def format_digest(mode: str, items: list[sqlite3.Row], today: date | None = None) -> tuple[dict, list[sqlite3.Row]]:
+def format_digest(mode: str, items: list[dict], today: date | None = None) -> tuple[dict, list[dict]]:
     today = today or datetime.now(ZoneInfo("Asia/Seoul")).date()
     prefix = "📬 이번 주 건대 맞춤 공지" if mode == "weekly" else "📬 오늘의 건대 맞춤 공지"
     reserve_header = len(f"{prefix} ({len(items)}건 · 이어서)") + 2
-    selected: list[sqlite3.Row] = []
+    selected: list[dict] = []
     blocks: list[str] = []
     used = reserve_header
     for row in items:
@@ -196,13 +197,25 @@ def _space_out(db: sqlite3.Connection, chat: int) -> None:
     )
 
 
+def _summary(db: sqlite3.Connection, mail: dict) -> str:
+    """고친 글은 이 사람이 마지막으로 본 글부터 바뀐 점을 적는다."""
+    if "#rev:" not in mail["key"]:
+        return str(mail["summary"] or "")
+    unsent = db.execute(
+        """select p.key,p.summary from mail m join posts p on p.id=m.post
+           where m.chat=? and m.bundled=? and m.sent is null order by p.id""",
+        (mail["chat"], mail["post"]),
+    ).fetchall()
+    return since_last_seen(str(mail["summary"] or ""), [(row["key"], row["summary"] or "") for row in unsent])
+
+
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
     local = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul"))
     hour = local.hour
     row = db.execute(
         """select m.chat,m.post,m.reason,m.attempts,m.payload,m.due,u.mode,
- p.title,p.board,p.published,p.url,p.summary,p.deadline
+ p.key,p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join people u using(chat) join posts p on p.id=m.post
  where m.sent is null and m.bundled is null and abs(m.due)<=? and m.due<=? and u.state='active' and m.attempts<8
  and (u.start is null or u.end is null or u.start=u.end or (? - u.start +24)%24 >= (u.end-u.start+24)%24)
@@ -221,14 +234,15 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     if not raw_payload and mode in ("daily", "weekly") and not early:
         items = db.execute(
             """select m.chat,m.post,m.reason,m.attempts,
- p.title,p.board,p.published,p.url,p.summary,p.deadline
+ p.key,p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join posts p on p.id=m.post
  where m.chat=? and m.sent is null and m.bundled is null and m.due between 0 and ? and m.attempts<8
  and m.payload is null
  order by m.rowid""",
             (chat, now),
         ).fetchall()
-        digest_body, batch = format_digest(mode, items, local.date())
+        waiting = [{**item, "summary": _summary(db, item)} for item in map(dict, items)]
+        digest_body, batch = format_digest(mode, waiting, local.date())
         failure: Failure | None = None
         try:
             await api.call("sendMessage", chat_id=chat, **digest_body)
@@ -266,8 +280,10 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             if "message_id" in body:
                 body = None
     else:
-        fields = ("post", "title", "board", "published", "url", "summary", "deadline", "reason")
-        body = card(**{k: row[k] for k in fields}, today=local.date(), early=early)
+        fields = ("post", "title", "board", "published", "url", "deadline", "reason")
+        body = card(
+            **{k: row[k] for k in fields}, summary=_summary(db, dict(row)), today=local.date(), early=early
+        )
     if not isinstance(body, dict) or not body.get("text"):
         with db:
             db.execute("update mail set attempts=8 where chat=? and post=?", (chat, row["post"]))

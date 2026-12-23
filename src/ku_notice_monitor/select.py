@@ -1338,6 +1338,28 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
     return chats
 
 
+def _waiting(db: sqlite3.Connection, n: Notice, f: Facts) -> dict[int, list[sqlite3.Row]]:
+    """고친 글이면, 같은 글의 앞 버전을 아직 받지 못하고 기다리는 사람과 그 발송 줄."""
+    base, edited, _ = n.key.partition("#rev:")
+    chats: dict[int, list[sqlite3.Row]] = {}
+    if not edited:
+        return chats
+    for row in db.execute(
+        """select m.chat,m.post,m.reason,m.due,p.deadline from mail m join posts p on p.id=m.post
+           where (p.key=?1 or (p.key>=?1||'#rev:' and p.key<?1||'#rev;')) and p.key!=?2
+           and m.sent is null and m.payload is null and coalesce(m.bundled,0)=0 and m.attempts<8 order by p.id""",
+        (base, n.key),
+    ):
+        # 고친 글을 끝까지 읽지 못해 마감을 모르면, 마감이 적힌 앞의 글도 그대로 보낸다.
+        if not (n.cut and row["deadline"] and not f.deadline):
+            chats.setdefault(int(row["chat"]), []).append(row)
+    return chats
+
+
+def _allowed(p: dict, n: Notice, f: Facts) -> bool:
+    return any(_check_eligibility(each, n, f)[0] for each in possible(p, n.published))
+
+
 def publish(
     db: sqlite3.Connection,
     n: Notice,
@@ -1346,7 +1368,9 @@ def publish(
     fingerprint: str = "",
     verdicts: dict[int, tuple[bool, str]] | None = None,
     bundle: bool = False,
+    only_waiting: bool = False,
 ) -> int:
+    """only_waiting이면 이 글의 앞 버전을 아직 기다리는 사람에게만 보낸다."""
     now = time.time()
     with db:
         post = db.execute(
@@ -1370,9 +1394,10 @@ def publish(
         )
         if not post.rowcount or baseline:
             return 0
+        waiting = _waiting(db, n, f)
         users = db.execute(
-            """select chat,profile,mode,digest_hour,digest_day,start,end from people
-    where state='active' and profile is not null
+            """select chat,state,profile,mode,digest_hour,digest_day,start,end from people
+    where profile is not null
     and not exists(select 1 from receipts r where r.chat=people.chat and key=?)""",
             (n.key,),
         ).fetchall()
@@ -1381,7 +1406,8 @@ def publish(
         already = _repost_recipients(db, n, f.deadline)
         for row in users:
             chat = int(row["chat"])
-            if chat in already:
+            earlier = waiting.get(chat, [])
+            if chat in already or (not earlier and (only_waiting or row["state"] != "active")):
                 continue
             p = _load_profile(row["profile"])
             if verdicts is not None and chat in verdicts:
@@ -1389,18 +1415,22 @@ def publish(
                 reason = (ai_reason or match(p, n, f) or "프로필과 관련된 공지예요.") if send else ""
             else:
                 reason = match(p, n, f)
+            if not reason and earlier and _allowed(p, n, f):
+                # 보내기로 한 까닭이 고친 글에서는 보이지 않는다. 받지 못할 사람이라고 적지 않았으면 고친 글을 보낸다.
+                reason = str(earlier[-1]["reason"] or "")
             if not reason:
                 continue
-            rows.append((chat, post_id, reason, delivery_due(now, row, f.deadline or "", n.published)))
-        base, edited, _ = n.key.partition("#rev:")
-        if edited:
-            # 아직 보내지 않은 앞의 글은 고친 글로 갈음한다. 요약 한 통에 예전 마감과 새 마감이 함께 나오지 않는다.
-            db.executemany(
-                """update mail set bundled=? where chat=? and sent is null and payload is null
-                   and coalesce(bundled,0)=0 and attempts<8
-                   and post in (select id from posts where key=? or (key>=? and key<?)) and post!=?""",
-                [(post_id, chat, base, f"{base}#rev:", f"{base}#rev;", post_id) for chat, *_ in rows],
-            )
+            due = delivery_due(now, row, f.deadline or "", n.published)
+            if due > 0:
+                # 이미 보낼 차례가 된 공지를 고쳤다고 다음 요약까지 미루지 않는다.
+                due = min([due, *(m["due"] for m in earlier if m["due"] > 0)])
+            rows.append((chat, post_id, reason, due))
+        # 아직 보내지 않은 앞의 글은 고친 글로 갈음한다. 요약 한 통에 예전 마감과 새 마감이 함께 나오지 않는다.
+        reached = {int(row["chat"]) for row in users}
+        db.executemany(
+            "update mail set bundled=?1 where chat=?2 and sent is null and (post=?3 or bundled=?3)",
+            [(post_id, chat, m["post"]) for chat, mails in waiting.items() if chat in reached for m in mails],
+        )
         if bundle:
             return db.executemany(
                 "insert into mail(chat,post,reason,due,bundled) values(?,?,?,?,0)", rows

@@ -51,15 +51,17 @@ def _drop_college_words(raw: str) -> str:
     return "".join(w for w in words if not repeated(w))
 
 
+def _pieces(raw: str) -> list[str]:
+    """"컴공, 경영", "컴공+경영", "컴공(복전 경영)"을 학과마다 나눈다. 학과가 없는 괄호는 덧붙인 설명이라 버린다."""
+    raw = re.sub(r"[(\[（]([^()\[\]（）]*)[)\]）]", lambda m: f",{m[1]}," if majors.parse(m[1]) else " ", raw)
+    return [t.strip() for t in re.split(r"[,，/+&]", re.sub(r"[()\[\]（）]", " ", raw)) if t.strip()]
+
+
 def _normalize_major(raw: str) -> tuple[str, str]:
     names: list[str] = []
     college = ""
     renamed = datetime.now(KST).date() >= majors.RENAME_DAY
-    # "컴퓨터공학부(복전 경영)", "컴공+경영"
-    raw = _drop_college_words(re.sub(r"[+&]", ",", re.sub(r"[()\[\]（）]", " ", raw)))
-    for token in (t.strip() for t in re.split(r"[,，/]", raw)):
-        if not token:
-            continue
+    for token in _pieces(_drop_college_words(", ".join(_pieces(raw)))):
         found = majors.parse(token)
         # "첨단융합공학부 재료공학과"는 재료공학과다.
         found = [m for m in found if not any(m.name in other.terms for other in found if other is not m)]
@@ -75,10 +77,11 @@ def _normalize_major(raw: str) -> tuple[str, str]:
 # 대답 전체가 지금 상태를 말할 때만 읽는다. "휴학 안 해요", "내년에 3학년"처럼 다른 말이 섞이면 다시 묻는다.
 _NOW = r"(?:저는|저|지금은?|현재는?|이제|올해)?"
 _IS = r"(?:이에요|이예요|예요|에요|입니다|이요|요|임|어요|습니다|있어요|있습니다|있음|음)?"
-_YEAR_RE = re.compile(rf"{_NOW}([1-6])(?:학년)?(?:재학중|(?:으로)?편입(?:생|했)?)?{_IS}")
+_YEAR_RE = re.compile(rf"{_NOW}([1-6])(?:학년)?(?:재학중|(?:으로|에)?편입(?:생|했)?)?{_IS}")
 _NO_YEAR_RE = re.compile(
-    rf"{_NOW}(?:(?:일반)?대학원(?:생)?|(?:대학원)?(?:석사|박사|석박사?통합)(?:과정)?|졸업(?:생|했)?)"
-    rf"(?:\d(?:학기|년차))?(?:재학)?(?:중)?{_IS}"
+    rf"{_NOW}(?:(?:일반|특수|전문|교육|행정|산업|부동산|(?:경영|법학|의학)(?:전문)?)?대학원(?:생)?|"
+    rf"(?:대학원)?(?:석사|박사|석박사?통합|석박사?)(?:과정)?(?:생|수료(?:생|했)?)?|졸업(?:생|했)?)"
+    rf"(?:\d(?:학기|년차)(?:생)?)?(?:재학)?(?:중)?{_IS}"
 )
 _NEWCOMER_RE = re.compile(rf"{_NOW}(?:신입생|새내기){_IS}")
 _STATUSES = {
@@ -94,14 +97,23 @@ _STATUSES = {
 }
 
 
-def _said_year(text: str) -> str:
-    said = re.sub(r"[\s.!~]", "", text)
+def _said_year(text: str, major: str = "") -> str:
+    """major는 앞에서 고른 학과. "컴공 3학년이에요"처럼 그 학과를 함께 말해도 학년을 읽는다."""
+    known = set(majors.parse(" ".join(_pieces(major))))
+    rest = [w for w in text.split() if not (named := majors.parse(w)) or not known.issuperset(named)]
+    said = re.sub(r"[\s.!~]", "", "".join(rest))
     if _NEWCOMER_RE.fullmatch(said):
         return "1학년"
     if _NO_YEAR_RE.fullmatch(said):
         return NO_YEAR
     found = _YEAR_RE.fullmatch(said)
     return f"{found[1]}학년" if found else text
+
+
+def _only_majors(text: str) -> bool:
+    """대답 전체가 학과 이름이다. "복수전공은 경영이에요"나 "컴공 3학년"은 학과를 고치는 말이 아니다."""
+    words = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text).replace(",", " ").split()
+    return bool(words) and all(majors.parse(w) for w in words)
 
 
 def _said_status(text: str) -> str:
@@ -122,7 +134,7 @@ def _undecided(answer: str) -> bool:
 
 def _decided(raw: str) -> str:
     """"컴공, 복수전공은 미정"에서 정한 학과만 남긴다."""
-    names = [t.strip(" .!?~") for t in re.split(r"[,，/]", raw)]
+    names = [t.strip(" .!?~") for t in _pieces(raw)]
     return ", ".join(t for t in names if t and not _undecided(t))
 
 
@@ -468,8 +480,8 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if not text or text.startswith("/") or len(text) > 180:
             return show("아래 버튼을 누르거나 180자 안으로 적어 주세요.")
         if field == "year" and not button:
-            text = _said_year(text)
-            if text not in CHOICES[field] and "_field" not in draft and majors.parse(text):
+            text = _said_year(text, str((existing if "_field" in draft else draft).get("major") or ""))
+            if text not in CHOICES[field] and "_field" not in draft and _only_majors(text):
                 # 바로 앞에서 적은 학과를 고치려는 말이다.
                 draft["major"] = _decided(text)
                 return show(_major_heard(draft["major"]))
@@ -504,7 +516,6 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         elif (
             field == "major"
             and not button
-            and not majors.parse(text)
             and (group := majors.college(text, datetime.now(KST).date()))
         ):
             return show(group=group)

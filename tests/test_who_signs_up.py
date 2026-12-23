@@ -2,7 +2,7 @@
 
 import json
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 from test_first_chat import Chat
@@ -42,6 +42,7 @@ def chat():
         ("컴공+경영", "컴퓨터공학부, 경영학과"),
         ("경영&컴공", "경영학과, 컴퓨터공학부"),
         ("컴공(3학년)", "컴퓨터공학부"),
+        ("전자과요", "전기전자공학부"),
         # 우리 학교에 없는 학과는 짐작하지 않는다.
         ("간호학과", "간호학과"),
         ("에너지공학과", "에너지공학과"),
@@ -86,11 +87,45 @@ def test_editing_only_the_year_never_touches_the_department(chat):
     assert (saved["major"], saved["year"]) == ("컴퓨터공학부", "4학년")
 
 
-@pytest.mark.parametrize("typed", ["공대", "공과대학", "공대예요", "공과대학이에요"])
+@pytest.mark.parametrize(
+    "typed", ["공대", "공과대학", "공대예요", "공과대학이에요", "공대생", "공대 3학년", "공대 학생이에요."]
+)
 def test_college_alone_opens_its_departments(chat, typed):
     screen = chat.send(typed)
     assert "[1/5]" in screen and "공과대학에서 학과를 골라" in screen
     assert "컴퓨터공학부" in chat.buttons()
+
+
+def test_college_name_is_not_mistaken_for_a_department(chat):
+    assert "경영대학에서 학과를 골라" in chat.send("경영대학")
+    assert "기술경영학과" in chat.buttons()
+
+
+def test_college_that_changes_its_name_in_march():
+    assert majors.college("생명대", date(2027, 2, 28)) == "생명과학대학"
+    assert majors.college("생명대", majors.RENAME_DAY) == "융합생명과학대학"
+
+
+@pytest.mark.parametrize("typed", ["컴공 3학년이에요", "경영 컴공 3학년", "컴퓨터공학부 3학년"])
+def test_year_said_together_with_the_department_keeps_both_majors(chat, typed):
+    chat.send("경영, 컴공")
+    assert "[3/5]" in chat.send(typed)
+    draft = json.loads(chat.db.execute("select draft from people").fetchone()[0])
+    assert (_normalize_major(draft["major"])[0], draft["year"]) == ("경영학과, 컴퓨터공학부", "3학년")
+
+
+@pytest.mark.parametrize("typed", ["복수전공은 경영이에요", "경영 3학년"])
+def test_other_departments_in_the_year_answer_never_replace_the_major(chat, typed):
+    chat.send("컴공")
+    assert "[2/5]" in chat.send(typed)
+    draft = json.loads(chat.db.execute("select draft from people").fetchone()[0])
+    assert draft["major"] == "컴공" and "year" not in draft
+
+
+@pytest.mark.parametrize("typed", ["컴공 + 미정", "컴공(복전 미정)", "컴공+복전 미정", "컴공, 복수전공 미정"])
+def test_undecided_second_major_keeps_the_first(chat, typed):
+    screen = chat.send(typed)
+    assert "학과: 컴퓨터공학부\n" in screen + "\n" and "찾지 못해" not in screen
 
 
 @pytest.mark.parametrize(
@@ -101,6 +136,10 @@ def test_college_alone_opens_its_departments(chat, typed):
         ("석박통합과정 3년차입니다", ""),
         ("박사과정", ""),
         ("졸업생이에요", ""),
+        ("석사과정생이에요", ""),
+        ("박사수료", ""),
+        ("교육대학원생", ""),
+        ("3학년에 편입했어요", "3학년"),
         ("3학년으로 편입했어요", "3학년"),
         ("3학년 편입생", "3학년"),
     ],
@@ -189,3 +228,90 @@ class TestEditedBeforeDelivery:
         school.edit(235, body=self.body(25))
         school.visit(phone.db, 235, after_outage=True)
         assert "\n".join(phone.receive()).count("재단 장학생 모집") == 1
+
+    def test_a_missed_deadline_change_is_not_hidden_by_a_later_edit(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        school.edit(235, body=self.body(10))
+        school.visit(phone.db, 235)
+        school.edit(235, body=self.body(10) + "\n문의: 학생복지팀 3번 창구로 변경")
+        school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1
+        assert "마감이 바뀌었어요" in got[0] and "3번 창구" in got[0] and "D-10" in got[0]
+
+    def test_two_deadline_changes_become_one(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        for days in (25, 30):
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+        got = phone.receive()
+        first, last = (TODAY + timedelta(days=d) for d in (20, 30))
+        assert len(got) == 1 and got[0].count("마감이 바뀌었어요") == 1
+        note = next(line for line in got[0].splitlines() if "마감이 바뀌었어요" in line)
+        assert all(f"{day.month}월 {day.day}일" in note for day in (first, last))
+
+    def test_never_received_notice_has_no_change_note(self, phone):
+        school = School()
+        self.notice(phone, school)
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        assert "바뀌었어요" not in phone.receive()[0]
+
+    def test_waiting_student_gets_the_newest_text_after_the_limit(self, phone):
+        school = School()
+        self.notice(phone, school)
+        for window in range(1, 6):
+            school.edit(235, body=f"{self.body(20)}\n문의: {window}번 창구로 변경")
+            school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1
+        shown = phone.db.execute(
+            "select body from posts join mail on mail.post=posts.id where sent is not null"
+        ).fetchone()[0]
+        assert "5번 창구" in shown
+
+    def test_edit_does_not_put_off_a_summary_that_is_already_due(self, phone):
+        school = School()
+        with phone.db:
+            phone.db.execute("insert or ignore into people(chat) values(7)")
+        self.notice(phone, school)
+        late = time.time() - 60
+        with phone.db:
+            phone.db.execute("update people set mode='weekly' where chat=7")
+            phone.db.execute("update mail set due=?", (late,))
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        assert [row[0] for row in phone.db.execute("select due from mail where bundled is null")] == [late]
+
+    def test_notice_that_turns_out_to_be_for_others_is_dropped(self, phone):
+        school = School()
+        self.notice(phone, school)
+        school.edit(235, body=self.body(20).replace("재학생", "3학년 재학생"))
+        school.visit(phone.db, 235)
+        assert phone.receive() == []
+
+    def test_notice_is_kept_when_the_edit_only_hides_why_it_was_sent(self, phone):
+        school = School()
+        self.notice(phone, school)
+        school.edit(235, title="재단 안내", body=self.body(20).replace("재학생", "전체"))
+        school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1 and "재단 안내" in got[0]
+
+    def test_paused_student_gets_the_newest_text_later(self, phone):
+        school = School()
+        self.notice(phone, school)
+        with phone.db:
+            phone.db.execute("update people set state='paused' where chat=7")
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        school.write(235, "다른 재단 장학생 모집", self.body(9))
+        school.visit(phone.db, 235)
+        with phone.db:
+            phone.db.execute("update people set state='active' where chat=7")
+        got = phone.receive()
+        assert len(got) == 1 and "D-25" in got[0]

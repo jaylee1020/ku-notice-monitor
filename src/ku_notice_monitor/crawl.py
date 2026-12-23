@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .brief import brief
 from .catchup import CatchupSession, catchup_enabled
-from .revise import STORED_LEN, what_changed
+from .revise import STORED_LEN, what_changed, with_note
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -434,9 +434,12 @@ async def collect(
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"
             versions = db.execute(
-                """select key,title,body,deadline,cut,exists(select 1 from mail where post=posts.id) as told from posts
-                   where key=? or key like ? order by id desc""",
-                (n.key, n.key + "#rev:%"),
+                """select key,title,body,deadline,cut,exists(
+                       select 1 from mail m left join posts newer on newer.id=m.bundled
+                       where m.post=posts.id and not (m.sent is null and coalesce(newer.key,'') like ?1||'#rev:%')
+                   ) as told from posts
+                   where key=?1 or key like ?1||'#rev:%' order by id desc""",
+                (n.key,),
             ).fetchall()
             if len(versions) > MAX_VERSIONS or rev_key in (v["key"] for v in versions):
                 continue
@@ -457,16 +460,21 @@ async def collect(
                 new_cut=n.cut,
             )
             told = sum(bool(v["told"]) for v in versions if "#rev:" in v["key"])
-            if not change or (told >= MAX_REVISIONS and not change.startswith("마감")):
-                # Keep the new text for search, but do not send the same card again.
+            if not change:
                 publish(db, rev, local_facts(rev), True, fingerprint=fp)
+                continue
+            if told >= MAX_REVISIONS and not change.startswith("마감"):
+                # Keep the new text for search, but do not send another card. A card that still waits gets the new text.
+                facts = local_facts(rev)
+                facts = replace(facts, summary=with_note(change, facts.summary))
+                publish(db, rev, facts, fingerprint=fp, only_waiting=True)
                 continue
             if missed:
                 publish(db, rev, local_facts(rev), bundle=True, fingerprint=fp)
                 continue
             rev_facts = await _facts(db, reader, rev)
             rev_verdicts = await judge_notice(db, reader.http, rev, rev_facts)
-            rev_facts = replace(rev_facts, summary=f"✏️ {change}\n{rev_facts.summary}".strip())
+            rev_facts = replace(rev_facts, summary=with_note(change, rev_facts.summary))
             publish(db, rev, rev_facts, fingerprint=fp, verdicts=rev_verdicts)
             continue
         day = _day(n.published)

@@ -308,7 +308,7 @@ for _group in (lambda m: (m.name,), lambda m: (m.next_name,), lambda m: m.aliase
 
 _FILLER_RE = re.compile(
     r"^건국대(?:학교)?|(?:입니[다당]|이?[에예][요여]|이요|인데요?|"
-    r"학생|재학생|다녀요|재학중|재학|전공자|(?<=[과부공])(?:[을를은는이가의에임]|이고))$"
+    r"학생|재학생|다녀요|재학중|재학|전공자|(?<=[과부공])(?:[을를은는이가의에임요]|이고))$"
 )
 _DOTTED = {
     n: re.compile("".join(f"[{_DOTS}/]?" if c in _DOTS else re.escape(c) for c in n))
@@ -329,9 +329,14 @@ def named(word: str) -> Major | None:
 
 
 def college(answer: str, today: date) -> str:
-    """"공대", "사범대학이에요"처럼 단과대만 말했으면 그 이름. 학과 목록을 보여 줄 수 있는 단과대만 본다."""
-    name = _COLLEGE_NAMES.get(re.sub(r"(?:입니다|이?에요|예요|이요|요)$", "", _key(answer)), "")
-    return name if any(name == offered_by for _, offered_by in offered(today)) else ""
+    """"공대생이에요", "사범대학 3학년"처럼 단과대만 말했으면 그 이름. 고를 학과가 여럿인 단과대만 본다."""
+    said = re.sub(r"(?:[1-6]학년)?(?:재학생|학생|재학중|생)?(?:입니다|이?에요|예요|이요|요)?[.!~]*$", "", _key(answer))
+    name = _COLLEGE_NAMES.get(said, "")
+    now = [college for _, college in offered(today)]
+    if name not in now:
+        # 3월부터 "생명대"는 융합생명과학대학이다.
+        name = next((m.next_college for m in MAJORS if name and m.college == name and m.next_college in now), "")
+    return name if now.count(name) > 1 else ""
 
 
 def parse(text: str) -> list[Major]:

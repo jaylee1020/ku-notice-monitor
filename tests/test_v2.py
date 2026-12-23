@@ -659,6 +659,8 @@ def test_stale_pinned_notice_and_revision_cap(db, monkeypatch):
     assert keys == ["234:1214998"]
     assert db.execute("select 1 from posts where key='234:1214999'").fetchone() is not None
     for _ in edits:
+        with db:
+            db.execute("update mail set sent=1 where sent is null")
         asyncio.run(crawl.collect(db, reader, boards[234]))
     # Repeated edits produce at most MAX_REVISIONS resends per notice.
     assert db.execute("select count(*) from mail").fetchone()[0] == 1 + crawl.MAX_REVISIONS

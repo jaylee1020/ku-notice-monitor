@@ -7,6 +7,8 @@ from .brief import clip
 from .deadline import BY_GRADE, find_deadline, tidy
 
 STORED_LEN = 2000  # 이만큼만 저장한다.
+_NOTE = "✏️ "
+_MOVED_RE = re.compile(r"마감이 바뀌었어요: (.+) → (.+)")
 _TRIVIAL_LEN = 15
 _WEIGHTY_RE = re.compile(r"\d|취소|마감|연장|연기|중단|종료|불가|제외|가능|추가|변경|정정|대상|필수|않|없|못")
 
@@ -66,6 +68,35 @@ def _deadlines(title: str, body: str, published: str, other: str, other_cut: boo
         for end in (length, length + 40):
             found.add(find_deadline(title, body[: (places[:end] or [0])[-1] + 1], published))
     return found
+
+
+def with_note(change: str, summary: str) -> str:
+    return f"{_NOTE}{change}\n{summary}".strip()
+
+
+def _split_note(summary: str) -> tuple[str, str]:
+    first, _, rest = summary.partition("\n")
+    return (first.removeprefix(_NOTE), rest) if first.startswith(_NOTE) else ("", summary)
+
+
+def since_last_seen(summary: str, unsent: list[tuple[str, str]]) -> str:
+    """학생이 마지막으로 본 글부터 바뀐 점을 모두 적는다. unsent는 고친 글로 갈음해 보내지 않은 앞의 글이다."""
+    if not unsent:
+        return summary
+    note, rest = _split_note(summary)
+    if any("#rev:" not in key for key, _ in unsent):
+        return rest  # 처음 올라온 글도 받지 못했다. 바뀐 점을 알릴 까닭이 없다.
+    moved: list[str] = []
+    others: list[str] = []
+    for each in (*(_split_note(old)[0] for _, old in unsent), note):
+        found = _MOVED_RE.fullmatch(each)
+        if found:
+            moved = [moved[0] if moved else found[1], found[2]]
+        elif each:
+            others.append(each)
+    if moved and moved[0] != moved[1]:
+        others.insert(0, f"마감이 바뀌었어요: {moved[0]} → {moved[1]}")
+    return "\n".join([*(_NOTE + each for each in dict.fromkeys(others)), rest]).strip()
 
 
 def what_changed(
