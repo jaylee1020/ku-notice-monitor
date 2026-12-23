@@ -35,6 +35,16 @@ def test_deadlines_and_department_names():
     assert good == total, errors
 
 
+def test_reposts_cards_and_search():
+    good, total, errors = evaluate.score_reposts()
+    assert good / total >= 0.95, errors
+    # 두 번 보내는 것보다 하나를 빠뜨리는 게 더 나쁘다.
+    assert not [e for e in errors if "빠뜨" in e]
+    for score in (evaluate.score_cards, evaluate.score_search):
+        good, total, errors = score()
+        assert good / total >= 0.95, errors
+
+
 @pytest.mark.parametrize(
     "interest,title",
     [

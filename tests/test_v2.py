@@ -9,7 +9,7 @@ import pytest
 from ku_notice_monitor import crawl
 from ku_notice_monitor.__main__ import Failure, Telegram, drain, poll
 from ku_notice_monitor.dialog import handle
-from ku_notice_monitor.select import Facts, Notice, analyze, match, publish
+from ku_notice_monitor.select import Facts, Notice, analyze, local_facts, match, publish
 from ku_notice_monitor.store import connect, migrate
 
 fixtures = Path("tests/fixtures/boards")
@@ -368,7 +368,7 @@ def test_ai(db, monkeypatch):
     assert http.post.call_count == 1
     monkeypatch.setenv("GEMINI_DAILY_LIMIT", "5")
     http.post.return_value = response(429)
-    assert asyncio.run(analyze(db, http, Notice("1:3", "제목", "", "", ""))).summary == "제목"
+    assert asyncio.run(analyze(db, http, Notice("1:3", "제목", "", "", ""))).summary == ""
 
 
 def test_reader():
@@ -846,7 +846,7 @@ def test_api_timeouts_are_bounded(db, monkeypatch):
     http = MagicMock()
     http.post.side_effect = TimeoutError
     for item in (notice, notice, Notice("234:2", "제목", "", "", "")):
-        assert asyncio.run(analyze(db, http, item)).summary == (item.body or item.title)
+        assert asyncio.run(analyze(db, http, item)) == local_facts(item)
     assert http.post.call_count == 1
 
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy")

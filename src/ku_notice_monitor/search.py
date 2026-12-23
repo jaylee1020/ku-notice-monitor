@@ -2,10 +2,12 @@ import math
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-from .messages import reply
+from .brief import clip
+from .messages import reply, time_left
 from .select import Facts, Notice, match
+from .store import KST
 
 PAGE_SIZE = 5
 MAX_RESULTS = 50
@@ -251,8 +253,14 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
         "|| ' ' || coalesce(board,'') || ' ' || coalesce(topic,''))"
     )
     for kw in q.keywords:
-        clauses.append(f"{text_expr} LIKE ? ESCAPE '\\'")
-        params.append(f"%{_escape_like(kw.lower())}%")
+        like = f"%{_escape_like(kw.lower())}%"
+        clause = f"{text_expr} LIKE ? ESCAPE '\\'"
+        params.append(like)
+        if len(kw) >= 3 and " " not in kw:
+            # "국가근로" also finds "국가 근로".
+            clause = f"({clause} OR replace({text_expr}, ' ', '') LIKE ? ESCAPE '\\')"
+            params.append(like)
+        clauses.append(clause)
     if q.boards:
         placeholders = ",".join("?" for _ in q.boards)
         clauses.append(f"board IN ({placeholders})")
@@ -269,10 +277,15 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
     shown = min(total, MAX_RESULTS)
     pages = max(1, math.ceil(shown / PAGE_SIZE)) if shown else 1
     clamped = max(0, min(page, pages - 1))
+    # A notice about the words comes before one that only mentions them.
+    phrase = f"%{_escape_like(''.join(q.keywords).lower().replace(' ', ''))}%"
+    in_title = " AND ".join(["replace(lower(title), ' ', '') LIKE ? ESCAPE '\\'"] * len(q.keywords)) or "1"
+    words = [f"%{_escape_like(kw.lower().replace(' ', ''))}%" for kw in q.keywords]
     rows = db.execute(
-        f"SELECT id, title, board, published, url, summary, deadline FROM posts "
-        f"WHERE {where} ORDER BY published DESC, id DESC LIMIT ? OFFSET ?",
-        [*params, PAGE_SIZE, clamped * PAGE_SIZE],
+        f"SELECT id, title, board, published, url, summary, deadline FROM posts WHERE {where} "
+        "ORDER BY CASE WHEN replace(lower(title), ' ', '') LIKE ? ESCAPE '\\' THEN 0 "
+        f"WHEN {in_title} THEN 1 ELSE 2 END, published DESC, id DESC LIMIT ? OFFSET ?",
+        [*params, phrase, *words, PAGE_SIZE, clamped * PAGE_SIZE],
     ).fetchall()
     return rows, total, clamped
 
@@ -312,6 +325,7 @@ def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: in
         parts.append(f"게시판:{q.board_label}")
     parts.append(q.period_label)
     header = f"🔎 검색 · {' · '.join(parts)}"
+    today = datetime.now(KST).date()
 
     if not rows:
         lines = [header, "", "조건에 맞는 저장된 공지가 없어요."]
@@ -339,8 +353,8 @@ def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: in
         board = str(row["board"] or "")
         pub = str(row["published"] or "") or "날짜 미상"
         deadline = str(row["deadline"] or "").strip()
-        meta = f"{board} · {pub}" + (f" · 마감 {deadline[:40]}" if deadline else "")
-        summary = " ".join(str(row["summary"] or "").split())[:110]
+        meta = f"{board} · {pub}" + (f" · 마감 {deadline[:40]}{time_left(deadline, pub, today)}" if deadline else "")
+        summary = clip(" / ".join(str(row["summary"] or "").splitlines()), 110)
         url = str(row["url"] or "")
         entry_lines = [f"{idx}. {title}", meta]
         if summary and summary != title:
@@ -407,7 +421,10 @@ def personal_recent(db: sqlite3.Connection, profile: dict, boards: list[dict], t
         if not reason:
             continue
         number = len(links) + 1
-        lines.extend(["", f"{number}. {notice.title[:120]}", f"{notice.board} · {notice.published}", reason])
+        meta = f"{notice.board} · {notice.published}"
+        if facts.deadline:
+            meta += f" · 마감 {facts.deadline[:40]}{time_left(facts.deadline, notice.published, today)}"
+        lines.extend(["", f"{number}. {notice.title[:120]}", meta, reason])
         links.append((f"{number}번 원문 ↗", url))
         if number == 3:
             break

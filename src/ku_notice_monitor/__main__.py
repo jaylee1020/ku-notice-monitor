@@ -7,17 +7,18 @@ import signal
 import sqlite3
 import ssl
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import certifi
 
+from .brief import clip
 from .catchup import CatchupSession, catchup_enabled, is_cursor_stale, touch_crawl_cursor
 from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
-from .messages import BOT_ABOUT, BOT_DESCRIPTION, card
+from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, write_heartbeat
 from .store import connect
 
@@ -149,7 +150,8 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
 MAX_DIGEST_LEN = 4000
 
 
-def format_digest(mode: str, items: list[sqlite3.Row]) -> tuple[dict, list[sqlite3.Row]]:
+def format_digest(mode: str, items: list[sqlite3.Row], today: date | None = None) -> tuple[dict, list[sqlite3.Row]]:
+    today = today or datetime.now(ZoneInfo("Asia/Seoul")).date()
     prefix = "📬 이번 주 건대 맞춤 공지" if mode == "weekly" else "📬 오늘의 건대 맞춤 공지"
     reserve_header = len(f"{prefix} ({len(items)}건 · 이어서)") + 2
     selected: list[sqlite3.Row] = []
@@ -160,8 +162,8 @@ def format_digest(mode: str, items: list[sqlite3.Row]) -> tuple[dict, list[sqlit
         board = str(row["board"] or "")
         pub = str(row["published"] or "") or "날짜 미상"
         dl = str(row["deadline"] or "").strip()
-        meta = f"{board} · {pub}" + (f" · 마감 {dl[:40]}" if dl else "")
-        summary = " ".join(str(row["summary"] or "").split())[:140]
+        meta = f"{board} · {pub}" + (f" · 마감 {dl[:40]}{time_left(dl, pub, today)}" if dl else "")
+        summary = clip(" / ".join(str(row["summary"] or "").splitlines()), 140)
         reason = str(row["reason"] or "").strip()[:100]
         url = str(row["url"] or "")
         lines = [f"{len(selected) + 1}. {title}", meta]
@@ -185,7 +187,8 @@ def format_digest(mode: str, items: list[sqlite3.Row]) -> tuple[dict, list[sqlit
 
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
-    hour = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul")).hour
+    local = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul"))
+    hour = local.hour
     row = db.execute(
         """select m.chat,m.post,m.reason,m.attempts,m.payload,u.mode,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
@@ -212,7 +215,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
  order by m.rowid""",
             (chat, now),
         ).fetchall()
-        digest_body, batch = format_digest(mode, items)
+        digest_body, batch = format_digest(mode, items, local.date())
         failure: Failure | None = None
         try:
             await api.call("sendMessage", chat_id=chat, **digest_body)
@@ -253,7 +256,8 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             if "message_id" in body:
                 body = None
     else:
-        body = card(*(row[k] for k in ("post", "title", "board", "published", "url", "summary", "deadline", "reason")))
+        fields = ("post", "title", "board", "published", "url", "summary", "deadline", "reason")
+        body = card(**{k: row[k] for k in fields}, today=local.date())
     if not isinstance(body, dict) or not body.get("text"):
         with db:
             db.execute("update mail set attempts=8 where chat=? and post=?", (chat, row["post"]))

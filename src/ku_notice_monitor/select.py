@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from itertools import batched
@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from . import majors
-from .deadline import find_deadline
+from .brief import brief
+from .deadline import BY_GRADE, find_deadline
 from .store import KST, next_digest_due
 
 _FAMILIES: tuple[tuple[str, ...], ...] = (
@@ -295,8 +296,11 @@ _FOR_LOCALS_RE = re.compile(
 )
 _TEACHING_RE = re.compile(r"교직|교원\s*자격|교육\s*실습")
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
-_REPOST_WINDOW_DAYS = 14
+_REPOST_WINDOW_DAYS = 30
 _REPOST_MIN_BODY = 40
+_REPOST_MIN_TITLE = 8
+_REPOST_OVERLAP = 0.6
+_REPOST_MARK_RE = re.compile(r"\d+차|\d{1,2}[./월]\d{1,2}(?!\d)")
 
 
 @dataclass
@@ -503,7 +507,7 @@ def _grounded(value: str, text: str) -> bool:
 
 
 def local_facts(n: Notice) -> Facts:
-    return Facts(n.body[:180] or n.title, find_deadline(n.title, n.body, n.published))
+    return Facts(brief(n.title, n.body), find_deadline(n.title, n.body, n.published))
 
 
 def has_subscribers(db: sqlite3.Connection) -> bool:
@@ -1252,35 +1256,66 @@ async def judge_notice(
     }
 
 
-def _repost_recipients(db: sqlite3.Connection, n: Notice) -> set[int]:
-    """Chats that already have the same text from another board, or from a re-upload.
+@lru_cache(maxsize=4096)
+def _title_key(title: str) -> str:
+    """같은 공지인지 견줄 제목. 말머리, 날짜 설명, "안내"를 빼고 차수와 "추가"는 남긴다."""
+    text = re.sub(r"\[[^\]]*\]", "", title)
+    # "(추가)", "(2차)"는 다른 공지라는 뜻이고, "(12. 21. 수정)", "(학사)"는 아니다.
+    text = re.sub(r"\((?!\s*(?:추가|최종|연장|재공고|\d+\s*[차기])\s*\))[^()]*\)", "", text)
+    text = re.sub(r"([동하]계)(?=절학기)", r"\1계", text)
+    text = re.sub(r"[:：]\s*[고저전]학년\s*대상\s*$", "", text)
+    return re.sub(r"안내|공고|공지|시행|[\W_]+", "", text).casefold()
 
-    Departments copy university notices. Require an equal title and an equal body, so that
-    two departments' own "수강신청 안내" stay separate notices.
+
+def _same_text(a: str, b: str) -> bool:
+    """짧은 글의 대부분이 긴 글에 들어 있고 차수와 날짜가 어긋나지 않으면 옮겨 적은 글이다."""
+    short, long = sorted((a, b), key=len)
+    step = {short[i : i + 6] for i in range(0, max(1, min(len(short), 1500) - 5), 3)}
+    kept = sum(piece in long for piece in step) / max(1, len(step))
+    # 같은 양식을 다시 쓰는 "11월 상담 안내"와 "12월 상담 안내"는 날짜가 다르다. 끝은 숫자가 잘렸을 수 있다.
+    marks = _REPOST_MARK_RE.findall(short[:-8] if len(short) < len(long) else short)
+    return kept >= _REPOST_OVERLAP and set(marks) <= set(_REPOST_MARK_RE.findall(long))
+
+
+def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") -> set[int]:
+    """Chats that already have this notice from another board, or from a re-upload.
+
+    Departments copy university notices under a slightly different title, often as one image.
+    Sending a duplicate is better than losing a notice, so every doubt means "send":
+    the title must match apart from its decoration, and the text or, when one of the two
+    has no text, a specific title on another board must confirm it.
     """
-    body = "".join(n.body[:2000].split())
-    if len(body) < _REPOST_MIN_BODY:
-        return set()
     try:
         day = date.fromisoformat(n.published[:10])
     except ValueError:
         return set()
+    title = _title_key(n.title)
+    if not title:
+        return set()
+    base = n.key.partition("#rev:")[0]
+    body = "".join(n.body[:2000].split())
     chats: set[int] = set()
-    for row in db.execute("select id,published,body from posts where title=? and key!=?", (n.title, n.key)).fetchall():
-        other = "".join(str(row["body"] or "").split())
-        try:
-            gap = abs((day - date.fromisoformat(str(row["published"] or "")[:10])).days)
-        except ValueError:
+    window = timedelta(days=_REPOST_WINDOW_DAYS)
+    for row in db.execute(
+        "select id,key,title,deadline from posts where published between ? and ? and title!=''",
+        ((day - window).isoformat(), (day + window).isoformat()),
+    ).fetchall():
+        key = str(row["key"])
+        if key.partition("#rev:")[0] == base or not key[:1].isdigit() or _title_key(row["title"]) != title:
             continue
-        if len(other) < _REPOST_MIN_BODY or gap > _REPOST_WINDOW_DAYS:
+        stored = db.execute("select body from posts where id=?", (row["id"],)).fetchone()["body"]
+        other = "".join(str(stored or "").split())
+        if min(len(body), len(other)) >= _REPOST_MIN_BODY:
+            same = _same_text(body, other)
+        else:
+            same = len(title) >= _REPOST_MIN_TITLE and key.partition(":")[0] != base.partition(":")[0]
+        dates = {d for d in (deadline, row["deadline"]) if d and d != BY_GRADE}
+        if not same or len(dates) > 1:
             continue
-        if body.startswith(other) or other.startswith(body):
-            chats.update(
-                int(m["chat"])
-                for m in db.execute(
-                    "select chat from mail where post=? and (sent is not null or attempts<8)", (row["id"],)
-                )
-            )
+        chats.update(
+            int(m["chat"])
+            for m in db.execute("select chat from mail where post=? and (sent is not null or attempts<8)", (row["id"],))
+        )
     return chats
 
 
@@ -1322,7 +1357,7 @@ def publish(
         ).fetchall()
         rows: list[tuple[int, int, str, float]] = []
         post_id = int(post.lastrowid or 0)
-        already = _repost_recipients(db, n)
+        already = _repost_recipients(db, n, f.deadline)
         for row in users:
             chat = int(row["chat"])
             if chat in already:
