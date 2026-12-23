@@ -19,7 +19,7 @@ from . import interests, majors
 from .brief import brief, quoted
 from .deadline import conflict, find_deadline, tidy
 from .grade import possible
-from .revise import STORED_LEN, what_changed
+from .revise import STORED_LEN, change_since, what_changed
 from .store import KST, delivery_due
 
 _FAMILIES: tuple[tuple[str, ...], ...] = (
@@ -1334,8 +1334,81 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
         chats.update(
             int(m["chat"])
             for m in db.execute("select chat from mail where post=? and (sent is not null or attempts<8)", (row["id"],))
+            # 고쳐진 뒤로 받을 글이 없어진 사람은 받은 것이 아니다.
+            if not skipped(db, m["chat"], key) or _alive(db, m["chat"], key)
         )
     return chats
+
+
+def _waiting(db: sqlite3.Connection, n: Notice, f: Facts) -> dict[int, list[sqlite3.Row]]:
+    """고친 글이면, 같은 글의 앞 버전을 아직 받지 못하고 기다리는 사람과 그 발송 줄."""
+    base, edited, _ = n.key.partition("#rev:")
+    chats: dict[int, list[sqlite3.Row]] = {}
+    if not edited:
+        return chats
+    for row in db.execute(
+        """select m.chat,m.post,m.reason,m.due,m.attempts,p.title,p.body,p.published,p.deadline
+           from mail m join posts p on p.id=m.post
+           where (p.key=?1 or (p.key>=?1||'#rev:' and p.key<?1||'#rev;')) and p.key!=?2
+           and m.sent is null and m.payload is null and coalesce(m.bundled,0)=0 and m.attempts<8 order by p.id""",
+        (base, n.key),
+    ):
+        if row["deadline"] and not f.deadline:
+            # 마감을 지운 것인지, 이번에 읽지 못한 것인지 모르면 마감이 적힌 앞의 글도 그대로 보낸다.
+            if n.cut or not find_deadline(row["title"], row["body"] or "", row["published"] or ""):
+                continue
+        chats.setdefault(int(row["chat"]), []).append(row)
+    return chats
+
+
+_SAME_NOTICE = "(p.key=?2 or (p.key>=?2||'#rev:' and p.key<?2||'#rev;'))"
+VERSION = "p.id,p.title,p.body,p.published,p.deadline,p.cut,p.fingerprint"
+
+
+def skipped(db: sqlite3.Connection, chat: int, key: str) -> bool:
+    """이 사람에게 보내지 않고 고친 글로 갈음한 버전이 있다."""
+    return bool(
+        db.execute(
+            f"""select 1 from mail m join posts p on p.id=m.post join posts s on s.id=m.bundled
+                where m.chat=?1 and m.sent is null and {_SAME_NOTICE} and s.key like ?2||'#rev:%' limit 1""",
+            (chat, key.partition("#rev:")[0]),
+        ).fetchone()
+    )
+
+
+def previous_version(db: sqlite3.Connection, key: str, post: int) -> int:
+    """고친 글이면 바로 앞 버전의 id, 처음 올라온 글이면 0."""
+    if "#rev:" not in key:
+        return 0
+    query = f"select coalesce(max(p.id),0) from posts p where p.id<?1 and {_SAME_NOTICE}"
+    return int(db.execute(query, (post, key.partition("#rev:")[0])).fetchone()[0])
+
+
+def _alive(db: sqlite3.Connection, chat: int, key: str) -> bool:
+    """이 사람이 같은 글의 어느 버전이든 받았거나 기다린다."""
+    return bool(
+        db.execute(
+            f"""select 1 from mail m join posts p on p.id=m.post where m.chat=?1 and {_SAME_NOTICE}
+                and (m.sent is not null or (coalesce(m.bundled,0)=0 and m.attempts<8)) limit 1""",
+            (chat, key.partition("#rev:")[0]),
+        ).fetchone()
+    )
+
+
+def last_seen(db: sqlite3.Connection, chat: int, key: str) -> sqlite3.Row | None:
+    """이 사람이 마지막으로 받은 같은 글의 버전. 재가동 요약에 묶여 간 것도 받은 것이다."""
+    row: sqlite3.Row | None = db.execute(
+        f"""select {VERSION} from mail m join posts p on p.id=m.post left join posts s on s.id=m.bundled
+           where m.chat=?1 and {_SAME_NOTICE}
+           and (m.sent is not null or (s.id is not null and s.key not like ?2||'#rev:%'))
+           order by p.id desc limit 1""",
+        (chat, key.partition("#rev:")[0]),
+    ).fetchone()
+    return row
+
+
+def _allowed(p: dict, n: Notice, f: Facts) -> bool:
+    return any(_check_eligibility(each, n, f)[0] for each in possible(p, n.published))
 
 
 def publish(
@@ -1346,7 +1419,9 @@ def publish(
     fingerprint: str = "",
     verdicts: dict[int, tuple[bool, str]] | None = None,
     bundle: bool = False,
+    only_waiting: bool = False,
 ) -> int:
+    """only_waiting이면 이 글의 앞 버전을 아직 기다리는 사람에게만 보낸다."""
     now = time.time()
     with db:
         post = db.execute(
@@ -1370,18 +1445,23 @@ def publish(
         )
         if not post.rowcount or baseline:
             return 0
+        waiting = _waiting(db, n, f)
         users = db.execute(
-            """select chat,profile,mode,digest_hour,digest_day,start,end from people
-    where state='active' and profile is not null
+            """select chat,state,profile,mode,digest_hour,digest_day,start,end from people
+    where profile is not null
     and not exists(select 1 from receipts r where r.chat=people.chat and key=?)""",
             (n.key,),
         ).fetchall()
         rows: list[tuple[int, int, str, float]] = []
         post_id = int(post.lastrowid or 0)
+        edited = previous_version(db, n.key, post_id)
+        changes: dict[int, str] = {}
+        stored = db.execute(f"select {VERSION} from posts p where id=?", (post_id,)).fetchone()
         already = _repost_recipients(db, n, f.deadline)
         for row in users:
             chat = int(row["chat"])
-            if chat in already:
+            earlier = waiting.get(chat, [])
+            if chat in already or (not earlier and (only_waiting or row["state"] != "active")):
                 continue
             p = _load_profile(row["profile"])
             if verdicts is not None and chat in verdicts:
@@ -1389,9 +1469,32 @@ def publish(
                 reason = (ai_reason or match(p, n, f) or "프로필과 관련된 공지예요.") if send else ""
             else:
                 reason = match(p, n, f)
+            seen = last_seen(db, chat, n.key) if edited else None
+            if not reason and earlier and (seen or chat not in (verdicts or {})) and _allowed(p, n, f):
+                # 보내기로 한 까닭이 고친 글에서는 보이지 않는다. 받지 못할 사람이라고 적지 않았으면 고친 글을 보낸다.
+                reason = str(earlier[-1]["reason"] or "")
             if not reason:
                 continue
-            rows.append((chat, post_id, reason, delivery_due(now, row, f.deadline or "", n.published)))
+            if seen and seen["id"] != edited:
+                # 사이의 글을 건너뛴 사람이다. 이미 받은 글로 되돌아왔으면 알릴 것이 없다.
+                if seen["id"] not in changes:
+                    changes[seen["id"]] = change_since(seen, stored)
+                if not changes[seen["id"]]:
+                    continue
+            due = delivery_due(now, row, f.deadline or "", n.published)
+            retry = max((abs(m["due"]) for m in earlier if m["attempts"]), default=0.0)
+            if due > 0:
+                # 이미 보낼 차례가 된 공지를 고쳤다고 다음 요약까지 미루지 않는다.
+                due = min([due, *(m["due"] for m in earlier if m["due"] > 0)])
+            elif retry > now:
+                due = -retry if due < 0 else retry
+            rows.append((chat, post_id, reason, due))
+        # 아직 보내지 않은 앞의 글은 고친 글로 갈음한다. 요약 한 통에 예전 마감과 새 마감이 함께 나오지 않는다.
+        reached = {int(row["chat"]) for row in users}
+        db.executemany(
+            "update mail set bundled=?1 where chat=?2 and sent is null and (post=?3 or bundled=?3)",
+            [(post_id, chat, m["post"]) for chat, mails in waiting.items() if chat in reached for m in mails],
+        )
         if bundle:
             return db.executemany(
                 "insert into mail(chat,post,reason,due,bundled) values(?,?,?,?,0)", rows

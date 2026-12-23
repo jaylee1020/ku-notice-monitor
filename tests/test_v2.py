@@ -548,10 +548,12 @@ def test_edited_notice_resend(db, monkeypatch):
     asyncio.run(crawl.collect(db, reader, boards[234]))
     titles = [r[0] for r in db.execute("select p.title from mail m join posts p on p.id=m.post order by m.rowid")]
     assert len(titles) == 2 and titles[1].startswith("[수정] ")
-    # Same edit and a rollback to the original must not duplicate either version.
-    asyncio.run(crawl.collect(db, reader, boards[234]))
+    # The same edit is not queued again. A rollback leaves one waiting card, with the restored text.
     asyncio.run(crawl.collect(db, reader, boards[234]))
     assert db.execute("select count(*) from mail").fetchone()[0] == 2
+    asyncio.run(crawl.collect(db, reader, boards[234]))
+    waiting = db.execute("select p.title from mail m join posts p on p.id=m.post where m.bundled is null").fetchall()
+    assert [row[0] for row in waiting] == ["[수정] " + titles[0]]
 
 
 def test_gemini_caps_and_malformed_env_and_json(db, monkeypatch):
@@ -659,6 +661,8 @@ def test_stale_pinned_notice_and_revision_cap(db, monkeypatch):
     assert keys == ["234:1214998"]
     assert db.execute("select 1 from posts where key='234:1214999'").fetchone() is not None
     for _ in edits:
+        with db:
+            db.execute("update mail set sent=1 where sent is null")
         asyncio.run(crawl.collect(db, reader, boards[234]))
     # Repeated edits produce at most MAX_REVISIONS resends per notice.
     assert db.execute("select count(*) from mail").fetchone()[0] == 1 + crawl.MAX_REVISIONS

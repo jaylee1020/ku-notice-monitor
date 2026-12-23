@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .brief import brief
 from .catchup import CatchupSession, catchup_enabled
-from .revise import STORED_LEN, what_changed
+from .revise import EDITED, STORED_LEN, change_since, what_changed, with_note
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -426,30 +426,42 @@ async def collect(
                         ),
                     )
                 continue
-            if stored_fp == fp:
-                continue
             # Keep the original fingerprint immutable. Revision posts record
             # subsequent versions only after publish commits the queued mail.
-            if not cache:
+            latest = db.execute(
+                """select fingerprint from posts where key=?1 or (key>=?1||'#rev:' and key<?1||'#rev;')
+                   order by id desc limit 1""",
+                (n.key,),
+            ).fetchone()
+            if not cache or latest["fingerprint"] == fp:
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"
             versions = db.execute(
-                """select key,title,body,deadline,cut,exists(select 1 from mail where post=posts.id) as told from posts
-                   where key=? or key like ? order by id desc""",
-                (n.key, n.key + "#rev:%"),
+                """select key,title,body,published,deadline,cut,fingerprint,exists(
+                       select 1 from mail m left join posts newer on newer.id=m.bundled
+                       where m.post=posts.id and not (m.sent is null and coalesce(newer.key,'') like ?1||'#rev:%')
+                   ) as told from posts
+                   where key=?1 or (key>=?1||'#rev:' and key<?1||'#rev;') order by id desc""",
+                (n.key,),
             ).fetchall()
-            if len(versions) > MAX_VERSIONS or rev_key in (v["key"] for v in versions):
+            before = [v for v in versions if v["fingerprint"] == fp or v["key"].startswith(rev_key)]
+            if len(versions) > MAX_VERSIONS or versions[0] in before:
                 continue
+            if before:
+                # The school put an earlier text back. A page that switches between two trivial variants is not news.
+                if not change_since(versions[0], before[0], unsure=""):
+                    continue
+                rev_key += f"-{len(before) + 1}"
             missed = catchup is not None and not catchup.is_recent(n)
             if not missed:
                 await _enrich_body(reader, n)
-            rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
+            rev_title = n.title if n.title.startswith("[수정]") else EDITED + n.title
             rev = replace(n, key=rev_key, title=rev_title)
             old = versions[0]
             change = what_changed(
-                old["title"].removeprefix("[수정] "),
+                old["title"].removeprefix(EDITED),
                 old["body"] or "",
-                n.title,
+                n.title.removeprefix(EDITED) if old["title"].startswith(EDITED) else n.title,
                 n.body,
                 n.published,
                 known=old["deadline"] or "",
@@ -457,16 +469,21 @@ async def collect(
                 new_cut=n.cut,
             )
             told = sum(bool(v["told"]) for v in versions if "#rev:" in v["key"])
-            if not change or (told >= MAX_REVISIONS and not change.startswith("마감")):
-                # Keep the new text for search, but do not send the same card again.
+            if not change:
                 publish(db, rev, local_facts(rev), True, fingerprint=fp)
+                continue
+            if told >= MAX_REVISIONS and not change.startswith("마감"):
+                # Keep the new text for search, but do not send another card. A card that still waits gets the new text.
+                facts = local_facts(rev)
+                facts = replace(facts, summary=with_note(change, facts.summary))
+                publish(db, rev, facts, bundle=missed, fingerprint=fp, only_waiting=True)
                 continue
             if missed:
                 publish(db, rev, local_facts(rev), bundle=True, fingerprint=fp)
                 continue
             rev_facts = await _facts(db, reader, rev)
             rev_verdicts = await judge_notice(db, reader.http, rev, rev_facts)
-            rev_facts = replace(rev_facts, summary=f"✏️ {change}\n{rev_facts.summary}".strip())
+            rev_facts = replace(rev_facts, summary=with_note(change, rev_facts.summary))
             publish(db, rev, rev_facts, fingerprint=fp, verdicts=rev_verdicts)
             continue
         day = _day(n.published)

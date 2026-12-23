@@ -1,12 +1,16 @@
 """수정된 공지에서 무엇이 바뀌었는지 한 줄로 적는다. 다시 알릴 만큼 바뀌지 않았으면 빈 글자."""
 
 import re
+import sqlite3
 from difflib import SequenceMatcher
 
 from .brief import clip
 from .deadline import BY_GRADE, find_deadline, tidy
 
 STORED_LEN = 2000  # 이만큼만 저장한다.
+_NOTE = "✏️ "
+EDITED = "[수정] "
+_UNREAD = "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
 _TRIVIAL_LEN = 15
 _WEIGHTY_RE = re.compile(r"\d|취소|마감|연장|연기|중단|종료|불가|제외|가능|추가|변경|정정|대상|필수|않|없|못")
 
@@ -29,7 +33,7 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     after, new_places = _squeeze(new)
     if not before or not after:
         # 한쪽을 못 읽었으면 견줄 수 없다. 놓치는 것보다 한 번 더 알리는 게 낫다.
-        return "" if before == after else "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
+        return "" if before == after else _UNREAD
     # 잘린 글의 뒤쪽은 견주지 않는다. 다 읽은 글이면 끝에 덧붙이거나 뺀 말도 바뀐 점이다.
     if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
@@ -68,6 +72,14 @@ def _deadlines(title: str, body: str, published: str, other: str, other_cut: boo
     return found
 
 
+def with_note(change: str, summary: str) -> str:
+    return f"{_NOTE}{change}\n{summary}".strip()
+
+
+def without_note(summary: str) -> str:
+    return summary.partition("\n")[2] if summary.startswith(_NOTE) else summary
+
+
 def what_changed(
     old_title: str,
     old_body: str,
@@ -77,13 +89,14 @@ def what_changed(
     known: str = "",
     old_cut: bool | None = None,
     new_cut: bool | None = None,
+    known_now: str = "",
 ) -> str:
-    """known은 이전 글을 본문 전체로 읽었을 때 저장한 마감, cut은 본문이 앞부분만 있는지다."""
+    """known과 known_now는 이전 글과 새 글을 본문 전체로 읽었을 때 저장한 마감, cut은 본문이 앞부분만 있는지다."""
     old_cut = len(old_body) >= STORED_LEN or _is_cut(old_body, new_body, old_cut)
     new_cut = _is_cut(new_body, old_body, new_cut)
     known = tidy(known, published)
     before = known or find_deadline(old_title, old_body, published)
-    after = find_deadline(new_title, new_body, published)
+    after = find_deadline(new_title, new_body, published) or tidy(known_now, published)
     # 저장한 글은 잘려 있어서, 그 뒤에 적힌 마감이 새로 생긴 것처럼 보일 수 있다.
     seen = {known} | _deadlines(old_title, old_body, published, new_body, new_cut)
     still = _deadlines(new_title, new_body, published, old_body, old_cut)
@@ -92,3 +105,23 @@ def what_changed(
     if "".join(old_title.split()) != "".join(new_title.split()):
         return f"제목이 바뀌었어요. 이전 제목: {clip(old_title, 80)}"
     return _body_change(old_body, new_body, old_cut, new_cut)
+
+
+def change_since(seen: sqlite3.Row, now: sqlite3.Row, unsure: str = _UNREAD) -> str:
+    """저장한 두 글을 견준다. 학생이 마지막으로 본 글로 되돌아왔으면 빈 글자."""
+    if seen["fingerprint"] and seen["fingerprint"] == now["fingerprint"]:
+        return ""
+    cut = [True if len(row["body"] or "") >= STORED_LEN else row["cut"] for row in (seen, now)]
+    change = what_changed(
+        seen["title"].removeprefix(EDITED),
+        seen["body"] or "",
+        now["title"].removeprefix(EDITED),
+        now["body"] or "",
+        now["published"] or "",
+        known=seen["deadline"] or "",
+        old_cut=cut[0],
+        new_cut=cut[1],
+        known_now=now["deadline"] or "",
+    )
+    # 끝까지 저장하지 못한 글은 뒤쪽이 바뀌었을 수 있다.
+    return change or (unsure if any(cut) else "")

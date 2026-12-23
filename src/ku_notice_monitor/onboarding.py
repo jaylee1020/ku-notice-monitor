@@ -46,19 +46,23 @@ def _drop_college_words(raw: str) -> str:
     named = {c for w in words if not _COLLEGE_WORD_RE.search(w) for m in majors.parse(w) for c in m.colleges}
 
     def repeated(word: str) -> bool:
-        return bool(_COLLEGE_WORD_RE.search(word)) and any(named & set(m.colleges) for m in majors.parse(word))
+        said = {majors.college_named(word), *(c for m in majors.parse(word) for c in m.colleges)}
+        return bool(_COLLEGE_WORD_RE.search(word)) and bool(named & said)
 
     return "".join(w for w in words if not repeated(w))
+
+
+def _pieces(raw: str) -> list[str]:
+    """"컴공, 경영", "컴공+경영", "컴공(복전 경영)"을 학과마다 나눈다. 학과가 없는 괄호는 덧붙인 설명이라 버린다."""
+    raw = re.sub(r"[(\[（]([^()\[\]（）]*)[)\]）]", lambda m: f",{m[1]}," if _names_major(m[1]) else " ", raw)
+    return [t.strip() for t in re.split(r"[,，/+&]", re.sub(r"[()\[\]（）]", " ", raw)) if t.strip()]
 
 
 def _normalize_major(raw: str) -> tuple[str, str]:
     names: list[str] = []
     college = ""
     renamed = datetime.now(KST).date() >= majors.RENAME_DAY
-    raw = _drop_college_words(raw)
-    for token in (t.strip() for t in re.split(r"[,，/]", raw)):
-        if not token:
-            continue
+    for token in _pieces(_drop_college_words(", ".join(_pieces(raw)))):
         found = majors.parse(token)
         # "첨단융합공학부 재료공학과"는 재료공학과다.
         found = [m for m in found if not any(m.name in other.terms for other in found if other is not m)]
@@ -74,7 +78,12 @@ def _normalize_major(raw: str) -> tuple[str, str]:
 # 대답 전체가 지금 상태를 말할 때만 읽는다. "휴학 안 해요", "내년에 3학년"처럼 다른 말이 섞이면 다시 묻는다.
 _NOW = r"(?:저는|저|지금은?|현재는?|이제|올해)?"
 _IS = r"(?:이에요|이예요|예요|에요|입니다|이요|요|임|어요|습니다|있어요|있습니다|있음|음)?"
-_YEAR_RE = re.compile(rf"{_NOW}([1-6])(?:학년)?(?:재학중)?{_IS}")
+_YEAR_RE = re.compile(rf"{_NOW}([1-6])(?:학년)?(?:재학중|(?:으로|에)?편입(?:생|했)?)?{_IS}")
+_NO_YEAR_RE = re.compile(
+    rf"{_NOW}(?:(?:일반|특수|전문|교육|행정|산업|부동산|(?:경영|법학|의학)(?:전문)?)?대학원(?:생)?|"
+    rf"(?:대학원)?(?:석사|박사|석박사?통합|석박사?)(?:과정)?(?:생|수료(?:생|했)?)?|졸업(?:생|했)?)"
+    rf"(?:\d(?:학기|년차)(?:생)?)?(?:재학)?(?:중)?{_IS}"
+)
 _NEWCOMER_RE = re.compile(rf"{_NOW}(?:신입생|새내기){_IS}")
 _STATUSES = {
     status: re.compile(rf"{_NOW}(?:{said}){_IS}")
@@ -89,12 +98,34 @@ _STATUSES = {
 }
 
 
-def _said_year(text: str) -> str:
-    said = re.sub(r"[\s.!~]", "", text)
-    if _NEWCOMER_RE.fullmatch(said):
+def _majors_in(answer: str) -> set[majors.Major]:
+    return set(majors.parse(" ".join(_pieces(answer))))
+
+
+def _said_year(text: str, major: str = "") -> str:
+    """major는 앞에서 고른 학과. "컴공 3학년이에요"처럼 그 학과를 함께 말해도 학년을 읽는다."""
+    known = _majors_in(major)
+    colleges = {c for m in known for c in m.colleges}
+    rest = [
+        w for w in text.split()
+        if majors.college_named(w) not in colleges and (not (said := set(majors.parse(w))) or said - known)
+    ]
+    answer = re.sub(r"[\s.!~]", "", "".join(rest))
+    if _NEWCOMER_RE.fullmatch(answer):
         return "1학년"
-    found = _YEAR_RE.fullmatch(said)
+    if _NO_YEAR_RE.fullmatch(answer):
+        return NO_YEAR
+    found = _YEAR_RE.fullmatch(answer)
     return f"{found[1]}학년" if found else text
+
+
+def _other_major(text: str, major: str) -> str:
+    """앞에서 답한 학과(major)를 고치는 말이면 그 학과. "복수전공은 경영이에요"나 "컴공 3학년"은 고치는 말이 아니다."""
+    text = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
+    words = [w for w in re.split(r"[\s,，/+&]+", text) if w]
+    if not words or not all(majors.parse(w) for w in words) or _majors_in(text) <= _majors_in(major):
+        return ""
+    return text
 
 
 def _said_status(text: str) -> str:
@@ -103,19 +134,23 @@ def _said_status(text: str) -> str:
 
 
 _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")
-_NO_NAME_RE = re.compile(r"(?:학과|학부|전공|복수전공|부전공|다전공)[은는이가를도]?")
+_NO_NAME_RE = re.compile(r"(?:학과|학부|전공|주전공|복수전공|부전공|다전공|전과|문과|이과)[은는이가를도]?")
+
+
+def _names_major(text: str) -> bool:
+    """목록에 없더라도 "간호학과"처럼 학과 이름으로 보이는 말이 있다."""
+    names = [w for w in text.split() if re.search(r"(?:과|학부|전공)[은는이가를도]?$", w)]
+    return any(not _NO_NAME_RE.fullmatch(w) for w in names) or bool(majors.parse(text))
 
 
 def _undecided(answer: str) -> bool:
     """"아직 1학년이라 미정". "간호학과는 미정"처럼 학과 이름이 있으면 목록에서 못 찾았다고 알려야 한다."""
-    names = [w for w in answer.split() if re.search(r"(?:과|학부|전공)[은는이가를도]?$", w)]
-    named = any(not _NO_NAME_RE.fullmatch(w) for w in names) or bool(majors.parse(answer))
-    return bool(_UNDECIDED_RE.search(answer)) and not named
+    return bool(_UNDECIDED_RE.search(answer)) and not _names_major(answer)
 
 
 def _decided(raw: str) -> str:
     """"컴공, 복수전공은 미정"에서 정한 학과만 남긴다."""
-    names = [t.strip(" .!?~") for t in re.split(r"[,，/]", raw)]
+    names = [t.strip(" .!?~") for t in _pieces(raw)]
     return ", ".join(t for t in names if t and not _undecided(t))
 
 
@@ -136,8 +171,8 @@ def _major_note(major: str) -> str:
     without = [m for m in names if (found := majors.find(m)) and not found.boards]
     if unknown:
         return (
-            f"‘{', '.join(unknown)[:60]}’을(를) 학과 목록에서 찾지 못해 학과 게시판과 연결하지 못했어요. "
-            "이름이 다르다면 학과를 다시 골라 주세요. 대학 공통 공지는 그대로 받을 수 있어요."
+            f"{quoted(', '.join(unknown)[:60], '을', '를')} 학과 목록에서 찾지 못해 학과 게시판과 연결하지 못했어요. "
+            "이름이 다르다면 학과를 다시 적어 주세요. 대학 공통 공지는 그대로 받을 수 있어요."
         )
     if without:
         return (
@@ -145,6 +180,12 @@ def _major_note(major: str) -> str:
             "대학 공통 공지 중에서 관심 분야와 학년에 맞는 소식을 보내드려요."
         )
     return ""
+
+
+def _major_heard(answer: str) -> str:
+    """적은 말을 어느 학과로 알아들었는지 바로 보여 준다."""
+    major = _normalize_major(answer)[0]
+    return _major_note(major) or (f"학과: {major}" if major else "")
 
 
 def _format_step_value(p: dict, field: str) -> str:
@@ -192,15 +233,16 @@ def _format_profile_summary(p: dict, user: sqlite3.Row) -> str:
 FIELDS = {"major": "학과", "year": "학년", "status": "학적", "interests": "관심 분야", "bio": "한 줄 소개"}
 PROMPTS = {
     "major": "어느 학과에 다니세요?\n단과대에서 찾거나 채팅창에 학과를 적어 주세요. 복수전공은 쉼표로 나눠 주세요.",
-    "year": "몇 학년이세요?",
+    "year": "몇 학년이세요? 대학원생이나 졸업생은 ‘해당 없음’을 골라 주세요.",
     "status": "현재 학적을 알려 주세요.",
     "interests": "어떤 소식을 받고 싶으세요?\n여러 개를 고른 뒤 완료를 누르세요. 직접 적을 땐 쉼표로 나눠 보내 주세요.",
     "bio": "추가로 알려주고 싶은 게 있나요? (선택)\n예를 들어 ‘내년 교환학생 준비 중’처럼 한 줄로 적어 주세요. "
     "학번이나 연락처는 적지 마세요. 답을 보내거나 건너뛰면 저장돼요.",
 }
 EVERYTHING = "골라 둔 관심 분야를 확인해 주세요. 받지 않을 것은 눌러서 빼고, 선택 완료를 눌러 주세요."
+NO_YEAR = "해당 없음"  # 대학원생이나 졸업생
 CHOICES = {
-    "year": [f"{i}학년" for i in range(1, 7)] + ["해당 없음"],
+    "year": [f"{i}학년" for i in range(1, 7)] + [NO_YEAR],
     "status": ["재학", "휴학", "군휴학", "졸업예정", "졸업", "기타"],
     "interests": list(interests.TOPICS),
 }
@@ -246,7 +288,10 @@ def _major_rows(group: str) -> list[list[tuple[str, str]]]:
     for name, college in majors.offered(datetime.now(KST).date()):
         colleges.setdefault(college, []).append(name)
     if group in colleges:
-        return _pairs([(name, f"major:{name}") for name in colleges[group]]) + [[("다른 단과대 찾기", "college:all")]]
+        return _pairs([(name, f"major:{name}") for name in colleges[group]]) + [
+            [("학과 미정, 단과대 소식만", f"major:{group}")],
+            [("다른 단과대 찾기", "college:all")],
+        ]
     buttons = [
         (names[0], f"major:{names[0]}") if len(names) == 1 else (college, f"college:{college}")
         for college, names in sorted(colleges.items())
@@ -272,6 +317,8 @@ def _question(draft: dict, existing: dict, notice: str = "", group: str = "") ->
             lines[1] = "단과대를 골라 주세요." if group == "all" else f"{group}에서 학과를 골라 주세요."
             lines.append("목록에 없다면 학과 이름을 채팅창에 직접 적어 주세요.")
     elif field == "interests":
+        if not (existing if single else draft).get("year"):
+            lines.append("대학원 공지도 받으려면 ‘대학원, 장학’처럼 적어 주세요.")
         picked = draft.get("_picked", [])
         rows = _pairs([(("✓ " if item in picked else "") + item, f"pick:{item}") for item in CHOICES[field]])
         if picked:
@@ -452,7 +499,15 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if not text or text.startswith("/") or len(text) > 180:
             return show("아래 버튼을 누르거나 180자 안으로 적어 주세요.")
         if field == "year" and not button:
-            text = _said_year(text)
+            text = _said_year(text, str((existing if "_field" in draft else draft).get("major") or ""))
+            if text not in CHOICES[field] and "_field" not in draft and not re.search(r"\d", text):
+                # 바로 앞에서 적은 학과를 고치려는 말인지 본다.
+                if group := majors.college(text, datetime.now(KST).date()):
+                    draft.pop("major")
+                    return show(group=group)
+                if other := _other_major(text, str(draft.get("major") or "")):
+                    draft["major"] = _decided(other)
+                    return show(_major_heard(draft["major"]))
         if field == "status" and not button:
             text = _said_status(text)
         if field in ("year", "status") and text not in CHOICES[field]:
@@ -481,14 +536,20 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             draft[field] = ""
         elif field == "major" and not _normalize_major(text)[0]:
             return show("학과 이름을 입력하거나 학과 미정을 선택해 주세요.")
+        elif (
+            field == "major"
+            and not button
+            and (group := majors.college(text, datetime.now(KST).date()))
+        ):
+            return show(group=group)
         elif field == "major":
             draft[field] = _decided(text)
         else:
-            skip = {"year": "해당 없음", "bio": "건너뛰기"}
+            skip = {"year": NO_YEAR, "bio": "건너뛰기"}
             draft[field] = "" if text == skip.get(field) else text
     draft.pop("_picked", None)
     if field == "year":
         draft["_year_of"] = school_year(datetime.now(KST).date())
     if "_field" in draft or field == "bio":
         return _finish(db, user, draft, existing)
-    return show(_major_note(_normalize_major(draft["major"])[0]) if field == "major" else note)
+    return show(_major_heard(draft["major"]) if field == "major" else note)
