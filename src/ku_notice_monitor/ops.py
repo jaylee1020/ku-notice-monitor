@@ -481,7 +481,7 @@ def _crawl_issues(heartbeat: dict[str, object]) -> list[str]:
         return ["봇이 멈춰 있습니다 (정상 종료). 점검이 끝났다면 다시 시작하세요"]
     issues = []
     ok, failed = heartbeat.get("boards_ok"), heartbeat.get("boards_failed")
-    if isinstance(ok, int) and isinstance(failed, int) and failed > ok:
+    if isinstance(ok, int) and isinstance(failed, int) and 0 < failed >= ok:
         issues.append(f"게시판 {ok + failed}개 가운데 {failed}개를 읽지 못했습니다. 네트워크와 학교 사이트를 보세요")
     failing = heartbeat.get("failing_boards")
     for board in failing if isinstance(failing, list) and not issues else []:

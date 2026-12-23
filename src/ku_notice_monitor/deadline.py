@@ -13,7 +13,8 @@ _TIME = r"(?:(?:오전|오후|낮|밤)?\s*\d{1,2}\s*(?::\s*\d{2}(?!\d)|시(?:\s*
 
 def _date(k: int) -> str:
     return (
-        rf"(?<![\d.:])(?:['‘’]?(?:20)?(?P<y{k}>\d\d)\s*(?:[./-]|년)\s*)?(?P<m{k}>1[0-2]|0?[1-9])\s*(?:[./-]|월)\s*"
+        # 연도는 20 이상만. "11. 6. 18:00"은 2011년이 아니라 11월 6일 18시다.
+        rf"(?<![\d.:])(?:['‘’]?(?:20)?(?P<y{k}>[2-9]\d)\s*(?:[./-]|년)\s*)?(?P<m{k}>1[0-2]|0?[1-9])\s*(?:[./-]|월)\s*"
         rf"(?P<d{k}>3[01]|[12]\d|0?[1-9])(?!\d)(?:\s*일)?\s*\.?\s*"
         # 학과는 "12/24 목 16:59", "12. 24.목"처럼 괄호 없이도 적는다.
         rf"(?:\(\s*[월화수목금토일](?:요일)?\s*\)|[월화수목금토일](?:요일)?(?![가-힣])\.?)?"
@@ -131,16 +132,48 @@ def find_deadline(title: str, body: str, published: str) -> str:
     return _show(last, base) if last else ""
 
 
-_SHOWN_RE = re.compile(r"^(?:(\d{4})년 )?(\d{1,2})월 (\d{1,2})일\([월화수목금토일]\)")
+_SHOWN_RE = re.compile(r"^(?:(\d{4})년 )?(\d{1,2})월 (\d{1,2})일\([월화수목금토일]\)\s*(.*)$")
 
 
-def days_left(deadline: str, published: str, today: date) -> int | None:
-    """find_deadline이 적은 마감까지 남은 날. 다른 형식의 글이면 None."""
+def tidy(raw: str, published: str) -> str:
+    """다른 데서 읽은 마감 문구("2027. 1. 5.(화) 18:00까지")를 같은 모양으로 적는다. 날짜가 없으면 빈 글자."""
+    return find_deadline("", f"마감: {raw}", published) if raw else ""
+
+
+def _shown(deadline: str, published: str) -> tuple[date, str] | None:
     m = _SHOWN_RE.match(deadline)
     if not m:
         return None
     try:
         year = int(m[1]) if m[1] else date.fromisoformat(published[:10]).year
-        return (date(year, int(m[2]), int(m[3])) - today).days
+        return date(year, int(m[2]), int(m[3])), m[4]
     except ValueError:
         return None
+
+
+def days_left(deadline: str, published: str, today: date) -> int | None:
+    """find_deadline이 적은 마감까지 남은 날. 다른 형식의 글이면 None."""
+    shown = _shown(deadline, published)
+    return (shown[0] - today).days if shown else None
+
+
+def _minutes(time: str) -> int | None:
+    """"18:00", "18시", "오후 6시"는 같은 시각이다."""
+    m = re.search(r"(\d{1,2})\s*(?::|시)\s*(\d{1,2})?", time)
+    if not m:
+        return {"정오": 720, "자정": 1440}.get(time)
+    hour = int(m[1])
+    if re.match(r"오후|밤|낮", time) and hour < 12:
+        hour += 12
+    return hour * 60 + int(m[2] or 0)
+
+
+def conflict(a: tuple[str, str], b: tuple[str, str]) -> bool:
+    """두 글의 (마감, 게시일)이 서로 다른 마감을 말하는가. 한쪽이 마감이나 시각을 적지 않았으면 다르다고 할 수 없다."""
+    first, second = (_shown(tidy(text, day) if not _SHOWN_RE.match(text) else text, day) for text, day in (a, b))
+    if not first or not second:
+        return False
+    if first[0] != second[0]:
+        return True
+    times = {_minutes(t) for _, t in (first, second)} - {None}
+    return len(times) > 1

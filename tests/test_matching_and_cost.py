@@ -497,7 +497,7 @@ def test_markdown_fenced_json_parsing(db, monkeypatch):
     fenced = '```json\n{"summary": "펜스 요약", "topic": "장학", "deadline": "12월 31일", "audience": ""}\n```'
     http.post.return_value = fake_resp(200, {"candidates": [{"content": {"parts": [{"text": fenced}]}}]})
     res = asyncio.run(analyze(db, http, n))
-    assert res.summary == "펜스 요약" and res.topic == "장학" and res.deadline == "12월 31일"
+    assert res.summary == "펜스 요약" and res.topic == "장학" and res.deadline == "12월 31일(목)"
 
     # Plain ``` fence without json language tag
     plain_fenced = '```\n{"summary": "무태그 요약", "topic": "학사"}\n```'

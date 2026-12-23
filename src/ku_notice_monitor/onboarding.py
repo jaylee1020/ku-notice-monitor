@@ -35,10 +35,25 @@ def _get_excludes(p: dict) -> list[str]:
     return [str(x).strip() for x in raw if str(x).strip()]
 
 
+_COLLEGE_WORD_RE = re.compile(r"대(?:학)?$")
+
+
+def _drop_college_words(raw: str) -> str:
+    """"경영대학 기술경영학과"의 "경영대학"은 경영학과라는 뜻이 아니다. 같은 단과대의 학과를 따로 적었으면 뺀다."""
+    words = re.split(r"([,，/\s]+)", raw)
+    named = {c for w in words if not _COLLEGE_WORD_RE.search(w) for m in majors.parse(w) for c in m.colleges}
+
+    def repeated(word: str) -> bool:
+        return bool(_COLLEGE_WORD_RE.search(word)) and any(named & set(m.colleges) for m in majors.parse(word))
+
+    return "".join(w for w in words if not repeated(w))
+
+
 def _normalize_major(raw: str) -> tuple[str, str]:
     names: list[str] = []
     college = ""
     renamed = datetime.now(KST).date() >= majors.RENAME_DAY
+    raw = _drop_college_words(raw)
     for token in (t.strip() for t in re.split(r"[,，/]", raw)):
         if not token:
             continue

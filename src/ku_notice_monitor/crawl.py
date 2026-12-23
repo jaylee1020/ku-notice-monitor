@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .brief import brief
 from .catchup import CatchupSession
-from .revise import what_changed
+from .revise import RSS_CUT_LEN, what_changed
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -36,8 +36,6 @@ _CHARSET_RE = re.compile(
     rb"""(?:encoding\s*=\s*["']?([A-Za-z0-9._-]+)|charset\s*=\s*["']?([A-Za-z0-9._-]+))""",
     re.IGNORECASE,
 )
-# Tags and spaces are removed after the 300-character cut, so a cut body can be a little shorter.
-_RSS_CUT_LEN = 270
 # How far back to look when the bot was away: one long RSS page, or some more list pages.
 _GAP_RSS_ROWS = 200
 _GAP_PAGES = 6
@@ -271,7 +269,7 @@ def _block_text(content: Tag) -> str:
 
 async def _enrich_body(reader: Reader, n: Notice) -> None:
     # RSS cuts the text at 300 characters, often before the eligibility line.
-    if n.body and len(n.body) < _RSS_CUT_LEN:
+    if n.body and len(n.body) < RSS_CUT_LEN:
         return
     try:
         detail, _, _ = await reader.fetch(n.url, {})
@@ -396,7 +394,7 @@ async def collect(
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"
             versions = db.execute(
-                """select key,title,body,exists(select 1 from mail where post=posts.id) as told from posts
+                """select key,title,body,deadline,exists(select 1 from mail where post=posts.id) as told from posts
                    where key=? or key like ? order by id desc""",
                 (n.key, n.key + "#rev:%"),
             ).fetchall()
@@ -410,7 +408,9 @@ async def collect(
                 rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
             )
             old_title = versions[0]["title"].removeprefix("[수정] ")
-            change = what_changed(old_title, versions[0]["body"] or "", n.title, n.body, n.published)
+            change = what_changed(
+                old_title, versions[0]["body"] or "", n.title, n.body, n.published, versions[0]["deadline"] or ""
+            )
             told = sum(bool(v["told"]) for v in versions if "#rev:" in v["key"])
             if not change or (told >= MAX_REVISIONS and not change.startswith("마감")):
                 # Keep the new text for search, but do not send the same card again.

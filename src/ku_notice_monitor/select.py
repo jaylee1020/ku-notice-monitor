@@ -17,7 +17,8 @@ import aiohttp
 
 from . import majors
 from .brief import brief
-from .deadline import BY_GRADE, find_deadline
+from .deadline import conflict, find_deadline, tidy
+from .revise import what_changed
 from .store import KST, next_digest_due
 
 _FAMILIES: tuple[tuple[str, ...], ...] = (
@@ -297,6 +298,7 @@ _FOR_LOCALS_RE = re.compile(
 _TEACHING_RE = re.compile(r"교직|교원\s*자격|교육\s*실습")
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
 _REPOST_WINDOW_DAYS = 30
+_MAJOR_BOARDS = {str(board) for major in majors.MAJORS for board in major.boards}
 _REPOST_MIN_BODY = 40
 _REPOST_MIN_TITLE = 8
 _REPOST_OVERLAP = 0.6
@@ -562,7 +564,10 @@ async def analyze(db: sqlite3.Connection, http: aiohttp.ClientSession, n: Notice
                 audience = (result.get("audience") or "").strip()
                 return Facts(
                     summary[:180] or fallback.summary,
-                    dl[:60] if dl and _grounded(dl, text) else fallback.deadline,
+                    # 남은 날과 중복 글 비교가 되도록 같은 모양으로 적는다. "상시"처럼 날짜가 없으면 그대로 둔다.
+                    tidy(dl, n.published) or fallback.deadline or dl[:60]
+                    if dl and _grounded(dl, text)
+                    else fallback.deadline,
                     topic[:30],
                     audience if audience and _grounded(audience, text) else "",
                 )
@@ -832,6 +837,8 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
         raw = re.sub(r"학사\s*학위\s*(?:이상\s*)?(?:소지|취득)자|기\s*졸업자", "졸업자", raw)
         raw = re.sub(r"재적생\s*(?:중\s*(?=휴학|재학))", " ", raw).replace("재적생", "재학생 휴학생")
         raw = _PERSON_LIST_RE.sub(_split_people, raw)
+        # "4학년 2학기 재학생 제외"는 4학년 1학기를 막지 않는다. 프로필로는 학기를 알 수 없으니 보낸다.
+        raw = re.sub(rf"[1-6]학년\s*[12]학기(?:\s*(?:이상|재학생|휴학생|학생|이수자|등록자))*\s*{_NEGATED}", " ", raw)
         # "4학년 재학생은 신청 불가" excludes the year, not every enrolled student.
         return re.sub(rf"([1-6]학년(?:\s*(?:이상|이하))?)\s*(?:재학생|휴학생|학생)(?=\s*{_NEGATED})", r"\1", raw)
 
@@ -1297,20 +1304,26 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
     chats: set[int] = set()
     window = timedelta(days=_REPOST_WINDOW_DAYS)
     for row in db.execute(
-        "select id,key,title,deadline from posts where published between ? and ? and title!=''",
+        "select id,key,title,deadline,published from posts where published between ? and ? and title!=''",
         ((day - window).isoformat(), (day + window).isoformat()),
     ).fetchall():
         key = str(row["key"])
         if key.partition("#rev:")[0] == base or not key[:1].isdigit() or _title_key(row["title"]) != title:
             continue
-        stored = db.execute("select body from posts where id=?", (row["id"],)).fetchone()["body"]
-        other = "".join(str(stored or "").split())
+        if conflict((deadline, n.published), (row["deadline"], row["published"])):
+            continue
+        stored = str(db.execute("select body from posts where id=?", (row["id"],)).fetchone()["body"] or "")
+        other = "".join(stored.split())
         if min(len(body), len(other)) >= _REPOST_MIN_BODY:
             same = _same_text(body, other)
         else:
-            same = len(title) >= _REPOST_MIN_TITLE and key.partition(":")[0] != base.partition(":")[0]
-        dates = {d for d in (deadline, row["deadline"]) if d and d != BY_GRADE}
-        if not same or len(dates) > 1:
+            boards = {key.partition(":")[0], base.partition(":")[0]}
+            # 학과마다 올리는 "수강신청 안내"는 제목이 같아도 서로 다른 글이다. 한쪽은 공통 게시판이어야 한다.
+            same = len(title) >= _REPOST_MIN_TITLE and len(boards) == 2 and not boards <= _MAJOR_BOARDS
+        if same and base != n.key and "#rev:" not in key:
+            # 고친 글은, 받은 글에 고친 내용이 이미 있을 때만 다시 보내지 않는다.
+            same = not what_changed(n.title, stored, n.title, n.body, n.published, row["deadline"])
+        if not same:
             continue
         chats.update(
             int(m["chat"])

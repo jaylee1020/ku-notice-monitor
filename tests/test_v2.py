@@ -575,7 +575,7 @@ def test_gemini_caps_and_malformed_env_and_json(db, monkeypatch):
     http.post.return_value = response(data=dict(candidates=[dict(content=dict(parts=[part]))]))
     res = asyncio.run(analyze(db, http, notice))
     assert res.summary == "핵심 요약"
-    assert res.deadline == "3월  1일"
+    assert res.deadline == "3월 1일(일)"
     assert res.topic == "" and res.audience == ""
 
 
