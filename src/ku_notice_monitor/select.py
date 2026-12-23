@@ -1044,8 +1044,12 @@ def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
 
 
 def match(p: dict, n: Notice, f: Facts) -> str:
-    """보낼 이유. 빈 글자면 보내지 않는다. 새 학년을 아직 확인하지 못했으면 두 학년 가운데 하나만 맞아도 보낸다."""
-    return next((reason for each in possible(p, n.published) if (reason := _match(each, n, f))), "")
+    """보낼 이유. 빈 글자면 보내지 않는다. 새 학년을 아직 확인하지 못했으면 다닐 수 있는 학년 하나만 맞아도 보낸다."""
+    first, *later = possible(p, n.published)
+    if reason := _match(first, n, f):
+        return reason
+    each = next((each for each in later if _match(each, n, f)), None)
+    return f"올해 {each['year']}이 됐다면 해당하는 공지예요." if each else ""
 
 
 def _match(p: dict, n: Notice, f: Facts) -> str:
@@ -1142,6 +1146,9 @@ async def judge_notice(
     for row in rows:
         p = _load_profile(row["profile"])
         if not candidate(p, n, f):
+            continue
+        if len(possible(p, n.published)) > 1:
+            # 올해 학년을 아직 모른다. AI는 옛 학년만 보고 거를 수 있으니 여러 학년을 살피는 규칙에 맡긴다.
             continue
         phash = profile_hash(p)
         if phash not in groups:

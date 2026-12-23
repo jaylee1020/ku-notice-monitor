@@ -1,17 +1,19 @@
 """3월이 지나면 가입할 때 적은 학년이 틀린다. 한 번 묻고, 답하기 전에는 두 학년의 공지를 모두 보낸다."""
 
+import asyncio
 import json
 import time
 from datetime import date, datetime
+from unittest.mock import MagicMock
 
 import pytest
 from test_scenarios import Phone
 
-from ku_notice_monitor import grade
+from ku_notice_monitor import grade, onboarding
 from ku_notice_monitor.catchup import CatchupSession
 from ku_notice_monitor.dialog import handle
 from ku_notice_monitor.search import personal_recent
-from ku_notice_monitor.select import Facts, Notice, candidate, match
+from ku_notice_monitor.select import Facts, Notice, candidate, judge_notice, match, publish
 from ku_notice_monitor.store import KST, connect
 
 MARCH = datetime(2027, 3, 2, 12, tzinfo=KST).timestamp()
@@ -53,7 +55,7 @@ def notice(year: int, published: str) -> Notice:
         (1, 2027, "2027-03-01", {1}),
         (3, 2026, "2027-09-01", {3, 4}),
         (1, 2026, "2028-03-05", {1, 2, 3}),
-        (4, 2026, "2027-03-05", {4, 5}),
+        (4, 2026, "2027-03-05", {4}),
         (6, 2026, "2027-03-05", {6}),
         # 새 학년도에 가입한 사람은 지난 학년도 공지에서도 지금 학년으로 본다.
         (2, 2027, "2027-02-20", {2}),
@@ -63,6 +65,31 @@ def test_every_grade_a_student_may_be_in(year, year_of, published, wanted):
     p = person(year=f"{year}학년", year_of=year_of)
     assert {y for y in range(1, 7) if match(p, notice(y, published), Facts(""))} == wanted
     assert {y for y in range(1, 7) if candidate(p, notice(y, published), Facts(""))} == wanted
+
+
+def test_college_length_and_graduation_limit_the_grades():
+    architect, vet = person(year="4학년", college="건축대학"), person(year="5학년", college="수의과대학")
+    assert match(architect, notice(5, "2027-03-05"), Facts(""))
+    assert match(vet, notice(6, "2027-03-05"), Facts(""))
+    graduate_only = Notice("235:1", "장학생 모집", "장학공지", "2027-03-05", "", "지원대상: 대학원생")
+    for p in (person(year="4학년"), person(year="4학년", status="졸업"), person(year="3학년")):
+        assert not match(p, graduate_only, Facts(""))
+
+
+def test_the_reason_says_that_the_grade_is_a_guess():
+    n = Notice("234:1", "2027학년도 1학기 수강신청 안내", "학사공지", "2027-03-05", "", "대상: 2학년")
+    assert match(person(interests=[]), n, Facts("")) == "올해 2학년이 됐다면 해당하는 공지예요."
+    assert "올해" not in match(person(interests=[], year="2학년"), n, Facts(""))
+
+
+def test_gemini_is_not_asked_about_a_grade_nobody_knows(db, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    add(db, person())
+    http = MagicMock()
+    n = notice(2, "2027-03-05")
+    assert asyncio.run(judge_notice(db, http, n, Facts(""))) == {}
+    http.post.assert_not_called()
+    assert publish(db, n, Facts(""), verdicts={}) == 1
 
 
 def test_no_grade_and_no_date_change_nothing():
@@ -123,6 +150,77 @@ def test_one_tap_saves_the_answer_and_keeps_everything_else(db, button, year, st
     assert after == {**before, "year": year, "status": status, "year_of": 2027}
 
 
+@pytest.fixture
+def march(monkeypatch):
+    """대화 화면의 오늘을 2027년 3월 2일로 바꾼다."""
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(MARCH, tz)
+
+    monkeypatch.setattr(onboarding, "datetime", Clock)
+
+
+def test_changing_the_status_first_keeps_the_grade_buttons(db, march):
+    phone = add(db, person())
+    grade.ask(db, MARCH)
+    phone.receive()
+    phone.screen = phone.inbox[-1]
+    phone.tap("학적 바꾸기", "휴학")
+    assert "학적 저장 완료" in phone.text and "1학년 · 휴학" in phone.text
+    phone.tap("그대로 1학년")
+    after = json.loads(db.execute("select profile from people").fetchone()[0])
+    assert (after["year"], after["status"], after["year_of"]) == ("1학년", "휴학", 2027)
+    # 이미 답한 뒤에는 학적만 바꿔도 다시 묻지 않는다.
+    phone.say("/profile")
+    phone.tap("한 항목 수정", "학적", "재학")
+    assert "몇 학년" not in phone.text
+
+
+def test_an_answer_beats_an_edit_that_was_started_earlier(db, march):
+    phone = add(db, person())
+    phone.say("/profile")
+    phone.tap("전체 수정", "유지", "유지")
+    with db:  # 2월에 학년까지 답하고 멈췄다.
+        draft = json.loads(db.execute("select draft from people").fetchone()[0])
+        assert draft["_year_of"] == 2027
+        db.execute("update people set draft=?", (json.dumps({**draft, "_year_of": 2026}),))
+    grade.ask(db, MARCH)
+    phone.receive()
+    phone.screen = phone.inbox[-1]
+    phone.tap("2학년이 됐어요")
+    # 수정 중이던 칸에 다음 글이 저장되지 않는다.
+    assert "저장하지 않았어요" in phone.say("국가근로")
+    phone.tap("설정 이어하기", "유지", "유지", "유지")
+    after = json.loads(db.execute("select profile from people").fetchone()[0])
+    assert (after["year"], after["year_of"], after["bio"]) == ("2학년", 2027, "")
+
+
+def test_two_years_away_offers_every_grade(db):
+    phone = add(db, person())
+    grade.ask(db, datetime(2028, 3, 2, 12, tzinfo=KST).timestamp())
+    assert "1·2·3학년 공지를 모두" in phone.receive()[0]
+    phone.screen = phone.inbox[-1]
+    assert list(phone.buttons())[:3] == ["2학년이 됐어요", "3학년이 됐어요", "그대로 1학년이에요"]
+    phone.tap("2학년이 됐어요")
+    after = json.loads(db.execute("select profile from people").fetchone()[0])
+    assert (after["year"], after["year_of"]) == ("2학년", 2028)
+
+
+def test_a_question_lost_to_a_block_is_sent_after_coming_back(db):
+    phone = add(db, person())
+    grade.ask(db, MARCH)
+    with db:
+        db.execute("update mail set attempts=8")
+        db.execute("update people set state='blocked'")
+    assert grade.ask(db, MARCH) == 0
+    phone.say("/start")
+    assert grade.ask(db, MARCH) == 1
+    assert len(phone.receive()) == 1
+    assert grade.ask(db, MARCH) == 0
+
+
 def test_an_old_button_does_not_move_the_grade_again(db):
     phone = add(db, person())
     grade.ask(db, MARCH)
@@ -139,7 +237,7 @@ def test_buttons_from_strangers_and_odd_values_are_safe(db):
     phone = add(db, "{깨진 값")
     assert grade.ask(db, MARCH) == 0
     chat = {"id": 99, "type": "private"}
-    for data in ("grade:up:2027", "grade:up:20270", "grade:down:2027"):
+    for data in ("grade:2:2027", "grade:2:20270", "grade:9:2027", "grade:left:2027"):
         for sender in (chat, {"id": 7, "type": "private"}):
             message = {"chat": sender, "message_id": 1, "text": "x"}
             handle(db, {"callback_query": {"id": "1", "from": sender, "data": data, "message": message}})

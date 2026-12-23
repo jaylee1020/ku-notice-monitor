@@ -483,7 +483,7 @@ def _route_input(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: b
     navigating = text.startswith("/") or (
         button
         and (
-            text.startswith(("input:", "digest:", "srch:", "exclude:", "notify:", "stop:"))
+            text.startswith(("input:", "digest:", "srch:", "exclude:", "notify:", "stop:", "grade:"))
             or text in ("recent", "personal", "pause", "resume", "night", "off")
         )
     )
@@ -643,7 +643,7 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
             ("취소", "exclude:menu"),
             ("처음 화면", "/start"),
         )
-    if button and re.fullmatch(r"grade:(up|keep|left):20\d\d", text):
+    if button and re.fullmatch(r"grade:([1-6]|left):20\d\d", text):
         return grade.answer(db, uid, profile, text) if registered else welcome()
     if button and text == "personal":
         return personal_recent(db, profile, catalog(), datetime.now(KST).date()) if registered else welcome()
