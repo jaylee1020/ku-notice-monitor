@@ -129,7 +129,7 @@ uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days
 - `LOG_FORMAT=json`으로 설정하면 로그 수집기·스크립트가 파싱하기 쉬운 JSON 한 줄 형식으로 출력된다.
 - 로깅 필터가 `bot<숫자>:<토큰>`, `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `x-goog-api-key` 값을 자동 마스킹하며, 채팅 ID·사용자 프로필 본문은 기록하지 않는다.
 - 봇은 시작 직후와 각 수집 주기 완료 시 `HEARTBEAT_PATH`(기본 `<DATABASE_PATH>.heartbeat.json`)를 원자적으로 갱신(`0600`)한다. 기록 항목에는 시각(`ts`, `kst`), `boards_ok`, `boards_failed`, `crawl_duration_sec`, `pending_mail`, `active_users` 등이 포함된다.
-- `ops.py health`는 DB를 읽기 전용으로 열어 `PRAGMA quick_check`, 통계, heartbeat 경과 시간을 확인한다. 봇이 종료된 상태이거나, 게시판 절반 이상을 읽지 못했거나, 한 게시판을 24시간 넘게 읽지 못했을 때도 이상으로 본다. 읽지 못한 게시판 이름은 `failing_boards`에 남는다. 기본 `--max-stale`는 `2400`초(40분)다.
+- `ops.py health`는 DB를 읽기 전용으로 열어 `PRAGMA quick_check`, 통계, heartbeat 경과 시간을 확인한다. 봇이 종료된 상태이거나, 게시판 절반 이상을 읽지 못했거나, 한 게시판을 24시간 넘게 읽지 못했거나, 학생이 보낸 메시지를 받아 오지 못했을 때도 이상으로 본다. 읽지 못한 게시판 이름은 `failing_boards`에 남는다. 기본 `--max-stale`는 `2400`초(40분)다.
 
 `cron` 정기 백업·헬스체크 예시(`kubot` 사용자 crontab):
 
@@ -192,7 +192,7 @@ uv run python scripts/preflight.py --all-boards
 ```
 
 - 이관 전 출력되는 자동 백업(기본 대상 폴더의 `backups/`, 권한 0600)과 원본을 보관한다.
-- 차이 표와 경고를 확인하고 실패 시 재가동을 보류한다. 점검은 44개 피드와 Telegram `getMe`만 조회한다. Gemini 키는 선택이다.
+- 차이 표와 경고를 확인하고 실패 시 재가동을 보류한다. 점검은 44개 피드와 Telegram `getMe`·`getWebhookInfo`만 조회하고, 예전 웹훅이 남아 있으면 실패로 알린다. Gemini 키는 선택이다.
 - 수집 시각이 없거나 24시간 이상 지났으면 최근 24시간만 개별 처리한다(`CATCHUP_WINDOW_HOURS`). 날짜만 있으면 한국 자정 기준이다. 이전 공지와 시각 미상 공지는 사용자별 요약으로 묶고 마감이 가까운 것부터 보여 준다. 한 통에 담기지 않으면 다섯 통까지 나눈다. 컴퓨터가 24시간 넘게 절전했다 깨어난 때도 같다. 실패한 게시판은 재시도 때도 보호한다.
 - 재가동 후 `ops.py health`를 확인한다. 전환 뒤 원본으로 돌아가면 중복 발송될 수 있다.
 
@@ -231,7 +231,7 @@ uv run python scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/
 | 증상 | 점검 및 조치 |
 | --- | --- |
 | `401` 오류 후 종료 | `TELEGRAM_BOT_TOKEN` 오타·폐기 여부 확인. `.env`는 자동 로드되지 않으므로 환경변수 주입 여부 확인 |
-| `409 Conflict` | 동일 토큰으로 다른 long polling 프로세스가 실행 중이거나 웹훅이 남아 있음. 중복 프로세스 종료 및 웹훅 제거 |
+| `409 Conflict`, `health`의 "학생이 보낸 메시지를 받지 못하고 있습니다" | 동일 토큰으로 다른 long polling 프로세스가 실행 중이거나 웹훅이 남아 있음. 중복 프로세스를 종료하고, 웹훅은 `curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/deleteWebhook"`으로 해제한다. 밀린 메시지는 해제한 뒤 그대로 들어온다 |
 | 특정 사용자 `blocked` 전환 | 사용자가 봇을 차단해 Telegram `403`을 수신한 정상 처리 결과. 사용자가 다시 `/start`로 대화를 열면 복구 가능 |
 | `health`에서 heartbeat 지연 | 프로세스 중단 여부, `CRAWL_INTERVAL_SEC` 대비 `--max-stale` 값, 디스크 여유 공간 및 네트워크 지연 확인 |
 | 특정 게시판 수집 실패 지속 | `scripts/check_feeds.py --board <ID>`로 목록·형식 변경·robots 정책 여부 확인. 학교가 게시판을 옮겼으면 `boards.yaml`의 주소를 고치고, 없앴으면 `enabled: false`로 끈다. 단일 상세 페이지 실패는 게시판 전체를 멈추지 않음 |

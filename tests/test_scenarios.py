@@ -13,7 +13,7 @@ import time
 from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -556,6 +556,45 @@ class TestOperation:
         assert "컴퓨터공학부" in issues(failing_boards=failing(30))
         assert "44개를 읽지 못했습니다" in issues(boards_ok=0, boards_failed=44)
         assert "멈춰 있습니다" in issues(status="stopped")
+
+    def test_health_check_notices_a_bot_that_cannot_hear_students(self, tmp_path, monkeypatch):
+        """예전 웹훅이 남아 있으면 게시판은 잘 읽지만 학생이 보낸 말은 하나도 받지 못한다."""
+        path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
+        monkeypatch.setenv("HEARTBEAT_PATH", str(beat))
+        db, school = connect(str(path)), School()
+        school.write(235, "공지")
+        reports: list[str] = []
+
+        async def wait(stop: asyncio.Event, timeout: float) -> bool:
+            await asyncio.sleep(0.01)
+            if timeout >= 60:
+                await asyncio.sleep(0.05)
+                reports.append(str(health_check(path, heartbeat_path=beat)["issues"]))
+                if len(reports) == 2:
+                    api.call = answered
+                elif len(reports) == 4:
+                    stop.set()
+            return stop.is_set()
+
+        async def refused(method: str, **_):
+            if method == "getUpdates":
+                raise runtime.Failure(409)
+            return True
+
+        async def answered(method: str, **_):
+            await asyncio.sleep(0.01)
+            return [] if method == "getUpdates" else True
+
+        api = MagicMock(call=refused)
+        with (
+            patch.object(runtime, "Telegram", return_value=api),
+            patch.object(runtime, "Reader", return_value=school),
+            patch.object(runtime, "catalog", return_value=[BOARDS[235]]),
+            patch.object(runtime, "_wait_or_stop", wait),
+        ):
+            asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
+        assert "학생이 보낸 메시지를 받지 못하고" in reports[1] and "웹훅" in reports[1]
+        assert reports[3] == "[]"
 
     def test_starting_a_second_bot_says_why_it_stops(self, tmp_path, monkeypatch):
         path = tmp_path / "ku.sqlite3"

@@ -92,10 +92,8 @@ def test_preflight_all_pass_with_mocked_feeds_and_get_me(tmp_path: Path) -> None
     assert report["summary"]["fail"] == 0
     assert report["summary"]["warn"] == 0
 
-    # Verify ONLY getMe was called (zero sendMessage / getUpdates) and no secrets leak.
-    assert http.get.call_count == 1
-    called_url = http.get.call_args.args[0]
-    assert called_url.endswith("/getMe")
+    # Verify only read-only methods were called (zero sendMessage / getUpdates) and no secrets leak.
+    assert [call.args[0].rsplit("/", 1)[1] for call in http.get.call_args_list] == ["getMe", "getWebhookInfo"]
     http.post.assert_not_called()
 
     rendered = preflight.format_report(report)
@@ -173,6 +171,31 @@ def test_preflight_env_and_db_failure_and_warning_states(tmp_path: Path) -> None
         )
     )
     assert rep_missing["ok"] is False
+
+
+def test_preflight_does_not_pass_when_the_webhook_is_unknown() -> None:
+    http = _mock_get_me_session(None)
+    http.get.return_value.__aenter__.return_value.json.side_effect = [
+        {"ok": True, "result": {"id": 1, "username": "ku_bot"}},
+        {"ok": False, "error_code": 429},
+    ]
+    check = asyncio.run(preflight.check_telegram_get_me(VALID_TOKEN, http=http, skip_network=False))
+    assert check["status"] == "WARN" and "확인하지 못했습니다" in check["detail"]
+
+
+def test_preflight_notices_a_webhook_left_by_the_old_bot(tmp_path: Path) -> None:
+    db_path = tmp_path / "ok.sqlite3"
+    _make_v2_db(db_path)
+    env = {"DATABASE_PATH": str(db_path), "TELEGRAM_BOT_TOKEN": VALID_TOKEN}
+    http = _mock_get_me_session(
+        {"ok": True, "result": {"id": 1, "username": "ku_bot", "url": "https://old.example/hook-secret"}}
+    )
+    reader = AsyncMock()
+    reader.fetch.side_effect = OSError("network down")
+    report = asyncio.run(preflight.run_preflight(env=env, sample_size=1, http=http, reader=reader))
+    check = next(c for c in report["checks"] if c["name"] == "텔레그램 getMe")
+    assert check["status"] == "FAIL" and "웹훅" in check["detail"]
+    assert "hook-secret" not in preflight.format_report(report, as_json=True)
 
 
 def test_preflight_partial_and_total_feed_failures_and_get_me_redaction(tmp_path: Path) -> None:

@@ -386,6 +386,9 @@ async def run(db: sqlite3.Connection) -> None:
                 logger.warning("봇 정보 갱신 보류", extra={"code": e.code})
 
             last_prune = 0.0
+            # How often this bot could ask Telegram for new messages since the last heartbeat.
+            chat = {"ok": 0, "failed": 0, "code": 0}
+            heard = dict(chat)
             failing: dict[int, float] = {}
             protected_boards: set[int] = set()
             if catchup_enabled() and is_cursor_stale(db):
@@ -393,7 +396,7 @@ async def run(db: sqlite3.Connection) -> None:
                 CatchupSession().hold_backlog(db)
 
             async def crawl() -> None:
-                nonlocal last_prune
+                nonlocal last_prune, heard
                 awake = time.time()
                 while not stop_event.is_set():
                     if catchup_enabled() and time.time() - awake >= catchup_stale_hours() * 3600:
@@ -408,6 +411,10 @@ async def run(db: sqlite3.Connection) -> None:
                         if stop_event.is_set():
                             return
                         try:
+                            down = time.time() - failing.get(board["id"], time.time())
+                            if catchup_enabled() and down >= catchup_stale_hours() * 3600:
+                                # Only this board was away for days. Its backlog also belongs in a summary.
+                                protected_boards.add(board["id"])
                             guard = catchup if board["id"] in protected_boards else None
                             await collect(db, reader, board, catchup=guard)
                             protected_boards.discard(board["id"])
@@ -444,6 +451,9 @@ async def run(db: sqlite3.Connection) -> None:
                         except sqlite3.DatabaseError as error:
                             logger.warning("런타임 테이블 정리 실패", extra={"error": type(error).__name__})
                     metrics = _heartbeat_metrics(db)
+                    if chat["ok"] or chat["failed"]:
+                        # Otherwise it still waits out a long limit. Then the last result stands.
+                        heard = dict(chat)
                     _emit_heartbeat(
                         hb_path,
                         {
@@ -456,9 +466,11 @@ async def run(db: sqlite3.Connection) -> None:
                                 if b["id"] in failing
                             ],
                             "crawl_duration_sec": duration,
+                            "chat": heard,
                             **metrics,
                         },
                     )
+                    chat.update(ok=0, failed=0)
                     logger.info(
                         "수집 주기 완료",
                         extra={
@@ -476,14 +488,19 @@ async def run(db: sqlite3.Connection) -> None:
                     try:
                         if await action(db, api) is False:
                             await _wait_or_stop(stop_event, 1)
+                        chat["ok"] += action is poll
                     except Failure as e:
                         logger.warning("Telegram 오류", extra={"code": e.code})
+                        if action is poll:
+                            chat.update(failed=chat["failed"] + 1, code=e.code)
                         if e.code == 401:
                             raise
                         await _wait_or_stop(stop_event, max(3, e.retry))
                     except sqlite3.OperationalError as error:
                         # e.g. "database is locked" during a backup or migration; retry instead of exiting.
                         logger.warning("DB 일시 오류", extra={"error": type(error).__name__})
+                        if action is poll:
+                            chat.update(failed=chat["failed"] + 1, code=0)
                         await _wait_or_stop(stop_event, 5)
 
             tasks: list[asyncio.Task[None]] = [
