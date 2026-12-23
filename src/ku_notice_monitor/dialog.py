@@ -4,7 +4,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from . import grade
+from . import grade, phrases
 from .crawl import catalog
 from .messages import WEEKDAYS, format_delivery, notification_check, notification_sample, preview, reply, welcome
 from .messages import card as card
@@ -18,7 +18,7 @@ from .onboarding import (
 from .onboarding import _normalize_major as _normalize_major
 from .search import (
     SearchQuery,
-    forgive,
+    find,
     help_message,
     parse_query,
     personal_recent,
@@ -299,8 +299,8 @@ def _expired_search(why: str) -> dict:
     return reply(f"{why} 다시 검색해 주세요.", ("다시 검색", "input:search"), ("처음 화면", "/start"))
 
 
-def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, int]:
-    """The screen and the number of notices found."""
+def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, bool]:
+    """The screen, and whether it answers the student: notices, or a period that can be widened."""
     uid = int(user["chat"])
     state = _load_search_state(user)
     seq = int(state.get("seq", 0)) + 1
@@ -308,18 +308,14 @@ def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, 
     state["seq"] = seq
     query, error = parse_query(arg, catalog(), datetime.now(KST).date(), sid)
     if error is not None:
-        return reply(error, ("다시 검색", "input:search"), ("처음 화면", "/start")), 0
+        return reply(error, ("다시 검색", "input:search"), ("처음 화면", "/start")), False
     if query is None:
         _save_search_state(db, uid, state)
-        return help_message(sid), 0
-    rows, total, page = run_search(db, query, page=0)
-    dropped: list[str] = []
-    if not total and query.keywords:
-        query, dropped = forgive(db, query)
-        rows, total, page = run_search(db, query, page=0)
+        return help_message(sid), False
+    query, rows, total, page, dropped = find(db, query, catalog())
     state["last"] = query.to_dict()
     _save_search_state(db, uid, state)
-    return render_results(query, rows, total, page, dropped), total
+    return render_results(query, rows, total, page, dropped), total > 0 or query.period != "all" or query.closing >= 0
 
 
 def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> dict:
@@ -334,11 +330,12 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
     today = datetime.now(KST).date()
 
     if action == "q" and len(parts) == 4:
-        resolved = resolve_period(parts[3], today)
+        resolved = resolve_period("all" if parts[3] == "due" else parts[3], today)
         if resolved is None:
             return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
         pcode, plabel, since, until = resolved
         query = SearchQuery(sid=sid, keywords=[], period=pcode, period_label=plabel, since=since, until=until)
+        query.closing = 7 if parts[3] == "due" else -1
         state["last"] = query.to_dict()
         _save_search_state(db, uid, state)
         rows, total, page = run_search(db, query, page=0)
@@ -359,6 +356,9 @@ def _handle_search_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> d
     elif action == "b" and len(parts) == 4 and parts[3] == "all":
         saved.boards = None
         saved.board_label = None
+        if saved.department:
+            saved.keywords.insert(0, saved.department)
+            saved.department = ""
     else:
         return _expired_search("만료되었거나 알 수 없는 검색 버튼이에요.")
 
@@ -472,11 +472,16 @@ def _route_input(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: b
         elif not button and not text.startswith("/"):
             if time.time() >= pending["until"]:
                 text = "/expired"
+            elif text.strip("!. ") == "취소":
+                text = "/search" if pending["kind"] == "search" else "/exclude"
             elif pending["kind"] == "search":
                 text = "/search " + text
             else:
                 # Treat '삭제', '초기화', etc. as literal terms when using the add button.
                 text = "/exclude + " + text
+    elif not button and not text.startswith("/"):
+        writing = bool(user["draft"]) and not _load_json_dict(user["draft"]).get("_paused")
+        text = phrases.command(text, writing) or text
     if button and text in ("input:search", "input:exclude"):
         state["awaiting"] = {"kind": text.split(":")[1], "until": time.time() + 600}
         _save_search_state(db, uid, state)
@@ -548,7 +553,7 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     def save(field, value):
         db.execute(f"update people set {field}=? where chat=?", (value, uid))
 
-    if not button and text in ("/pause", "/resume", "/recent"):
+    if not button and text in ("/pause", "/resume", "/recent", "/personal"):
         text, button = text[1:], True
     if button and text == "stop:ask":
         return reply(
@@ -718,8 +723,8 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     hello = "아래에서 할 일을 골라 주세요. 전체 메뉴는 /help 에 있어요."
     if not button and not text.startswith("/") and len(text) <= MAX_PLAIN_SEARCH:
         # Students type "국가근로" right into the chat. Treat it as a search.
-        screen, total = _search(db, user, text)
-        if total:
+        screen, useful = _search(db, user, text)
+        if useful:
             return screen
         hello = f"{quoted(text, '으로', '로')} 찾은 공지가 없어요. {hello}"
     return reply(

@@ -71,6 +71,37 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
+# 대답 전체가 지금 상태를 말할 때만 읽는다. "휴학 안 해요", "내년에 3학년"처럼 다른 말이 섞이면 다시 묻는다.
+_NOW = r"(?:저는|저|지금은?|현재는?|이제|올해)?"
+_IS = r"(?:이에요|이예요|예요|에요|입니다|이요|요|임|어요|습니다|있어요|있습니다|있음|음)?"
+_YEAR_RE = re.compile(rf"{_NOW}([1-6])(?:학년)?(?:재학중)?{_IS}")
+_NEWCOMER_RE = re.compile(rf"{_NOW}(?:신입생|새내기){_IS}")
+_STATUSES = {
+    status: re.compile(rf"{_NOW}(?:{said}){_IS}")
+    for status, said in {
+        "재학": r"재학(?:중|생)?|(?:학교에?)?다니고|(?:학교에?)?다니는중",
+        "휴학": r"휴학(?:중|생|했)?",
+        "군휴학": r"군휴학(?:중|생|했)?|군대에?(?:갔|왔|가있)|군대에?있|군복무중|복무중|군인",
+        "졸업예정": r"졸업예정(?:자|생)?|졸업유예(?:중|생|했)?|졸업을?앞두고|졸업을?앞둔학생|수료(?:생|했)?",
+        "졸업": r"졸업(?:생|했)?",
+        "기타": r"기타",
+    }.items()
+}
+
+
+def _said_year(text: str) -> str:
+    said = re.sub(r"[\s.!~]", "", text)
+    if _NEWCOMER_RE.fullmatch(said):
+        return "1학년"
+    found = _YEAR_RE.fullmatch(said)
+    return f"{found[1]}학년" if found else text
+
+
+def _said_status(text: str) -> str:
+    said = re.sub(r"[\s.!~]", "", text)
+    return next((status for status, pattern in _STATUSES.items() if pattern.fullmatch(said)), text)
+
+
 _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")
 _NO_NAME_RE = re.compile(r"(?:학과|학부|전공|복수전공|부전공|다전공)[은는이가를도]?")
 
@@ -420,11 +451,10 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             text = text.split(":", 1)[1].strip()
         if not text or text.startswith("/") or len(text) > 180:
             return show("아래 버튼을 누르거나 180자 안으로 적어 주세요.")
-        if field == "year" and re.fullmatch("[1-6]", text):
-            text += "학년"
-        if field == "status":
-            text = text.replace(" ", "")
-            text = {"재학생": "재학", "휴학생": "휴학", "졸업생": "졸업"}.get(text, text)
+        if field == "year" and not button:
+            text = _said_year(text)
+        if field == "status" and not button:
+            text = _said_status(text)
         if field in ("year", "status") and text not in CHOICES[field]:
             return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요.")
         if field == "interests":

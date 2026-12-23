@@ -4,7 +4,10 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
+from . import majors
 from .brief import clip
+from .deadline import days_left
+from .interests import topic
 from .messages import reply, time_left
 from .select import PARTICLE_RE, Facts, Notice, match, quoted
 from .store import KST
@@ -26,6 +29,28 @@ _PRESETS: tuple[tuple[str, str, int | None], ...] = (
 )
 
 
+# 평소 말로 적은 기간. "이번 주 장학금"은 최근 7일의 장학금 공지다.
+_PERIOD_WORDS = {
+    "오늘": "오늘",
+    "어제": "어제",
+    "이번주": "7일",
+    "금주": "7일",
+    "최근": "30일",
+    "요즘": "30일",
+    "이번달": "30일",
+}
+# 며칠 안에 마감하는 공지를 찾는가.
+_CLOSING = {"오늘": 0, "내일": 1, "이번달": 30}
+_CLOSING |= dict.fromkeys("이번주 금주 임박 임박한 마감임박 곧 얼마".split(), 7)
+_CLOSING_WORDS = frozenset("안 남은 남은거 되는 하는 인 거 것 까지".split())
+# 무엇을 찾는지 알려 주지 않는 말. 남겨 두면 "공지"라는 글자가 없는 공지가 빠진다.
+_VAGUE = frozenset(
+    "공지 공지사항 소식 글 올라온 새 새로운 최신 뭐 알려줘 알려주세요 보여줘 보여주세요 찾아줘 찾아주세요 "
+    "안녕하세요 혹시 저는 제가 좀 궁금해요 궁금합니다 있어 있어요 있나요 있나 있음 "
+    "언제 언제야 언제까지 언제까지야 언제까지인가요 언제에요 언제예요 언제인가요".split()
+)
+
+
 @dataclass
 class SearchQuery:
     sid: str
@@ -36,6 +61,8 @@ class SearchQuery:
     period_label: str = "전체 기간"
     since: str | None = None
     until: str | None = None
+    closing: int = -1  # 며칠 안에 마감하는 공지만. -1이면 마감일을 보지 않는다.
+    department: str = ""  # 게시판 필터로 바꾼 학과 이름
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -47,6 +74,8 @@ class SearchQuery:
             "period_label": self.period_label,
             "since": self.since,
             "until": self.until,
+            "closing": self.closing,
+            "department": self.department,
         }
 
     @classmethod
@@ -68,6 +97,8 @@ class SearchQuery:
             period_label=str(raw.get("period_label") or "전체 기간"),
             since=str(raw["since"]) if isinstance(raw.get("since"), str) else None,
             until=str(raw["until"]) if isinstance(raw.get("until"), str) else None,
+            closing=raw["closing"] if type(raw.get("closing")) is int else -1,
+            department=str(raw.get("department") or ""),
         )
 
 
@@ -179,6 +210,45 @@ def _parse_period(value: str, today: date) -> tuple[str, str, str | None, str | 
     return None
 
 
+def _spoken(words: list[str]) -> tuple[list[str], str, int]:
+    """기간을 뜻하는 말과 알맹이 없는 말을 덜어 낸다. "오늘 마감"은 올라온 날이 아니라 마감일을 묻는 말이다."""
+    said: list[str] = []
+    for word in words:
+        if said and said[-1] == "이번" and re.fullmatch(r"[주달](?:에|에는|은|는|의|까지\w{0,3})?[?!.,~]*", word):
+            said[-1] += word
+        else:
+            said.append(word)
+    bare = [w.strip("?!.,~") for w in said]
+    # "이번 주에", "오늘은"
+    times = _PERIOD_WORDS.keys() | _CLOSING.keys()
+    bare = [when if (when := re.sub(r"(?:에는|에|은|는|의)$", "", w)) in times else w for w in bare]
+    until = [re.sub(r"까지(?:인|인거|하는)?$", "", w) for w in bare]
+    if any(w.startswith("마감") or (u != w and u in _CLOSING) for w, u in zip(bare, until, strict=True)):
+        within = next((_CLOSING[u] for u in until if u in _CLOSING), -1)
+        if within >= 0:
+            unsaid = _CLOSING.keys() | _VAGUE | _CLOSING_WORDS
+            left = [w for w, b, u in zip(said, bare, until, strict=True) if not {b, u} & unsaid]
+            return [w for w in left if not w.startswith("마감")], "", within
+    period = next((_PERIOD_WORDS[w] for w in bare if w in _PERIOD_WORDS), "")
+    kept = [w for w, b in zip(said, bare, strict=True) if b not in _PERIOD_WORDS and b not in _VAGUE]
+    if len(words) < 2 and not period:
+        return words, "", -1
+    if len(kept) < len(said):
+        # "장학금은 언제까지야"처럼 말로 물었다. 조사를 떼야 그 말이 든 공지를 다 찾는다.
+        kept = [re.sub(r"(?<=\w\w)[은는을를]$", "", w.strip("?!.,~")) for w in kept]
+    return (kept, period, -1) if kept else ([], period or "7일", -1)
+
+
+def _at_department(q: SearchQuery, word: str, catalog_boards: list[dict]) -> SearchQuery | None:
+    """그 학과 게시판에서 찾는다. 공지에는 "컴공"이라고 쓰지 않고, "경영학과"라는 글자는 남의 공지에 더 많다."""
+    major = majors.find(word) if q.boards is None else None
+    names = [str(b["name"]) for b in catalog_boards if major and int(b["id"]) in major.boards]
+    if not major or not names:
+        return None
+    rest = [w for w in q.keywords if w.strip("?!.,~") != word]
+    return replace(q, keywords=rest, boards=names, board_label=major.name, department=word)
+
+
 def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> tuple[SearchQuery | None, str | None]:
     cleaned = raw.replace("\x00", "").strip()
     if not cleaned:
@@ -193,6 +263,7 @@ def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> 
     boards: list[str] | None = None
     board_label: str | None = None
     period, period_label, since, until = "all", "전체 기간", None, None
+    timed = False
 
     for tok in tokens:
         k, sep, v = tok.partition(":")
@@ -211,12 +282,16 @@ def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> 
                     f"기간 '{v}'을 이해하지 못했어요. 예: 기간:7일, 기간:30일, 기간:2주, 기간:2026-12-01~2026-12-19",
                 )
             period, period_label, since, until = parsed
+            timed = True
             continue
         keywords.append(tok)
 
+    keywords, spoken, closing = _spoken(keywords)
+    if spoken and not timed:
+        period, period_label, since, until = _parse_period(spoken, today) or (period, period_label, since, until)
     if len(keywords) > MAX_KEYWORDS:
         return None, f"키워드는 최대 {MAX_KEYWORDS}개까지 입력할 수 있어요."
-    if not keywords and boards is None and since is None and until is None:
+    if not keywords and boards is None and since is None and until is None and closing < 0 and not timed:
         return None, None
     return (
         SearchQuery(
@@ -228,6 +303,7 @@ def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> 
             period_label=period_label,
             since=since,
             until=until,
+            closing=closing,
         ),
         None,
     )
@@ -245,13 +321,22 @@ _LATEST = """id in (
 )"""
 
 
+# 이전 봇의 발송 기록과 요약용 줄은 공지가 아니다.
+_REAL = "title != '' AND key NOT LIKE 'legacy:delivery:%' AND key NOT LIKE 'catchup:%'"
+_TEXT = (
+    "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "
+    "|| ' ' || coalesce(board,'') || ' ' || coalesce(topic,''))"
+)
+
+
+def _days_left(deadline: str, published: str, today: str) -> int | None:
+    return days_left(deadline, published or "", date.fromisoformat(today))
+
+
 def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[list[sqlite3.Row], int, int]:
-    clauses = [_LATEST, "title != ''", "key NOT LIKE 'legacy:delivery:%'", "key NOT LIKE 'catchup:%'"]
+    clauses = [_LATEST, _REAL]
     params: list[object] = []
-    text_expr = (
-        "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "
-        "|| ' ' || coalesce(board,'') || ' ' || coalesce(topic,''))"
-    )
+    text_expr = _TEXT
     for kw in q.keywords:
         like = f"%{_escape_like(kw.lower())}%"
         clause = f"{text_expr} LIKE ? ESCAPE '\\'"
@@ -265,6 +350,10 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
         placeholders = ",".join("?" for _ in q.boards)
         clauses.append(f"board IN ({placeholders})")
         params.extend(q.boards)
+    if q.closing >= 0:
+        db.create_function("days_left", 3, _days_left, deterministic=True)
+        clauses.append("deadline != '' AND days_left(deadline, published, ?) BETWEEN 0 AND ?")
+        params.extend((datetime.now(KST).date().isoformat(), q.closing))
     if q.since:
         clauses.append("published != '' AND published >= ?")
         params.append(q.since)
@@ -281,11 +370,14 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
     phrase = f"%{_escape_like(''.join(q.keywords).lower().replace(' ', ''))}%"
     in_title = " AND ".join(["replace(lower(title), ' ', '') LIKE ? ESCAPE '\\'"] * len(q.keywords)) or "1"
     words = [f"%{_escape_like(kw.lower().replace(' ', ''))}%" for kw in q.keywords]
+    # 마감이 가까운 순서. 물음표 순서도 ORDER BY에 나오는 순서와 같아야 한다.
+    soonest = "days_left(deadline, published, ?), " if q.closing >= 0 else ""
+    order = [datetime.now(KST).date().isoformat()] if soonest else []
     rows = db.execute(
         f"SELECT id, title, board, published, url, summary, deadline FROM posts WHERE {where} "
-        "ORDER BY CASE WHEN replace(lower(title), ' ', '') LIKE ? ESCAPE '\\' THEN 0 "
+        f"ORDER BY {soonest}CASE WHEN replace(lower(title), ' ', '') LIKE ? ESCAPE '\\' THEN 0 "
         f"WHEN {in_title} THEN 1 ELSE 2 END, published DESC, id DESC LIMIT ? OFFSET ?",
-        [*params, phrase, *words, PAGE_SIZE, clamped * PAGE_SIZE],
+        [*params, *order, phrase, *words, PAGE_SIZE, clamped * PAGE_SIZE],
     ).fetchall()
     return rows, total, clamped
 
@@ -297,19 +389,56 @@ def _navigation() -> list[dict[str, str]]:
     ]
 
 
-def forgive(db: sqlite3.Connection, q: SearchQuery) -> tuple[SearchQuery, list[str]]:
+# "감사위원 모집"에서 "모집"만 남겨 찾으면 아무 공지나 나온다.
+_COMMON = frozenset("신청 모집 안내 공고 방법 추천 관련 대상 기간 일정 확인 선발 접수".split())
+
+
+def forgive(db: sqlite3.Connection, q: SearchQuery, catalog_boards: list[dict]) -> tuple[SearchQuery, list[str]]:
     """Rescue a sentence such as "장학금은 언제까지야?": drop particles and words no notice contains."""
-    kept: list[str] = []
+    said = [word.strip("?!.,~ ") or word for word in q.keywords]
+    forms = [list(dict.fromkeys((word, PARTICLE_RE.sub("", word)))) for word in said]
+    # 어떤 말이 함께 나오는지 공지를 한 번만 훑어 알아낸다. 고른 기간과 게시판은 보지 않는다. 넓히면 찾을 수 있어서다.
+    needles = {form: form.lower().replace(" ", "") for each in forms for form in each if form}
+    together: set[frozenset[str]] = set()
+    for (text,) in db.execute(f"SELECT {_TEXT} FROM posts WHERE {_LATEST} AND {_REAL}"):
+        joined = text.replace(" ", "") if any(len(needle) >= 3 for needle in needles.values()) else ""
+        together.add(
+            frozenset(f for f, needle in needles.items() if f.lower() in text or len(needle) >= 3 and needle in joined)
+        )
+    known = frozenset().union(*together)
+    kept = [next((f for f in each if f in known), "") for each in forms]
+    dropped = [word for word, form in zip(said, kept, strict=True) if not form]
+    for word in dropped:
+        there = _at_department(replace(q, keywords=[*filter(None, kept), word]), word, catalog_boards)
+        if there and run_search(db, replace(there, since=None, until=None, closing=-1))[1]:
+            return there, [w for w in dropped if w != word]
+    # 말을 모두 담은 공지가 없으면 주제와 긴 말부터 담아 찾을 수 있는 데까지 찾는다.
+    chosen: set[str] = set()
+    for form in sorted(filter(None, kept), key=lambda f: (not topic(f), f in _COMMON, -len(f))):
+        if any(chosen | {form} <= found for found in together):
+            chosen.add(form)
+    dropped += [form for form in kept if form and form not in chosen]
+    if dropped and all(form in _COMMON or len(form) < 2 for form in chosen):
+        return q, []
+    return replace(q, keywords=[form for form in kept if form in chosen]), dropped
+
+
+def find(
+    db: sqlite3.Connection, q: SearchQuery, catalog_boards: list[dict]
+) -> tuple[SearchQuery, list[sqlite3.Row], int, int, list[str]]:
+    """학과 이름만 말했으면 그 학과 게시판을, 찾은 것이 없으면 너그럽게 다시 찾는다."""
     dropped: list[str] = []
-    for word in q.keywords:
-        bare = word.strip("?!.,~ ")
-        for form in dict.fromkeys((bare, PARTICLE_RE.sub("", bare))):
-            if form and run_search(db, replace(q, keywords=[form]))[1]:
-                kept.append(form)
-                break
-        else:
-            dropped.append(bare or word)
-    return (replace(q, keywords=kept), dropped) if kept else (q, [])
+    if len(q.keywords) == 1 and (there := _at_department(q, q.keywords[0], catalog_boards)):
+        # "교육"처럼 흔한 말이기도 한 별칭은 그 말이 든 공지가 훨씬 적을 때만 학과로 본다.
+        here = run_search(db, replace(there, since=None, until=None, closing=-1))[1]
+        named = re.search(r"(?:과|학부)$", q.keywords[0])
+        if here and (named or here >= 3 * run_search(db, replace(q, since=None, until=None, closing=-1))[1]):
+            q = there
+    rows, total, page = run_search(db, q)
+    if not total and q.keywords:
+        q, dropped = forgive(db, q, catalog_boards)
+        rows, total, page = run_search(db, q)
+    return q, rows, total, page, dropped
 
 
 def help_message(sid: str) -> dict[str, object]:
@@ -326,6 +455,7 @@ def help_message(sid: str) -> dict[str, object]:
                     {"text": "최근 7일 공지", "callback_data": f"srch:q:{sid}:7d"},
                     {"text": "최근 30일 공지", "callback_data": f"srch:q:{sid}:30d"},
                 ],
+                [{"text": "7일 안에 마감하는 공지", "callback_data": f"srch:q:{sid}:due"}],
                 _navigation(),
             ]
         },
@@ -340,7 +470,10 @@ def render_results(
         parts.append(" ".join(q.keywords))
     if q.board_label:
         parts.append(f"게시판:{q.board_label}")
-    parts.append(q.period_label)
+    if q.closing >= 0:
+        parts.append("오늘 마감" if not q.closing else f"{q.closing}일 안에 마감")
+    if q.closing < 0 or q.period != "all":
+        parts.append(q.period_label)
     header = f"🔎 검색 · {' · '.join(parts)}"
     today = datetime.now(KST).date()
 
@@ -403,7 +536,7 @@ def render_results(
         }
         for code, label, _ in _PRESETS
     ]
-    keyboard.extend([period_row, _navigation()])
+    keyboard.extend([period_row, _navigation()] if q.closing < 0 else [_navigation()])
 
     return {
         "text": "\n\n".join(blocks),
