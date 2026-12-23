@@ -274,7 +274,13 @@ MAJORS: tuple[Major, ...] = (
     Major("AI디자인학과", "국제대학", (), (), ("ai디자인",)),
     Major("컴퓨터소프트웨어학과", "국제대학", (), (), ("컴퓨터소프트웨어",)),
     # 상허교양대학
-    Major("KU자유전공학부", "상허교양대학", (509,), ("자유전공학부",), ("자전", "자유전공", "ku자전", "자유전공학부")),
+    Major(
+        "KU자유전공학부",
+        "상허교양대학",
+        (509,),
+        ("자유전공학부",),
+        ("자전", "자유전공", "ku자전", "자유전공학부", "무전공"),
+    ),
 )
 COLLEGES = frozenset(c for m in MAJORS for c in m.colleges)
 
@@ -286,7 +292,10 @@ for _group in (lambda m: (m.name,), lambda m: (m.next_name,), lambda m: m.aliase
             if _word:
                 _BY_KEY.setdefault(_key(_word), _major)
 
-_FILLER_RE = re.compile(r"^건국대(?:학교)?|(?:입니다|이에요|예요|이요|학생|재학생|다녀요|재학중|재학|전공자)$")
+_FILLER_RE = re.compile(
+    r"^건국대(?:학교)?|(?:입니[다당]|이?[에예][요여]|이요|인데요?|"
+    r"학생|재학생|다녀요|재학중|재학|전공자|(?<=[과부공])(?:[을를은는이가의에임]|이고))$"
+)
 _DOTTED = {
     n: re.compile("".join(f"[{_DOTS}/]?" if c in _DOTS else re.escape(c) for c in n))
     for m in MAJORS

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from . import majors
+from . import interests, majors
 from .brief import brief
 from .deadline import conflict, find_deadline, tidy
 from .grade import possible
@@ -165,80 +165,9 @@ _COOLDOWN_AUTH_SEC = 3600.0
 _api_cooldown: dict[tuple[int, str], float] = {}
 _api_cooldown_dbs: dict[tuple[int, str], sqlite3.Connection] = {}
 
-_BIO_STOPWORDS = frozenset(
-    {
-        "안녕하세요",
-        "건국대",
-        "건국대학교",
-        "대학교",
-        "대학",
-        "학생",
-        "학생입니다",
-        "재학",
-        "재학생",
-        "재학중",
-        "공지",
-        "공지사항",
-        "안내",
-        "관련",
-        "대한",
-        "있는",
-        "있어요",
-        "싶어요",
-        "합니다",
-        "입니다",
-        "관심",
-        "정보",
-        "소식",
-        "모집",
-        "신청",
-        "전공",
-        "학년",
-        "학과",
-        "학부",
-        "받고",
-        "원해요",
-        "알림",
-        "부탁",
-        "부탁드려요",
-        "잘부탁",
-        "준비",
-        "준비중",
-        "준비하고",
-        "예정",
-        "예정입니다",
-        "계획",
-        "희망",
-        "희망합니다",
-        "생각",
-        "현재",
-        "내년",
-        "올해",
-        "작년",
-        "이번",
-        "다음",
-        "학기",
-        "방학",
-        "참여",
-        "참여하고",
-        "위해",
-        "통해",
-        "그리고",
-        "하고",
-        "싶습니다",
-        "있습니다",
-        "찾고",
-        "관심있는",
-        "관심이",
-        "많아요",
-        "많습니다",
-        "좋아해요",
-        "좋아합니다",
-        "중입니다",
-        "중이에요",
-        "예요",
-        "이에요",
-    }
+# "부탁드립니다", "열심히"처럼 말을 잇거나 맺는 낱말. 공지 본문에도 늘 나와서 주제로 찾으면 아무 공지나 걸린다.
+_NOT_A_TOPIC_RE = re.compile(
+    r"(?:니다|니당|[어아여해예에세네데구죠]요|지만|는데|면서|있음|없음|싶음|하고|싶고|보고|받고|하며|위한|히)$"
 )
 PARTICLE_RE = re.compile(r"(?<=[가-힣]{2})(?:으로|에서|을|를|이|가|은|는|에|의|와|과|도|로)$")
 
@@ -297,7 +226,15 @@ _SCHOOL_YEAR_RE = re.compile(
     r"(?:초등(?:학교|학생)?|(?:중|고등|중고등)(?:학교|학생))\s*(?:[1-6](?:학년)?\s*[~∼～,·-]\s*)*[1-6]\s*학년"
 )
 _GRADUATE_RE = re.compile(r"대학원(?:생|\s*(?:재학|재적|신입|입학|과정|연구))|석사|박사")
-_UNDERGRAD_RE = re.compile(r"학부|대학생|(?<!대학원)(?<!대학원 )재학생|학사\s*(?:및|,|·|/|과정|학위)")
+# "4+1학석사연계과정"과 "석사예약입학제"는 학부생이 미리 지원하는 제도다. "공학석사"의 "학석"은 아니다.
+_UNDERGRAD_RE = re.compile(
+    r"학부|대학생|(?<!대학원)(?<!대학원 )재학생|학사\s*(?:및|,|·|/|과정|학위)|(?<![가-힣])학\s*[·,]?\s*석|예약\s*입학"
+)
+# 단과대 게시판에 함께 올라오는 학교 소식. 학생이 할 일은 없다.
+_COLLEGE_NEWS_RE = re.compile(
+    r"^(?!.*(?:안내|모집|신청|접수|공고|선발|참가|참여|개최))"
+    r"(?:건국대(?:학교)?(?:\s[^,\[]{0,25})?\s*,|.*교수\w*\s*,.*(?:수상|표창|선정))"
+)
 _FOREIGNER_RE = re.compile(
     r"재(?:일|외)\s*(?:동포|국민|한국인)|외국인\s*(?:유학생|학생|특별\s*전형|전형|신입생)|유학생\s*(?:장학|전용|대상)"
 )
@@ -596,15 +533,17 @@ def _contains_term(haystack: str, term: str) -> bool:
     return bool(re.search(r"(?<![가-힣])" + re.escape(term), haystack, re.IGNORECASE))
 
 
+@lru_cache(maxsize=4096)
+def _term_re(needle: str) -> re.Pattern[str]:
+    if not (needle.isascii() and needle[0].isalpha()):
+        return re.compile(re.escape(needle))
+    return re.compile("(?<![a-z])" + re.escape(needle) + ("(?![a-z])" if len(needle) <= 3 else ""))
+
+
 def has_term(haystack: str, term: str) -> bool:
     """Match a user keyword in a casefolded haystack. "AI" must not match "email"."""
     needle = term.strip().casefold()
-    if not needle:
-        return False
-    if not (needle.isascii() and needle[0].isalpha()):
-        return needle in haystack
-    tail = "(?![a-z])" if len(needle) <= 3 else ""
-    return re.search("(?<![a-z])" + re.escape(needle) + tail, haystack) is not None
+    return bool(needle) and _term_re(needle).search(haystack) is not None
 
 
 def notice_haystack(n: Notice, topic: str = "") -> str:
@@ -616,7 +555,9 @@ def _bio_terms(bio: str) -> list[str]:
     for word in re.findall(r"[가-힣A-Za-z0-9]{2,}", bio):
         stem = PARTICLE_RE.sub("", word)
         # "3학년", "2026년", "1학기" describe the person, not a topic.
-        if word in _BIO_STOPWORDS or stem in _BIO_STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
+        if word in interests.STOPWORDS or stem in interests.STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
+            continue
+        if _NOT_A_TOPIC_RE.search(word):
             continue
         terms.extend(dict.fromkeys((word, stem)))
     return terms
@@ -946,8 +887,13 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     for m, terms in major_term_sets:
         if not matched_major and any(_contains_term(n.board, t) or _contains_term(title, t) for t in terms):
             matched_major = m
-    if n.college != "대학 공통" and not (matched_major or subscribed or p.get("college") == n.board):
+    colleges = {c for _m, found in known if found for c in found.colleges} | {str(p.get("college") or "")} - {""}
+    if n.college != "대학 공통" and not (matched_major or subscribed or n.board in colleges):
         return refused
+    idle = _COLLEGE_NEWS_RE.search(n.title) or _NOT_FOR_STUDENTS_RE.search(n.title)
+    if not matched_major and n.college != "대학 공통" and n.board in colleges and not idle:
+        # 사범대학과 공과대학 게시판. 교육실습처럼 그 단과대 학생이 꼭 알아야 할 글이 올라온다.
+        matched_major = n.board
 
     a = _read_audience(n.title, n.body, f.audience, n.published)
     if major_term_sets and a.excluded_majors:
@@ -955,7 +901,6 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
             return refused
     if names and a.majors and not user_terms & a.majors:
         return refused
-    colleges = {c for _m, found in known if found for c in found.colleges} | {str(p.get("college") or "")} - {""}
     if a.colleges and colleges and not colleges & a.colleges and not user_terms & a.majors:
         return refused
 
@@ -988,8 +933,7 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     if status and status in excluded_states:
         return refused
 
-    interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
-    about = " ".join((raw_major, *interests, str(p.get("bio") or "")))
+    about = " ".join((raw_major, *(str(t) for t in p.get("interests") or []), str(p.get("bio") or "")))
     if a.graduate_only and year_num in (1, 2, 3, 4) and not re.search(r"대학원|석사|박사", about):
         return refused
     if a.foreigner_only and not re.search(r"외국인|유학생", about):
@@ -1028,10 +972,18 @@ def quoted(word: str, closed: str, opened: str) -> str:
     return f"‘{word}’{closed if 0 <= last < 11172 and last % 28 else opened}"
 
 
+def _wanted(p: dict) -> list[str]:
+    """관심 분야로 적은 말이 뜻하는 주제와 찾을 말. 예전에 문장째 저장한 관심사도 여기서 읽는다."""
+    terms = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
+    return list(dict.fromkeys(word for term in terms for word in interests.read(term)))
+
+
 def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
     topic = _TOPICS.get(term)
     if topic is None:
-        return has_term(haystack, term)
+        # "심리 상담"은 "심리상담"도 찾는다.
+        spaced = " " in term and re.search(r"\s*".join(map(re.escape, term.casefold().split())), haystack)
+        return bool(spaced) or has_term(haystack, term)
     if _NOT_FOR_STUDENTS_RE.search(n.title):
         return False
     if topic.search(f"{n.title} ; {f.topic}"):
@@ -1057,14 +1009,18 @@ def _match(p: dict, n: Notice, f: Facts) -> str:
     if not ok:
         return ""
     if matched_major:
-        return f"설정한 학과({matched_major[:24]}) 관련 공지예요."
-    interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
-    for term in interests:
+        kind = "단과대" if matched_major.endswith("대학") else "학과"
+        return f"설정한 {kind}({matched_major[:24]}) 관련 공지예요."
+    for term in _wanted(p):
         if _interested(term, n, f, haystack):
             return f"관심 분야 {quoted(term[:24], '과', '와')} 관련된 공지예요."
     bio = str(p.get("bio") or "")
+    subject = f"{n.title} {n.board} {f.topic}".casefold()
     for word in _bio_terms(bio):
-        if has_term(haystack, word):
+        topic = interests.topic(word)
+        # 소개는 스쳐 가듯 적은 말이라, 본문에 한 번 나온 것만으로는 그 이야기를 하는 공지로 보지 않는다.
+        about = has_term(subject, word) or len(_term_re(word.casefold()).findall(n.body.casefold())) > 1
+        if _interested(topic, n, f, haystack) if topic else about:
             return f"자기소개에 적은 {quoted(word[:24], '과', '와')} 관련 있어요."
     if _is_core_academic_match(n, allowed_years, allowed_states, year_num, status):
         return "등록한 학년·학적에 해당하는 핵심 학사 공지예요."
@@ -1079,10 +1035,10 @@ def candidate(p: dict, n: Notice, f: Facts) -> bool:
     if not any(ok for ok, *_rest in checked):
         return False
     haystack = checked[0][-1] or notice_haystack(n, f.topic)
-    interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
-    if any(has_term(haystack, term) for term in interests):
+    wanted = _wanted(p)
+    if any(has_term(haystack, term) for term in wanted):
         return True
-    user_text = " ".join((*interests, str(p.get("bio") or "")))
+    user_text = " ".join((*wanted, str(p.get("bio") or "")))
     if not user_text.strip():
         return False
     notice_text = f"{n.title} {n.board} {f.topic} {f.summary}"
@@ -1093,6 +1049,7 @@ def profile_payload(p: dict) -> dict[str, object]:
     """Anonymized profile fields for Gemini matching (no chat_id)."""
     return {
         "major": str(p.get("major") or "").strip(),
+        "college": str(p.get("college") or "").strip(),
         "year": str(p.get("year") or "").strip(),
         "status": str(p.get("status") or "").strip(),
         "interests": sorted({str(t).strip() for t in (p.get("interests") or []) if str(t).strip()}),

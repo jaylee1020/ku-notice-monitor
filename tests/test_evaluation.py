@@ -105,6 +105,76 @@ def test_college_only_notices_reach_that_college():
     assert not match(person("경영학과", "2학년", "재학", "장학"), n, Facts(""))
 
 
+def college_notice(title: str, board: str, body: str = "") -> Notice:
+    key = {"사범대학": "495:1", "공과대학": "755:1"}[board]
+    return Notice(key, title, board, "2026-12-15", "https://www.konkuk.ac.kr/1", body, board)
+
+
+@pytest.mark.parametrize(
+    "title,board,major,other",
+    [
+        ("사범대학 재학생 교육실습영역 이수기준학점 변경 안내", "사범대학", "교육공학과", "컴퓨터공학부"),
+        ("[교육실습] 2027학년도 교육실습 협력학교 신청 안내 (2차)", "사범대학", "교육학과", "수학과"),
+        ("2026 한국공학한림원 차세대공학리더 YEHS 선발 안내", "공과대학", "전기전자공학부", "경영학과"),
+        ("「2026년 AI동행 프로젝트」 자율탐구 청년멘토 모집 안내", "공과대학", "사회환경공학부", "교육공학과"),
+        ("건국대 공과대학, 재학생 멘토 모집", "공과대학", "전기전자공학부", "경영학과"),
+        # "교수"와 "선정"이 있어도 학생이 신청하는 글
+        ("지도교수 추천 장학생 선정 안내", "공과대학", "전기전자공학부", "경영학과"),
+    ],
+)
+def test_college_board_notices_reach_every_student_of_the_college(title, board, major, other):
+    """관심 단어가 하나도 맞지 않아도 자기 단과대 게시판의 안내는 받아야 한다."""
+    n = college_notice(title, board)
+    assert match(person(major, "3학년", "재학", "창업"), n, Facts("")) == f"설정한 단과대({board}) 관련 공지예요."
+    assert not match(person(other, "3학년", "재학", "창업"), n, Facts(""))
+    # 복수전공한 단과대의 글도 받는다.
+    both = {**person(other, "3학년", "재학", "창업"), "major": f"{other}, {major}"}
+    assert match(both, n, Facts(""))
+
+
+def test_every_department_hears_from_its_own_college():
+    """학과 게시판이 따로 있는 학과도 단과대 게시판에서 빠지지 않는다."""
+    for college in ("사범대학", "공과대학"):
+        n = college_notice("2027학년도 1학기 학생 간담회 참여 신청 안내", college)
+        members = [m.name for m in majors.MAJORS if college in m.colleges]
+        assert len(members) >= 7
+        assert [name for name in members if not match(person(name, "2학년", "재학", "창업"), n, Facts(""))] == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "건국대 심정욱 교수, 미국콘크리트학회 최고 권위 ‘와슨 메달 최우수논문상’ 수상",
+        "건국대 주지봉 교수, 화학산업 발전 공로로 산업통상부 장관 표창",
+        "건국대, ‘QS 세계대학평가 2위’ 임페리얼칼리지 런던과 협력 나서",
+        "건국대 연구팀, 차세대 배터리 기술 개발",
+        "건국대학교 홍길동 교수, 세계 상위 연구자 선정",
+        # 학생이 신청할 수 없는 글
+        "2027학년도 1학기 공과대학 시간강사 채용 공고",
+        "공과대학 실습동 환경개선 공사 입찰 공고",
+    ],
+)
+def test_college_news_is_not_a_notice_for_students(title):
+    assert not match(person("전기전자공학부", "3학년", "재학", "창업"), college_notice(title, "공과대학"), Facts(""))
+
+
+@pytest.mark.parametrize(
+    "title,sent",
+    [
+        # 학부생이 미리 지원하는 제도
+        ("2027학년도 전기 4+1학석사연계과정 신입학 모집 안내", True),
+        ("2026학년도 2학기 ‘공과대학 학·석·박사통합연계과정’ 예비선발 모집 안내", True),
+        ("2027학년도 전기 석사예약입학제 신입학 및 예비선발 모집 안내", True),
+        # 이미 대학원생이어야 하는 제도
+        ("2027학년도 전기 석·박사통합과정 전환 예비선발 모집 안내", False),
+        ("공학석사 학위논문 제출 안내", False),
+    ],
+)
+def test_programmes_that_undergraduates_join_early(title, sent):
+    n = notice(title, board="사회환경공학부")
+    assert bool(match(person("사회환경공학부", "4학년", "재학", "봉사"), n, Facts(""))) is sent
+
+
 def test_reason_uses_the_right_particle():
     assert "‘봉사’와" in match(person("", "", "", "봉사"), notice("봉사 모집"), Facts(""))
     assert "‘인턴’과" in match(person("", "", "", "인턴"), notice("인턴 모집"), Facts(""))
