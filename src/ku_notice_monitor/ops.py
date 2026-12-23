@@ -401,6 +401,17 @@ def write_heartbeat(path: Path, payload: dict[str, object]) -> None:
         raise
 
 
+def starting_since(path: Path | None) -> float:
+    """켜지다가 거듭 죽는 봇도 기록은 늘 새것이다. 처음 켜기 시작한 때를 이어받아 헤매는 시간을 잰다."""
+    now = time.time()
+    try:
+        before = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return now
+    since = before.get("since") if isinstance(before, dict) and before.get("status") == "starting" else None
+    return float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) else now
+
+
 def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     """Collect read-only operational metrics from a v2 database connection."""
     tables = _table_names(db)
@@ -476,11 +487,14 @@ def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     }
 
 
-def _crawl_issues(heartbeat: dict[str, object]) -> list[str]:
+def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
     """A fresh heartbeat only means that the process ran. Also check that it reads the boards."""
     if heartbeat.get("status") == "stopped":
         return ["봇이 멈춰 있습니다. 직접 멈춘 것이 아니라면 로그에서 까닭을 보고 다시 시작하세요"]
     issues = []
+    began = heartbeat.get("since")
+    if heartbeat.get("status") == "starting" and isinstance(began, (int, float)) and time.time() - began > max_stale:
+        issues.append("봇이 켜지다가 거듭 멈추는 것 같습니다. 아직 게시판을 한 바퀴도 읽지 못했습니다. 로그를 보세요")
     ok, failed = heartbeat.get("boards_ok"), heartbeat.get("boards_failed")
     if isinstance(ok, int) and isinstance(failed, int) and 0 < failed >= ok:
         issues.append(f"게시판 {ok + failed}개 가운데 {failed}개를 읽지 못했습니다. 네트워크와 학교 사이트를 보세요")
@@ -553,7 +567,7 @@ def health_check(
                     issues.append("하트비트 파일 형식이 올바르지 않습니다")
                 else:
                     heartbeat = parsed
-                    issues.extend(_crawl_issues(parsed) + _chat_issues(parsed))
+                    issues.extend(_crawl_issues(parsed, max_stale_sec) + _chat_issues(parsed))
                     raw_ts = parsed.get("ts")
                     if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
                         issues.append("하트비트 ts 필드가 누락되었거나 올바르지 않습니다")

@@ -146,6 +146,31 @@ def test_notices_queued_before_the_rule_or_before_a_new_setting_are_pulled_forwa
     assert student.db.execute("select due from mail where sent is null").fetchone()[0] == monday
 
 
+def test_changing_the_digest_after_a_failed_attempt_keeps_the_notice_early(clock):
+    student = Student("weekly", 9)
+    student.post(1, "동계 재단 장학생 모집", "신청기간: 2026. 12. 11. 18:00까지")
+    student.db.execute("update mail set attempts=1,due=-?", (TUESDAY.timestamp() + 4,))
+    student.say("/digest weekly 월 12")
+    assert ["먼저 보내요" in m["text"] for m in student.receive()] == [True]
+
+
+def test_rest_of_a_long_digest_stays_in_the_digest(clock):
+    student = Student("weekly", 9)
+    student.db.execute("update people set mode='daily'")
+    for number in range(30):
+        student.post(number, f"{number}호 재단 장학생 모집 " + "가" * 100, "신청기간: 2026. 12. 18.까지\n" + "나" * 200)
+    student.db.execute("update people set mode='weekly'")
+    monday = datetime(2026, 12, 14, 9, 0, 1, tzinfo=KST)
+    student.db.execute("update mail set due=?", (monday.timestamp() - 1,))
+    got = []
+    for second in range(8):
+        clock(monday.replace(second=second + 1))
+        hurry(student.db)
+        got += student.receive()
+        hurry(student.db)
+    assert len(got) > 1 and all(m["text"].startswith("📬") for m in got)
+
+
 def test_closed_notice_does_not_claim_to_be_early(clock):
     student = Student("weekly", 9)
     student.post(1, "동계 재단 장학생 모집", "신청기간: 2026. 12. 11. 18:00까지")

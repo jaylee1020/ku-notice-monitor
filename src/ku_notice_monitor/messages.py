@@ -74,7 +74,7 @@ def card(
         left = time_left(deadline, published or "", today or datetime.now(KST).date())
         lines.append(f"⏰ 마감 · {deadline[:100]}{left}")
         if early and "지났어요" not in left:
-            lines.append("다음 요약 전에 마감해서 먼저 보내요.")
+            lines.append("마감이 가까워 요약보다 먼저 보내요.")
     if summary and summary.strip() != title.strip():
         lines.extend(["", summary[:900]])
     else:
@@ -163,7 +163,7 @@ def notification_check(user: sqlite3.Row, registered: bool) -> dict:
     else:
         reason = "설정한 조건에 맞는 새 공지가 있을 때만 보내드려요."
         if user["mode"] in ("daily", "weekly"):
-            reason += " 요약 시각에 모아서 보내고, 그 전에 마감하는 공지만 바로 보내요."
+            reason += " 요약 시각에 모아서 보내고, 요약 날이나 그 전에 마감하는 공지는 바로 보내요."
         start, end = user["start"], user["end"]
         hour = datetime.now(KST).hour
         if start is not None and end is not None and (hour - start) % 24 < (end - start) % 24:

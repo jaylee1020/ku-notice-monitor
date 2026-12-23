@@ -86,6 +86,8 @@ def _notify(result: dict[str, Any], db_path: Path) -> None:
 
 def _cmd_health(args: argparse.Namespace) -> int:
     hb_path = args.heartbeat if args.heartbeat is not None else _default_heartbeat_path(args.db)
+    if args.notify and hb_path is None:
+        raise ValueError("HEARTBEAT_PATH가 비어 있으면 봇이 멈춰도 알 수 없습니다. 그 줄을 지우고 봇을 다시 켜세요")
     result = health_check(args.db, heartbeat_path=hb_path, max_stale_sec=args.max_stale)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

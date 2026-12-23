@@ -181,7 +181,7 @@ kubot scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days N]
 */30 * * * * cd /opt/ku-notice-monitor && /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python scripts/ops.py health --notify > /var/lib/ku-notice-monitor/health.log 2>&1
 ```
 
-`--notify`는 봇 프로세스를 거치지 않고 직접 보내므로 봇이 멈춰도 알림이 온다. 같은 문제는 하루에 한 번만 다시 알린다. 서버 자체가 꺼지거나 인터넷이 끊기면 알림도 오지 않는다. 알린 내용은 `<DATABASE_PATH>.alert.json`에 남는다.
+`--notify`는 봇 프로세스를 거치지 않고 직접 보내므로 봇이 멈춰도 알림이 온다. 같은 문제는 하루에 한 번만 다시 알린다. 디스크가 가득 차 알린 내용을 적지 못하면 점검할 때마다 알린다. 서버 자체가 꺼지거나 인터넷이 끊기면 알림도 오지 않는다. 알린 내용은 `<DATABASE_PATH>.alert.json`에 남는다.
 
 `prune`은 봇 실행 중 24시간마다 자동으로 수행되지만, 보관 기간을 달리 조정하려면 `scripts/ops.py prune`을 수동 실행할 수 있다.
 

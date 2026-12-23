@@ -11,7 +11,7 @@ import pytest
 
 from ku_notice_monitor import __main__ as runtime
 from ku_notice_monitor.dialog import handle
-from ku_notice_monitor.ops import alert_operator, health_check, write_heartbeat
+from ku_notice_monitor.ops import alert_operator, health_check, starting_since, write_heartbeat
 from ku_notice_monitor.store import connect
 from scripts import ops as ops_cli
 from scripts import preflight
@@ -159,6 +159,23 @@ class TestAlerts:
         with pytest.raises(OSError):
             server(offline, status="stopped")
         assert server(status="stopped")
+
+    def test_notices_a_bot_that_dies_again_and_again_while_starting(self, server, tmp_path, monkeypatch):
+        """메모리가 모자라 강제로 꺼지면 멈췄다는 기록도 남지 않는다."""
+        begun, told = time.time(), []
+        for minutes in range(0, 120, 5):
+            monkeypatch.setattr(time, "time", lambda now=begun + minutes * 60: now)
+            told += server(status="starting", boards_ok=0, since=starting_since(tmp_path / "beat.json"))
+        assert len(told) == 1 and "거듭 멈추는" in told[0]
+        assert "다시 정상" in server(status="ok")[0]
+        monkeypatch.setattr(time, "time", lambda: begun + 9 * 86400)
+        assert starting_since(tmp_path / "beat.json") == begun + 9 * 86400
+
+    def test_refuses_to_watch_without_a_heartbeat(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("HEARTBEAT_PATH", "")
+        monkeypatch.setenv("OPERATOR_CHAT_ID", "77")
+        assert ops_cli.main(["health", "--db", str(tmp_path / "a.sqlite3"), "--notify"]) == 1
+        assert "HEARTBEAT_PATH" in capsys.readouterr().err
 
     def test_command_line_needs_a_chat_number(self, tmp_path, monkeypatch, capsys):
         path = tmp_path / "ku-v2.sqlite3"

@@ -21,7 +21,7 @@ from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cu
 from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
-from .ops import prune_runtime_tables, setup_logging, write_heartbeat
+from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
 from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -369,6 +369,7 @@ async def run(db: sqlite3.Connection) -> None:
         hb_path,
         {
             "status": "starting",
+            "since": starting_since(hb_path),
             "boards_ok": 0,
             "boards_failed": 0,
             "crawl_duration_sec": 0.0,
