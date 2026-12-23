@@ -17,7 +17,8 @@ import aiohttp
 
 from . import majors
 from .brief import brief
-from .deadline import BY_GRADE, find_deadline
+from .deadline import conflict, find_deadline, tidy
+from .revise import STORED_LEN, what_changed
 from .store import KST, next_digest_due
 
 _FAMILIES: tuple[tuple[str, ...], ...] = (
@@ -278,6 +279,14 @@ _PERSON = (
     r"신입생|편입생|대학원생|[1-6]학년(?:생)?(?!\s*도))"
 )
 _PERSON_LIST_RE = re.compile(rf"({_PERSON}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})+)\s*{_NEGATED}")
+_SEMESTER = (
+    r"[1-6]\s*학년\s*[12]\s*학기(?:\s*(?:[~∼～〜,·ㆍ/-]|및|또는|부터)\s*(?:[1-6]\s*학년\s*)?[12]\s*학기)*"
+    r"(?:\s*(?:이상|이후|까지))?\s*(?P<who>(?:재학생|휴학생|학생|이수자|등록자)?)"
+)
+_SEMESTER_LIMIT_RE = re.compile(
+    rf"(?P<before>(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*)*){_SEMESTER}"
+    rf"(?P<after>(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})*)\s*(?P<no>{_NEGATED})"
+)
 # 프로필로 판단할 수 없는 말. 목록 사이에 끼면 뒤의 "휴학생 불가"를 읽지 못한다.
 _NOISE_RE = re.compile(
     r"\s*(?:(?:[,·ㆍ/]|및)\s*)?(?:초과\s*학기|학기\s*초과|추가\s*학기)(?:생|자)?|20\d\d년\s*\d{1,2}월\s*(?=졸업)"
@@ -297,6 +306,12 @@ _FOR_LOCALS_RE = re.compile(
 _TEACHING_RE = re.compile(r"교직|교원\s*자격|교육\s*실습")
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
 _REPOST_WINDOW_DAYS = 30
+# 제목에서 이 말이 새로 보이면 같은 공지라도 새 소식이다.
+_TITLE_NEWS_RE = re.compile(
+    r"취소|연장|연기|중단|변경|정정|종료|재공고|재모집|추가(?:모집|선발|신청|접수)|(?:조기|모집|접수|신청)마감"
+    r"|(?<=[\[(])(?:마감|추가)(?=[\])])"
+)
+_MAJOR_BOARDS = {str(board) for major in majors.MAJORS for board in major.boards}
 _REPOST_MIN_BODY = 40
 _REPOST_MIN_TITLE = 8
 _REPOST_OVERLAP = 0.6
@@ -313,6 +328,8 @@ class Notice:
     body: str = ""
     college: str = "대학 공통"
     published_at: float | None = None
+    # 본문이 앞부분만 있다. RSS는 300자에서 자른다.
+    cut: bool = False
 
 
 @dataclass
@@ -562,7 +579,10 @@ async def analyze(db: sqlite3.Connection, http: aiohttp.ClientSession, n: Notice
                 audience = (result.get("audience") or "").strip()
                 return Facts(
                     summary[:180] or fallback.summary,
-                    dl[:60] if dl and _grounded(dl, text) else fallback.deadline,
+                    # 남은 날과 중복 글 비교가 되도록 같은 모양으로 적는다. "상시"나 "1차·2차"는 그대로 둔다.
+                    tidy(dl, n.published) or dl[:60]
+                    if dl and _grounded(dl, text)
+                    else fallback.deadline,
                     topic[:30],
                     audience if audience and _grounded(audience, text) else "",
                 )
@@ -811,13 +831,27 @@ class Audience:
     teaching: bool
 
 
+def _drop_semesters(text: str) -> str:
+    """"4학년 2학기 재학생 제외"는 4학년 1학기를 막지 않는다. 프로필로는 학기를 알 수 없으니 막지 않고 보낸다."""
+
+    def others(m: re.Match[str]) -> str:
+        before, after = m["before"], ", ".join(re.findall(_PERSON, m["after"]))
+        # "졸업예정자, 4학년 2학기 재학생 제외"의 졸업예정자는 제외지만, "재학생, 4학년 2학기 제외"의 재학생은
+        # 대상일 수 있다. 어느 쪽인지 모르면 대상으로도 제외로도 읽지 않는다.
+        if m["who"] and not re.search(r"재학생|학년", before):
+            after = ", ".join([*re.findall(_PERSON, before), *([after] if after else [])])
+        return f" ; {after} {m['no']}" if after else " "
+
+    return _SEMESTER_LIMIT_RE.sub(others, text)
+
+
 def _split_people(m: re.Match[str]) -> str:
     return " ; ".join(f"{word} 제외" for word in re.findall(_PERSON, m[1]))
 
 
 @lru_cache(maxsize=512)
 def _read_audience(title: str, body: str, stated: str, published: str) -> Audience:
-    text = f"{title} {body}"
+    text, stated = _drop_semesters(f"{title} {body}"), _drop_semesters(stated)
     # ";" keeps separate mentions apart. "재학생" followed by "제외 시 ..." is not "재학생 제외".
     clauses = [stated] if stated else _AUDIENCE_RE.findall(text)
     if not stated:
@@ -1267,6 +1301,10 @@ def _title_key(title: str) -> str:
     return re.sub(r"안내|공고|공지|시행|[\W_]+", "", text).casefold()
 
 
+def _title_news(title: str) -> set[str]:
+    return set(_TITLE_NEWS_RE.findall("".join(title.split())))
+
+
 def _same_text(a: str, b: str) -> bool:
     """짧은 글의 대부분이 긴 글에 들어 있고 차수와 날짜가 어긋나지 않으면 옮겨 적은 글이다."""
     short, long = sorted((a, b), key=len)
@@ -1275,6 +1313,11 @@ def _same_text(a: str, b: str) -> bool:
     # 같은 양식을 다시 쓰는 "11월 상담 안내"와 "12월 상담 안내"는 날짜가 다르다. 끝은 숫자가 잘렸을 수 있다.
     marks = _REPOST_MARK_RE.findall(short[:-8] if len(short) < len(long) else short)
     return kept >= _REPOST_OVERLAP and set(marks) <= set(_REPOST_MARK_RE.findall(long))
+
+
+def _is_major_board(key: str, name: str | None) -> bool:
+    """사범대학처럼 여러 학과가 함께 쓰는 단과대 게시판은 학과 게시판이 아니다."""
+    return key.partition(":")[0] in _MAJOR_BOARDS and name not in majors.COLLEGES
 
 
 def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") -> set[int]:
@@ -1297,20 +1340,31 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
     chats: set[int] = set()
     window = timedelta(days=_REPOST_WINDOW_DAYS)
     for row in db.execute(
-        "select id,key,title,deadline from posts where published between ? and ? and title!=''",
+        "select id,key,title,board,deadline,published,cut from posts where published between ? and ? and title!=''",
         ((day - window).isoformat(), (day + window).isoformat()),
     ).fetchall():
         key = str(row["key"])
         if key.partition("#rev:")[0] == base or not key[:1].isdigit() or _title_key(row["title"]) != title:
             continue
-        stored = db.execute("select body from posts where id=?", (row["id"],)).fetchone()["body"]
-        other = "".join(str(stored or "").split())
+        if _title_news(n.title) - _title_news(row["title"]):
+            continue
+        if conflict((deadline, n.published), (row["deadline"], row["published"])):
+            continue
+        stored = str(db.execute("select body from posts where id=?", (row["id"],)).fetchone()["body"] or "")
+        other = "".join(stored.split())
         if min(len(body), len(other)) >= _REPOST_MIN_BODY:
             same = _same_text(body, other)
         else:
-            same = len(title) >= _REPOST_MIN_TITLE and key.partition(":")[0] != base.partition(":")[0]
-        dates = {d for d in (deadline, row["deadline"]) if d and d != BY_GRADE}
-        if not same or len(dates) > 1:
+            # 학과마다 올리는 "수강신청 안내"는 제목이 같아도 서로 다른 글이다. 한쪽은 공통 게시판이어야 한다.
+            shared = not (_is_major_board(key, row["board"]) and _is_major_board(base, n.board))
+            same = len(title) >= _REPOST_MIN_TITLE and shared and key.partition(":")[0] != base.partition(":")[0]
+        if same and base != n.key:
+            # 고친 글은, 받은 글을 끝까지 견줘 고친 내용이 이미 있을 때만 다시 보내지 않는다.
+            whole = row["cut"] == 0 and len(stored) < STORED_LEN
+            same = whole and not what_changed(
+                n.title, stored, n.title, n.body, n.published, row["deadline"] or "", False, n.cut
+            )
+        if not same:
             continue
         chats.update(
             int(m["chat"])
@@ -1332,8 +1386,8 @@ def publish(
     with db:
         post = db.execute(
             "insert or ignore into posts"
-            "(key,title,board,published,url,summary,deadline,fingerprint,body,topic,audience) "
-            "values(?,?,?,?,?,?,?,?,?,?,?)",
+            "(key,title,board,published,url,summary,deadline,fingerprint,body,topic,audience,cut) "
+            "values(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 n.key,
                 n.title,
@@ -1343,9 +1397,10 @@ def publish(
                 f.summary,
                 f.deadline,
                 fingerprint,
-                n.body[:2000],
+                n.body[:STORED_LEN],
                 f.topic,
                 f.audience,
+                n.cut,
             ),
         )
         if not post.rowcount or baseline:

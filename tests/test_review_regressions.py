@@ -466,6 +466,7 @@ def _enrich(body, html):
     reader = AsyncMock()
     reader.fetch.return_value = (f'<div class="artclView">{html}</div>'.encode(), "", "")
     n = _notice(body=body)
+    n.cut = len(body) >= crawl._RSS_CUT_LEN  # parse() decides this from the raw description.
     asyncio.run(crawl._enrich_body(reader, n))
     return n, reader
 

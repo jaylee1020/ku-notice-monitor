@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .brief import brief
 from .catchup import CatchupSession
-from .revise import what_changed
+from .revise import STORED_LEN, what_changed
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -36,7 +36,7 @@ _CHARSET_RE = re.compile(
     rb"""(?:encoding\s*=\s*["']?([A-Za-z0-9._-]+)|charset\s*=\s*["']?([A-Za-z0-9._-]+))""",
     re.IGNORECASE,
 )
-# Tags and spaces are removed after the 300-character cut, so a cut body can be a little shorter.
+# RSS cuts the description at 300 characters, tags and trailing spaces included.
 _RSS_CUT_LEN = 270
 # How far back to look when the bot was away: one long RSS page, or some more list pages.
 _GAP_RSS_ROWS = 200
@@ -152,11 +152,14 @@ def parse(b: dict, data: bytes) -> list[Notice]:
 
     for row in doc.select("item" if rss else "tr"):
         body = ""
+        cut = False
         if rss:
             link = read(row, "link")
             title = read(row, "title")
             published = read(row, "pubDate")
-            body = BeautifulSoup(read(row, "description"), "html.parser").get_text("\n", strip=True)
+            raw = read(row, "description")
+            body = BeautifulSoup(raw, "html.parser").get_text("\n", strip=True)
+            cut = len(raw) >= _RSS_CUT_LEN
         elif b["parser"] == "itsp_list":
             a = row.select_one("a[data-itsp-view-link]")
             if not a:
@@ -194,6 +197,7 @@ def parse(b: dict, data: bytes) -> list[Notice]:
                 body,
                 b["college"],
                 published_at=_parse_published_ts(published),
+                cut=cut,
             )
     if not result and not (doc.select_one(".no-data") or (rss and doc.channel and not doc.item)):
         raise ValueError("목록 형식 변경")
@@ -270,8 +274,8 @@ def _block_text(content: Tag) -> str:
 
 
 async def _enrich_body(reader: Reader, n: Notice) -> None:
-    # RSS cuts the text at 300 characters, often before the eligibility line.
-    if n.body and len(n.body) < _RSS_CUT_LEN:
+    # RSS often cuts the text before the eligibility line.
+    if n.body and not n.cut:
         return
     try:
         detail, _, _ = await reader.fetch(n.url, {})
@@ -286,8 +290,8 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
     content = soup.select_one(_DETAIL_SELECTORS)
     if content:
         full = _block_text(content)
-        if len("".join(full.split())) > len("".join(n.body.split())):
-            n.body = full
+        if len("".join(full.split())) >= len("".join(n.body.split())):
+            n.body, n.cut = full, False
 
 
 async def _facts(db: sqlite3.Connection, reader: Reader, n: Notice) -> Facts:
@@ -383,9 +387,20 @@ async def collect(
                         """update posts set fingerprint=?,
                            title=coalesce(nullif(title,''),?), board=coalesce(nullif(board,''),?),
                            published=coalesce(nullif(published,''),?), url=coalesce(nullif(url,''),?),
+                           cut=case when body='' then ? else cut end,
                            body=coalesce(nullif(body,''),?), summary=coalesce(nullif(summary,''),?)
                            where key=?""",
-                        (fp, n.title, n.board, n.published, n.url, n.body[:2000], brief(n.title, n.body), n.key),
+                        (
+                            fp,
+                            n.title,
+                            n.board,
+                            n.published,
+                            n.url,
+                            n.cut,
+                            n.body[:STORED_LEN],
+                            brief(n.title, n.body),
+                            n.key,
+                        ),
                     )
                 continue
             if stored_fp == fp:
@@ -396,7 +411,7 @@ async def collect(
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"
             versions = db.execute(
-                """select key,title,body,exists(select 1 from mail where post=posts.id) as told from posts
+                """select key,title,body,deadline,cut,exists(select 1 from mail where post=posts.id) as told from posts
                    where key=? or key like ? order by id desc""",
                 (n.key, n.key + "#rev:%"),
             ).fetchall()
@@ -406,11 +421,18 @@ async def collect(
             if not missed:
                 await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
-            rev = Notice(
-                rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
+            rev = replace(n, key=rev_key, title=rev_title)
+            old = versions[0]
+            change = what_changed(
+                old["title"].removeprefix("[수정] "),
+                old["body"] or "",
+                n.title,
+                n.body,
+                n.published,
+                known=old["deadline"] or "",
+                old_cut=None if old["cut"] is None else bool(old["cut"]),
+                new_cut=n.cut,
             )
-            old_title = versions[0]["title"].removeprefix("[수정] ")
-            change = what_changed(old_title, versions[0]["body"] or "", n.title, n.body, n.published)
             told = sum(bool(v["told"]) for v in versions if "#rev:" in v["key"])
             if not change or (told >= MAX_REVISIONS and not change.startswith("마감")):
                 # Keep the new text for search, but do not send the same card again.

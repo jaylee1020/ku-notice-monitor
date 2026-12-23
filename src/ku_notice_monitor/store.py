@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS people(
 CREATE TABLE IF NOT EXISTS posts(
  id INTEGER PRIMARY KEY, key TEXT UNIQUE, title TEXT, board TEXT, published TEXT,
  url TEXT, summary TEXT, deadline TEXT, fingerprint TEXT DEFAULT '',
- body TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '', audience TEXT NOT NULL DEFAULT '');
+ body TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '', audience TEXT NOT NULL DEFAULT '',
+ cut INTEGER);
 CREATE INDEX IF NOT EXISTS posts_published ON posts(published DESC, id DESC);
 CREATE TABLE IF NOT EXISTS mail(
  chat INTEGER, post INTEGER, reason TEXT, due REAL DEFAULT 0, attempts INTEGER DEFAULT 0,
@@ -102,6 +103,9 @@ def _migrate_v2(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE posts ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
         if "audience" not in post_cols:
             db.execute("ALTER TABLE posts ADD COLUMN audience TEXT NOT NULL DEFAULT ''")
+        # 1 = 본문이 앞부분만 있음, NULL = 기록하기 전에 저장한 글.
+        if "cut" not in post_cols:
+            db.execute("ALTER TABLE posts ADD COLUMN cut INTEGER")
 
         mail_cols = {row[1] for row in db.execute("PRAGMA table_info(mail)")}
         if "payload" not in mail_cols:
