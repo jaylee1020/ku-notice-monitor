@@ -3,95 +3,12 @@
 import json
 import re
 import sqlite3
+from datetime import datetime
 
+from . import majors
 from .crawl import catalog
 from .messages import delivery_status, reply, welcome
-
-_MAJOR_ALIASES: dict[str, str] = {
-    "컴공": "컴퓨터공학부",
-    "컴퓨터": "컴퓨터공학부",
-    "컴퓨터공학": "컴퓨터공학부",
-    "컴퓨터공학과": "컴퓨터공학부",
-    "전전": "전기전자공학부",
-    "전기전자": "전기전자공학부",
-    "전기전자공학": "전기전자공학부",
-    "전기전자공학과": "전기전자공학부",
-    "전자공학과": "전기전자공학부",
-    "기공": "기계항공공학부",
-    "기계": "기계항공공학부",
-    "기계항공": "기계항공공학부",
-    "기계공학부": "기계항공공학부",
-    "기계공학과": "기계항공공학부",
-    "항공": "기계항공공학부",
-    "산공": "산업공학과",
-    "산업공학": "산업공학과",
-    "화공": "화학공학부",
-    "화학공학": "화학공학부",
-    "화학공학과": "화학공학부",
-    "사환공": "사회환경공학부",
-    "사회환경": "사회환경공학부",
-    "사회환경공학": "사회환경공학부",
-    "생공": "생물공학과",
-    "생물공학": "생물공학과",
-    "경영": "경영대학",
-    "경영학과": "경영대학",
-    "경영학부": "경영대학",
-    "경제": "경제학과",
-    "행정": "행정학과",
-    "정외": "정치외교학과",
-    "정치외교": "정치외교학과",
-    "국무": "국제무역학과",
-    "국제무역": "국제무역학과",
-    "응통": "응용통계학과",
-    "응용통계": "응용통계학과",
-    "국문": "국어국문학과",
-    "국어국문": "국어국문학과",
-    "영문": "영어영문학과",
-    "영어영문": "영어영문학과",
-    "미컴": "미디어커뮤니케이션학과",
-    "미디어": "미디어커뮤니케이션학과",
-    "미디어커뮤니케이션": "미디어커뮤니케이션학과",
-    "수학": "수학과",
-    "화학": "화학과",
-    "물리": "물리학과",
-    "건축": "건축학부",
-    "건축학과": "건축학부",
-    "미에공": "미래에너지공학과",
-    "미래에너지": "미래에너지공학과",
-    "스융공": "스마트ICT융합공학과",
-    "스마트ict": "스마트ICT융합공학과",
-    "스마트ict융합": "스마트ICT융합공학과",
-    "시생공": "시스템생명공학과",
-    "시스템생명": "시스템생명공학과",
-    "생특": "생명과학특성학과",
-    "생명과학특성": "생명과학특성학과",
-    "수의": "수의학과",
-    "수의예과": "수의학과",
-    "커디": "커뮤니케이션디자인학과",
-    "커뮤니케이션디자인": "커뮤니케이션디자인학과",
-    "산디": "산업디자인학과",
-    "산업디자인": "산업디자인학과",
-    "교공": "교육공학과",
-    "교육공학": "교육공학과",
-    "교육": "교육학과",
-    "수교": "수학교육과",
-    "영교": "영어교육과",
-    "일교": "일어교육과",
-    "체교": "체육교육과",
-    "음교": "음악교육과",
-}
-
-_EXTRA_COLLEGES: dict[str, str] = {
-    "수학교육과": "사범대학",
-    "영어교육과": "사범대학",
-    "일어교육과": "사범대학",
-    "체육교육과": "사범대학",
-    "음악교육과": "사범대학",
-    "철학과": "문과대학",
-    "사학과": "문과대학",
-    "지리학과": "문과대학",
-    "부동산학과": "부동산과학원",
-}
+from .store import KST
 
 
 def _load_json_dict(raw: object) -> dict:
@@ -119,35 +36,40 @@ def _get_excludes(p: dict) -> list[str]:
 
 
 def _normalize_major(raw: str) -> tuple[str, str]:
-    tokens = [t.strip() for t in re.split(r"[,，/]", raw) if t.strip()]
-    if not tokens:
-        return "", ""
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for tok in tokens:
-        key = re.sub(r"\s+", "", tok).casefold()
-        canon = _MAJOR_ALIASES.get(key, tok)
-        ckey = canon.casefold()
-        if ckey not in seen:
-            seen.add(ckey)
-            normalized.append(canon)
-
-    boards = [b for b in catalog() if b.get("college") and b["college"] != "대학 공통"]
+    names: list[str] = []
     college = ""
-    for major in normalized:
-        mkey = major.casefold()
-        for b in boards:
-            name = str(b.get("name") or "").strip().casefold()
-            dept = str(b.get("department") or "").strip().casefold()
-            if mkey == name or (dept and mkey == dept):
-                college = str(b["college"])
-                break
-        if college:
-            break
-        if major in _EXTRA_COLLEGES:
-            college = _EXTRA_COLLEGES[major]
-            break
-    return ", ".join(normalized), college
+    renamed = datetime.now(KST).date() >= majors.RENAME_DAY
+    for token in (t.strip() for t in re.split(r"[,，/]", raw)):
+        if not token:
+            continue
+        found = majors.parse(token)
+        # "첨단융합공학부 재료공학과"는 재료공학과다.
+        found = [m for m in found if not any(m.name in other.terms for other in found if other is not m)]
+        for major in found:
+            names.append((renamed and major.next_name) or major.name)
+            college = college or (renamed and major.next_college) or major.college
+        if not found:
+            names.append(token)
+            college = college or (token if token in majors.COLLEGES else "")
+    return ", ".join(dict.fromkeys(names)), college
+
+
+def _major_note(major: str) -> str:
+    """학과 게시판을 연결하지 못했다면 알려 준다. 말없이 넘어가면 학과 공지가 오는 줄 안다."""
+    names = [m.strip() for m in major.split(",") if m.strip()]
+    unknown = [m for m in names if not majors.find(m) and m not in majors.COLLEGES]
+    without = [m for m in names if (found := majors.find(m)) and not found.boards]
+    if unknown:
+        return (
+            f"‘{', '.join(unknown)[:60]}’을(를) 학과 목록에서 찾지 못해 학과 게시판과 연결하지 못했어요. "
+            "이름이 다르다면 학과를 다시 골라 주세요. 대학 공통 공지는 그대로 받을 수 있어요."
+        )
+    if without:
+        return (
+            f"{', '.join(without)} 학과 게시판은 아직 모으지 않아요. "
+            "대학 공통 공지 중에서 관심 분야와 학년에 맞는 소식을 보내드려요."
+        )
+    return ""
 
 
 def _format_step_value(p: dict, field: str) -> str:
@@ -241,28 +163,19 @@ def _pairs(buttons: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
     return [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
 
 
-def _college_options(boards: list[dict], group: str) -> list[dict]:
-    group_boards = [b for b in boards if b["college"] == group]
-    dept_boards = [b for b in group_boards if b.get("category") == "department" or b.get("department")]
-    return dept_boards or group_boards
-
-
 def _major_rows(group: str) -> list[list[tuple[str, str]]]:
-    boards = [b for b in catalog() if b.get("college") and b["college"] != "대학 공통"]
     if not group:
         return [[("단과대에서 찾기", "college:all")], [("학과 미정", "major:미정")]]
-    colleges = sorted({b["college"] for b in boards})
+    colleges: dict[str, list[str]] = {}
+    for name, college in majors.offered(datetime.now(KST).date()):
+        colleges.setdefault(college, []).append(name)
     if group in colleges:
-        names = [(b["name"], f"dept:{b['id']}") for b in _college_options(boards, group)]
-        return _pairs(names) + [[("다른 단과대 찾기", "college:all")]]
-    college_buttons: list[tuple[str, str]] = []
-    for name in colleges:
-        opts = _college_options(boards, name)
-        if len(opts) == 1 and opts[0]["name"] == name:
-            college_buttons.append((name, f"dept:{opts[0]['id']}"))
-        else:
-            college_buttons.append((name, f"college:{name}"))
-    return _pairs(college_buttons) + [[("학과 미정", "major:미정")]]
+        return _pairs([(name, f"major:{name}") for name in colleges[group]]) + [[("다른 단과대 찾기", "college:all")]]
+    buttons = [
+        (names[0], f"major:{names[0]}") if len(names) == 1 else (college, f"college:{college}")
+        for college, names in sorted(colleges.items())
+    ]
+    return _pairs(buttons) + [[("학과 미정", "major:미정")]]
 
 
 def _question(draft: dict, existing: dict, notice: str = "", group: str = "") -> dict:
@@ -336,6 +249,9 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
         message = "알림을 다시 받으려면 시작 버튼을 눌러 주세요."
         action = ("시작", "/start")
     label = FIELDS[single] if single else "내 정보"
+    note = _major_note(profile.get("major") or "") if single in (None, "major") else ""
+    if note:
+        message += f"\n\n💡 {note}"
     return reply(
         f"✅ {label} 저장 완료\n{message}\n\n{_format_profile_summary(profile, user)}",
         ("맞춤 공지 보기", "personal"),
@@ -464,4 +380,4 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
     draft.pop("_picked", None)
     if "_field" in draft or field == "bio":
         return _finish(db, user, draft, existing)
-    return show()
+    return show(_major_note(_normalize_major(draft["major"])[0]) if field == "major" else "")
