@@ -14,6 +14,7 @@ from ku_notice_monitor import crawl
 from ku_notice_monitor.brief import LINE, MAX_LINES, brief, clip
 from ku_notice_monitor.deadline import show_day
 from ku_notice_monitor.messages import card, time_left
+from ku_notice_monitor.revise import what_changed
 from ku_notice_monitor.select import Notice, local_facts, publish
 from ku_notice_monitor.store import connect
 
@@ -243,3 +244,44 @@ def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
     for text in ("안녕하세요 " * 40, "게시판:없는곳", "???", "'"):
         assert "너무 길어요" not in phone.say(text)
         assert phone.buttons()
+
+
+INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14시\n" + "행사 설명을 적은 긴 글이에요. " * 12
+
+
+@pytest.mark.parametrize(
+    "old,new,expected",
+    [
+        # 다시 알리지 않는다: 띄어쓰기, 인사말, 저장하면서 잘린 뒷부분
+        (INFO, INFO.replace("\n", " "), ""),
+        (INFO, INFO + " 감사합니다.", ""),
+        (INFO, INFO[:250], ""),
+        (INFO[:250], INFO, ""),
+        ("", "", ""),
+        # 알린다: 짧아도 숫자나 중요한 말이 바뀌면 뜻이 달라진다.
+        (INFO, INFO.replace("201호", "305호"), "305호"),
+        (INFO, INFO.replace("14시", "16시"), "16시"),
+        (INFO, "행사 취소\n" + INFO, "취소"),
+        (INFO, INFO.replace("장소: 학생회관 201호\n", ""), "빠졌어요"),
+        ("", INFO, "원문에서 확인"),
+    ],
+)
+def test_what_changed_in_the_body(old, new, expected):
+    change = what_changed("행사 안내", old, "행사 안내", new, "2026-12-15")
+    assert expected in change if expected else change == ""
+
+
+def test_a_changed_title_shows_the_old_one():
+    assert "이전 제목: 행사 안내" in what_changed("행사 안내", INFO, "행사 취소 안내", INFO, "2026-12-15")
+
+
+def test_endless_edits_stop_at_a_limit(phone):
+    school = School()
+    school.write(235, "이전 공지")
+    school.visit(phone.db, 235)
+    school.write(235, "재단 장학생 모집", "문의 1번")
+    for i in range(30):
+        school.edit(235, body=f"문의 {i}번 창구")
+        school.visit(phone.db, 235)
+    assert len(phone.receive()) == 1 + crawl.MAX_REVISIONS
+    assert phone.db.execute("select count(*) from posts where key like '%#rev:%'").fetchone()[0] <= crawl.MAX_VERSIONS

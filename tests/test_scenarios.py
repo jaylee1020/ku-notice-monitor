@@ -113,6 +113,10 @@ class School:
         posts = self.posts.setdefault(board, [])
         posts.append(dict(seq=1000 + len(posts), title=title, body=body, day=TODAY - timedelta(days=days_ago)))
 
+    def edit(self, board: int, **changes: str) -> None:
+        """가장 최근 글을 고친다."""
+        self.posts[board][-1].update(changes)
+
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes, str, str]:
         self.calls.append(url)
         parts = urlsplit(url)
@@ -318,6 +322,23 @@ class TestReadability:
         school.visit(phone.db, 235)
         text = phone.receive(at=time.time() + 86400 * 2)[0]
         assert text.count("https://") == 3
+
+    def test_a_correction_says_what_changed_and_small_edits_stay_silent(self, phone, school):
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        school.write(235, "이전 공지")
+        school.visit(phone.db, 235)
+        body = "대상: 재학생\n신청기간: {:%Y. %m. %d.}까지"
+        school.write(235, "재단 장학생 모집", body.format(TODAY + timedelta(days=3)))
+        school.visit(phone.db, 235)
+        assert len(phone.receive()) == 1
+        school.edit(235, body=body.format(TODAY + timedelta(days=3)) + " 감사합니다.")
+        school.visit(phone.db, 235)
+        assert phone.receive() == []
+        for days in (5, 8, 12):
+            school.edit(235, body=body.format(TODAY + timedelta(days=days)))
+            school.visit(phone.db, 235)
+            (card,) = phone.receive()
+            assert "마감이 바뀌었어요" in card and f"D-{days}" in card
 
     def test_summary_after_an_outage_puts_open_deadlines_first(self, phone, school):
         phone.join("컴퓨터공학부", "1학년", "재학", "장학")

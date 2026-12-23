@@ -4,6 +4,7 @@ import logging
 import re
 import sqlite3
 import time
+from dataclasses import replace
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from functools import cache as cached
@@ -18,12 +19,15 @@ from bs4 import BeautifulSoup, Tag
 
 from .brief import brief
 from .catchup import CatchupSession
+from .revise import what_changed
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
 logger = logging.getLogger("ku_notice_monitor")
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
 STALE_DAYS = 30
+# Resends per notice, unless the deadline moved. Then the number of versions is the limit.
 MAX_REVISIONS = 2
+MAX_VERSIONS = 10
 MAX_BODY_BYTES = 2_000_000
 KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
@@ -391,25 +395,33 @@ async def collect(
             if not cache:
                 continue
             rev_key = f"{n.key}#rev:{fp[:12]}"
-            revisions = db.execute(
-                "select count(*) from posts where key like ?", (n.key + "#rev:%",)
-            ).fetchone()[0]
-            if revisions >= MAX_REVISIONS or db.execute("select 1 from posts where key=?", (rev_key,)).fetchone():
+            versions = db.execute(
+                """select key,title,body,exists(select 1 from mail where post=posts.id) as told from posts
+                   where key=? or key like ? order by id desc""",
+                (n.key, n.key + "#rev:%"),
+            ).fetchall()
+            if len(versions) > MAX_VERSIONS or rev_key in (v["key"] for v in versions):
                 continue
+            missed = guard is not None and not guard.is_recent(n)
+            if not missed:
+                await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
-            if guard is not None and not guard.is_recent(n):
-                rev = Notice(
-                    rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
-                )
-                fallback_facts = local_facts(rev)
-                publish(db, rev, fallback_facts, bundle=True, fingerprint=fp)
-                continue
-            await _enrich_body(reader, n)
             rev = Notice(
                 rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
             )
+            old_title = versions[0]["title"].removeprefix("[수정] ")
+            change = what_changed(old_title, versions[0]["body"] or "", n.title, n.body, n.published)
+            told = sum(bool(v["told"]) for v in versions if "#rev:" in v["key"])
+            if not change or (told >= MAX_REVISIONS and not change.startswith("마감")):
+                # Keep the new text for search, but do not send the same card again.
+                publish(db, rev, local_facts(rev), True, fingerprint=fp)
+                continue
+            if missed:
+                publish(db, rev, local_facts(rev), bundle=True, fingerprint=fp)
+                continue
             rev_facts = await _facts(db, reader, rev)
             rev_verdicts = await judge_notice(db, reader.http, rev, rev_facts)
+            rev_facts = replace(rev_facts, summary=f"✏️ {change}\n{rev_facts.summary}".strip())
             publish(db, rev, rev_facts, fingerprint=fp, verdicts=rev_verdicts)
             continue
         day = _day(n.published)
