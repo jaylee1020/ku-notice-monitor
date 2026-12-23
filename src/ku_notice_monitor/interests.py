@@ -21,7 +21,7 @@ _SAME = {
 _TOPIC_OF = {word: topic for topic, words in _SAME.items() for word in (topic, *words.split())}
 _ALL = frozenset(
     "전부 전부다 모두 전체 전체선택 다 모든 모든거 모든걸 아무거나 뭐든 상관없음 상관없어요 상관없어 상관없습니다 무관 "
-    "모름 몰라요 모르겠어요 모르겠음 모르겠습니다".split()
+    "싹 나머지 모름 몰라요 모르겠어 모르겠어요 모르겠음 모르겠습니다".split()
 )
 _NONE = frozenset(
     "없음 없어요 없어 없다 없습니다 없습니당 없는데요 없네요 딱히 별로 특별히 아직 지금은 그냥 "
@@ -42,7 +42,7 @@ STOPWORDS = frozenset(
 )
 _FILLER_RE = re.compile(
     r"관심(?:이|은|도|만|사|분야\w?|있\w+)?|관련(?:된|한|해서|하여|있는|이)?|(?:정보|소식|공지|공지사항|알림|내용)(?:을|를|은|는|도|만|요)?|"
-    r"분야(?:의|를|에|는)?|쪽|우선(?:적으로)?|주로|특히|위주(?:로|의)?|최대한|가능하면|받고|받기|보고|듣고|알고|하고|"
+    r"분야(?:의|를|에|는)?|쪽|우선(?:적으로)?|주로|특히|위주(?:로|의)?|최대한|가능하면|받(?:고|기|음|을게요?|을래요?|아요|겠습니다|아볼게요)|보고|듣고|알고|하고|"
     r"싶(?:은데|네|어)?요?|싶(?:습니다|음|다|은)|원해요|원합니다|원함|희망(?:해요|합니다|함|하는)?|"
     r"있(?:어요|습니다|음|는|다|어)|좋(?:아요?|아해요|아합니다|습니다|겠어요|겠습니다|은|음)|"
     r"주세요|(?:보내|알려)\s*(?:줘요?|주세요)|선택|위에\w?|부탁(?:해요|합니다|드려요|드립니다|드릴게요)?|해요|저는|제가|나는|그리고|또는|및|등|것|거|거요|요"
@@ -56,9 +56,8 @@ _ENDING_RE = re.compile(
     r"(?<=[가-힣]{2})(?:이랑|랑|하고|이나|이요|예요|이에요|입니다|에는|에|은|는|을|를|과|와|도|만|요|나)$"
 )
 _MARK_RE = re.compile(r"[.!?~…\"'‘’“”()]+")
-_EXCEPT_RE = re.compile(r"(?:은|는|만)?\s*(?:빼고|제외(?:하고|한)?|말고)(?=\s|$)")
 _ANY_NEWS_RE = re.compile(r"\s*(?:학교\s*)?(?:공지|소식|정보|알림)(?:사항)?\s*")
-_UNWANTED_RE = re.compile(r"(?:^|\s)(?:없|별로|싫)")
+_NEGATED_RE = re.compile(r"(?:^|\s)(?:없|별로|싫|빼)|빼고|제외|말고(?!사)|안\s*(?:받|보내|궁금|필요)|필요\s*없")
 
 
 def topic(word: str) -> str:
@@ -82,23 +81,32 @@ def _only(text: str, known: frozenset[str]) -> bool:
     return bool(words) and all({w, _ENDING_RE.sub("", w), w.removesuffix("요")} & known for w in words)
 
 
+def _tidy(text: str) -> str:
+    return re.sub(r"상관\s+없", "상관없", re.sub(r"아무\s+거나", "아무거나", text.replace("잘 모르", "모르")))
+
+
 def says_nothing(text: str) -> bool:
     """"없음", "딱히 없어요"."""
-    return _only(text, _NONE)
+    return _only(_tidy(text), _NONE)
 
 
-def _says_all(part: str) -> bool:
-    return not says_nothing(part) and _only(part.replace("잘 모르", "모르"), _ALL)
+def unclear(text: str) -> bool:
+    """"창업 빼고 다", "취업은 별로"처럼 주제와 부정하는 말이 섞였는가. 어디까지 빼라는 말인지 짐작하지 않는다."""
+    text = _tidy(text)
+    if says_nothing(text) or not _NEGATED_RE.search(text):
+        return False
+    return any(topic(w) or w in _ALL for part in _JOINER_RE.split(text) for w in _words(part))
 
 
 def says_everything(text: str) -> bool:
     """"전부", "다 받고 싶어요", "잘 모르겠어요", "학교 소식"."""
-    parts = _JOINER_RE.split(text)
-    return bool(_ANY_NEWS_RE.fullmatch(text)) or any(_says_all(_EXCEPT_RE.split(part)[-1]) for part in parts)
+    if unclear(text):
+        return False
+    return bool(_ANY_NEWS_RE.fullmatch(text)) or any(_only(part, _ALL) for part in _JOINER_RE.split(_tidy(text)))
 
 
 def _read_part(part: str) -> list[str]:
-    if _says_all(part):
+    if _only(part, _ALL):
         return list(TOPICS)
     words = _words(part)
     topics = [topic(w) for w in words if topic(w)]
@@ -115,19 +123,11 @@ def _read_part(part: str) -> list[str]:
 
 @lru_cache(maxsize=4096)
 def read(text: str) -> tuple[str, ...]:
-    """주제 이름과, 주제로 읽히지 않아 그대로 찾을 말. "없음"은 빈 묶음이고, "창업 빼고 다"에는 창업이 없다."""
+    """주제 이름과, 주제로 읽히지 않아 그대로 찾을 말. "없음"은 빈 묶음이다."""
     if _ANY_NEWS_RE.fullmatch(text):
         return TOPICS
-    found: list[str] = []
-    unwanted: set[str] = set()
-    for part in _JOINER_RE.split(text):
-        *excepted, wanted = _EXCEPT_RE.split(part)
-        unwanted.update(topic(w) for each in excepted for w in _words(each))
-        if says_nothing(wanted):
-            continue
-        if _UNWANTED_RE.search(wanted) and any(topic(w) for w in _words(wanted)):
-            unwanted.update(topic(w) for w in _words(wanted))
-            continue
-        found.extend(_read_part(wanted))
+    if unclear(text):
+        return (" ".join(text.split()),)
+    found = [t for part in _JOINER_RE.split(_tidy(text)) if not says_nothing(part) for t in _read_part(part)]
     # 한글 한 글자와 숫자는 어느 공지에나 들어 있다.
-    return tuple(dict.fromkeys(t for t in found if t not in unwanted and not re.fullmatch(r"[가-힣]?|\d+번?", t)))
+    return tuple(dict.fromkeys(t for t in found if not re.fullmatch(r"[가-힣]?|\d+번?", t)))

@@ -71,16 +71,21 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
-_UNDECIDED_RE = re.compile(
-    r"\s*(?:(?:저는|제가|아직|잘|학과|학부|전공|복수전공|부전공|다전공)[은는이가를도]?\s*)*"
-    r"(?:미정\w*|(?:안|못)\s*정\w+|모름|몰라\w*|모르\w+|없음|없\w+|아니요|아직\w*)\s*"
-)
+_UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")
+_NO_NAME_RE = re.compile(r"(?:학과|학부|전공|복수전공|부전공|다전공)[은는이가를도]?")
 
 
-def _drop_undecided(raw: str) -> str:
+def _undecided(answer: str) -> bool:
+    """"아직 1학년이라 미정". "간호학과는 미정"처럼 학과 이름이 있으면 목록에서 못 찾았다고 알려야 한다."""
+    names = [w for w in answer.split() if re.search(r"(?:과|학부|전공)[은는이가를도]?$", w)]
+    named = any(not _NO_NAME_RE.fullmatch(w) for w in names) or bool(majors.parse(answer))
+    return bool(_UNDECIDED_RE.search(answer)) and not named
+
+
+def _decided(raw: str) -> str:
     """"컴공, 복수전공은 미정"에서 정한 학과만 남긴다."""
-    names = re.split(r"[,，/]", raw)
-    return ", ".join(t.strip() for t in names if not _UNDECIDED_RE.fullmatch(t)) if len(names) > 1 else raw
+    names = [t.strip(" .!?~") for t in re.split(r"[,，/]", raw)]
+    return ", ".join(t for t in names if t and not _undecided(t))
 
 
 def _interest_note(terms: list[str]) -> str:
@@ -423,12 +428,16 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if field in ("year", "status") and text not in CHOICES[field]:
             return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요.")
         if field == "interests":
+            if not button and interests.unclear(text):
+                return show("빼고 싶은 것이 있다면 버튼으로 골라 주세요. ‘모두 고르기’를 누른 뒤 하나씩 뺄 수 있어요.")
             picked = [] if not button and interests.says_nothing(text) else draft.get("_picked", [])
             terms = picked if button else list(dict.fromkeys([*picked, *interests.read(text)]))
             if not button and interests.says_everything(text):
                 draft["_picked"] = terms
                 return show(EVERYTHING)
-            major_known = bool(draft.get("major", existing.get("major")) or existing.get("boards"))
+            # 전체 수정을 마치면 기존 게시판 구독은 사라진다.
+            kept_boards = "_field" in draft and existing.get("boards")
+            major_known = bool(draft.get("major", existing.get("major")) or kept_boards)
             if not terms and not (interests.says_nothing(text) and major_known):
                 why = "" if major_known else "학과를 정하지 않아서 관심 분야로 공지를 찾아요. "
                 return show(f"{why}관심 분야를 하나 이상 골라 주세요.")
@@ -436,14 +445,14 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
                 return show("관심 분야를 모두 합쳐 180자 안으로 적어 주세요.")
             draft[field] = terms
             note = "" if button else _interest_note(terms)
-        elif field == "major" and _UNDECIDED_RE.fullmatch(_drop_undecided(text)):
+        elif field == "major" and not _decided(text) and _UNDECIDED_RE.search(text):
             draft[field] = ""
         elif field == "bio" and interests.says_nothing(text):
             draft[field] = ""
         elif field == "major" and not _normalize_major(text)[0]:
             return show("학과 이름을 입력하거나 학과 미정을 선택해 주세요.")
         elif field == "major":
-            draft[field] = _drop_undecided(text)
+            draft[field] = _decided(text)
         else:
             skip = {"year": "해당 없음", "bio": "건너뛰기"}
             draft[field] = "" if text == skip.get(field) else text

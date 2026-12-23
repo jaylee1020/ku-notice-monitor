@@ -47,12 +47,11 @@ JOB = Notice("1:2", "[진로취업센터] 자소서 특강 안내", "진로취�
         ("중요한 공지만", ()),
         ("1, 3번", ()),
         ("다 알려주세요", interests.TOPICS),
-        # 빼 달라는 말
-        ("창업은 관심 없어요", ()),
-        ("취업은 별로", ()),
-        ("창업 말고 취업", ("취업",)),
-        ("장학 빼고 다", tuple(t for t in interests.TOPICS if t != "장학")),
-        ("전부, 창업 제외", tuple(t for t in interests.TOPICS if t != "창업")),
+        ("상관 없어요", interests.TOPICS),
+        ("전부 받을게요", interests.TOPICS),
+        # 빼 달라는 말이 섞이면 짐작하지 않고 적은 그대로 둔다.
+        ("창업은 관심 없어요", ("창업은 관심 없어요",)),
+        ("장학 빼고는 다", ("장학 빼고는 다",)),
         ("데이터 분석, 전부", ("데이터 분석", *interests.TOPICS)),
         ("장학 관련 공지, 소식", ("장학",)),
         ("전부", interests.TOPICS),
@@ -108,6 +107,8 @@ def test_introduction_uses_topics_and_ignores_passing_mentions():
     about = Notice("1:7", "진로 특강", "학교공지", "2026-12-24", "", "로스쿨 입시를 설명해요. 로스쿨 재학생이 와요.")
     assert not match(STUDENT | {"bio": exam}, once, Facts(""))
     assert "로스쿨" in match(STUDENT | {"bio": exam}, about, Facts(""))
+    email = Notice("1:9", "수업 안내", "학교공지", "2026-12-24", "", "AI 도구를 쓸 수 있어요. email로 물어보세요.")
+    assert not match(STUDENT | {"bio": "AI 공부 중"}, email, Facts(""))
 
 
 @pytest.fixture
@@ -151,8 +152,10 @@ def test_everything_is_shown_for_confirmation_before_saving(chat):
 
 def test_select_all_button_and_exclusion_phrase(chat):
     _until_interests(chat, "컴공")
-    chat.send("장학 빼고 다")
-    assert "장학" in chat.buttons() and "✓ 창업" in chat.buttons()
+    chat.tap("장학")
+    for typed in ("장학 빼고 다", "창업은 관심 없어요", "취업은 별로", "전부 다 창업만 빼고", "학비 부담 없는 장학금"):
+        assert "빼고 싶은 것이 있다면" in chat.send(typed), typed
+        assert json.loads(chat.row()["draft"])["_picked"] == ["장학"]
     chat.tap("다시 고르기")
     chat.tap("모두 고르기")
     assert "8개 선택 완료" in chat.buttons() and "모두 고르기" not in chat.buttons()
@@ -184,6 +187,15 @@ def test_student_with_a_major_may_leave_interests_empty(chat):
     assert _saved(chat)["interests"] == []
 
 
+def test_full_edit_that_drops_legacy_boards_still_needs_something_to_look_for(chat):
+    chat.send("/start")
+    chat.db.execute("update people set profile=?", (json.dumps({"boards": [234], "major": "컴퓨터공학부"}),))
+    chat.send("edit", button=True)
+    for answer in ("major:미정", "year:2학년", "status:재학"):
+        chat.send(answer, button=True)
+    assert "학과를 정하지 않아서" in chat.send("없음")
+
+
 @pytest.mark.parametrize("typed", ["저는 경영학과에요", "경영학과인데요", "건국대 경영학과를 다녀요", "경영학과입니당"])
 def test_departments_inside_a_sentence(typed):
     assert [m.name for m in majors.parse(typed)] == ["경영학과"]
@@ -198,6 +210,9 @@ def test_departments_inside_a_sentence(typed):
         ("아직 못 정했어요", "", ""),
         ("모르겠어요", "", ""),
         ("없음", "", ""),
+        ("잘 모르겠어요!", "", ""),
+        ("아직 1학년이라 미정입니다.", "", ""),
+        ("간호학과는 아직 미정", "간호학과는 아직 미정", "찾지 못해"),
     ],
 )
 def test_only_the_undecided_part_of_a_department_answer_is_dropped(chat, typed, major, told):

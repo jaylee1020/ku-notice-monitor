@@ -231,7 +231,10 @@ _UNDERGRAD_RE = re.compile(
     r"학부|대학생|(?<!대학원)(?<!대학원 )재학생|학사\s*(?:및|,|·|/|과정|학위)|(?<![가-힣])학\s*[·,]?\s*석|예약\s*입학"
 )
 # 단과대 게시판에 함께 올라오는 학교 소식. 학생이 할 일은 없다.
-_COLLEGE_NEWS_RE = re.compile(r"^(?!.*(?:안내|모집|신청|공고))(?:건국대\s*,|.*교수\w*\s*,.*(?:수상|표창|선정))")
+_COLLEGE_NEWS_RE = re.compile(
+    r"^(?!.*(?:안내|모집|신청|접수|공고|선발|참가|참여|개최))"
+    r"(?:건국대(?:학교)?(?:\s[^,\[]{0,25})?\s*,|.*교수\w*\s*,.*(?:수상|표창|선정))"
+)
 _FOREIGNER_RE = re.compile(
     r"재(?:일|외)\s*(?:동포|국민|한국인)|외국인\s*(?:유학생|학생|특별\s*전형|전형|신입생)|유학생\s*(?:장학|전용|대상)"
 )
@@ -530,15 +533,17 @@ def _contains_term(haystack: str, term: str) -> bool:
     return bool(re.search(r"(?<![가-힣])" + re.escape(term), haystack, re.IGNORECASE))
 
 
+@lru_cache(maxsize=4096)
+def _term_re(needle: str) -> re.Pattern[str]:
+    if not (needle.isascii() and needle[0].isalpha()):
+        return re.compile(re.escape(needle))
+    return re.compile("(?<![a-z])" + re.escape(needle) + ("(?![a-z])" if len(needle) <= 3 else ""))
+
+
 def has_term(haystack: str, term: str) -> bool:
     """Match a user keyword in a casefolded haystack. "AI" must not match "email"."""
     needle = term.strip().casefold()
-    if not needle:
-        return False
-    if not (needle.isascii() and needle[0].isalpha()):
-        return needle in haystack
-    tail = "(?![a-z])" if len(needle) <= 3 else ""
-    return re.search("(?<![a-z])" + re.escape(needle) + tail, haystack) is not None
+    return bool(needle) and _term_re(needle).search(haystack) is not None
 
 
 def notice_haystack(n: Notice, topic: str = "") -> str:
@@ -1014,7 +1019,7 @@ def _match(p: dict, n: Notice, f: Facts) -> str:
     for word in _bio_terms(bio):
         topic = interests.topic(word)
         # 소개는 스쳐 가듯 적은 말이라, 본문에 한 번 나온 것만으로는 그 이야기를 하는 공지로 보지 않는다.
-        about = has_term(subject, word) or (has_term(haystack, word) and n.body.casefold().count(word.casefold()) > 1)
+        about = has_term(subject, word) or len(_term_re(word.casefold()).findall(n.body.casefold())) > 1
         if _interested(topic, n, f, haystack) if topic else about:
             return f"자기소개에 적은 {quoted(word[:24], '과', '와')} 관련 있어요."
     if _is_core_academic_match(n, allowed_years, allowed_states, year_num, status):
@@ -1044,6 +1049,7 @@ def profile_payload(p: dict) -> dict[str, object]:
     """Anonymized profile fields for Gemini matching (no chat_id)."""
     return {
         "major": str(p.get("major") or "").strip(),
+        "college": str(p.get("college") or "").strip(),
         "year": str(p.get("year") or "").strip(),
         "status": str(p.get("status") or "").strip(),
         "interests": sorted({str(t).strip() for t in (p.get("interests") or []) if str(t).strip()}),
