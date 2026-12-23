@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from datetime import date, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from test_first_chat import Chat
@@ -101,6 +102,32 @@ def test_college_alone_opens_its_departments(chat, typed):
 def test_college_name_is_not_mistaken_for_a_department(chat):
     assert "경영대학에서 학과를 골라" in chat.send("경영대학")
     assert "기술경영학과" in chat.buttons()
+
+
+def test_college_alone_can_still_be_registered(chat):
+    chat.send("공대")
+    assert "학과: 공과대학" in chat.tap("학과 미정, 단과대 소식만")
+    for answer in ("1학년", "재학", "장학", "건너뛰기"):
+        chat.send(answer)
+    saved = json.loads(chat.db.execute("select profile from people").fetchone()[0])
+    assert (saved["major"], saved["college"]) == ("공과대학", "공과대학")
+
+
+def test_unknown_second_major_in_brackets_is_reported(chat):
+    assert "간호학과’를 학과 목록에서 찾지 못해" in chat.send("컴공(부전공 간호학과)")
+
+
+def test_repeating_one_of_two_majors_keeps_both(chat):
+    chat.send("컴공, 경영")
+    assert "[2/5]" in chat.send("경영")
+    assert json.loads(chat.db.execute("select draft from people").fetchone()[0])["major"] == "컴공, 경영"
+
+
+def test_college_name_in_the_year_answer(chat):
+    chat.send("컴공")
+    assert "경영대학에서 학과를 골라" in chat.send("경영대학")
+    chat.tap("기술경영학과")
+    assert "[3/5]" in chat.send("경영대 3학년")
 
 
 @pytest.mark.parametrize("typed", ["수의대생", "수의대", "상허교양대학"])
@@ -480,3 +507,29 @@ class TestEditedBeforeDelivery:
         school.visit(phone.db, 235)
         due = phone.db.execute("select due from mail where bundled is null").fetchone()[0]
         assert due > time.time() + 400
+
+    def test_correction_is_kept_when_ai_declines_a_later_small_edit(self, phone, monkeypatch):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        school.edit(235, body=self.body(5))
+        school.visit(phone.db, 235)
+        monkeypatch.setattr(crawl, "judge_notice", AsyncMock(return_value={7: (False, "")}))
+        school.edit(235, body=self.body(5) + "\n문의: 3번 창구로 변경")
+        school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1 and "마감이 바뀌었어요" in got[0]
+
+    def test_student_who_paused_hears_everything_that_changed(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        with phone.db:
+            phone.db.execute("update people set state='paused' where chat=7")
+        school.edit(235, body=self.body(5))
+        school.visit(phone.db, 235)
+        with phone.db:
+            phone.db.execute("update people set state='active' where chat=7")
+        school.edit(235, body=self.body(5) + "\n문의: 3번 창구로 변경")
+        school.visit(phone.db, 235)
+        assert "마감이 바뀌었어요" in phone.receive()[0]

@@ -1376,6 +1376,14 @@ def skipped(db: sqlite3.Connection, chat: int, key: str) -> bool:
     )
 
 
+def previous_version(db: sqlite3.Connection, key: str, post: int) -> int:
+    """고친 글이면 바로 앞 버전의 id, 처음 올라온 글이면 0."""
+    if "#rev:" not in key:
+        return 0
+    query = f"select coalesce(max(p.id),0) from posts p where p.id<?1 and {_SAME_NOTICE}"
+    return int(db.execute(query, (post, key.partition("#rev:")[0])).fetchone()[0])
+
+
 def _alive(db: sqlite3.Connection, chat: int, key: str) -> bool:
     """이 사람이 같은 글의 어느 버전이든 받았거나 기다린다."""
     return bool(
@@ -1446,6 +1454,8 @@ def publish(
         ).fetchall()
         rows: list[tuple[int, int, str, float]] = []
         post_id = int(post.lastrowid or 0)
+        edited = previous_version(db, n.key, post_id)
+        changes: dict[int, str] = {}
         stored = db.execute(f"select {VERSION} from posts p where id=?", (post_id,)).fetchone()
         already = _repost_recipients(db, n, f.deadline)
         for row in users:
@@ -1459,11 +1469,18 @@ def publish(
                 reason = (ai_reason or match(p, n, f) or "프로필과 관련된 공지예요.") if send else ""
             else:
                 reason = match(p, n, f)
-            if not reason and earlier and chat not in (verdicts or {}) and _allowed(p, n, f):
+            seen = last_seen(db, chat, n.key) if edited else None
+            if not reason and earlier and (seen or chat not in (verdicts or {})) and _allowed(p, n, f):
                 # 보내기로 한 까닭이 고친 글에서는 보이지 않는다. 받지 못할 사람이라고 적지 않았으면 고친 글을 보낸다.
                 reason = str(earlier[-1]["reason"] or "")
-            if not reason or (earlier and (seen := last_seen(db, chat, n.key)) and not change_since(seen, stored)):
-                continue  # 기다리는 사이에 이미 받은 글로 되돌아왔으면 알릴 것이 없다.
+            if not reason:
+                continue
+            if seen and seen["id"] != edited:
+                # 사이의 글을 건너뛴 사람이다. 이미 받은 글로 되돌아왔으면 알릴 것이 없다.
+                if seen["id"] not in changes:
+                    changes[seen["id"]] = change_since(seen, stored)
+                if not changes[seen["id"]]:
+                    continue
             due = delivery_due(now, row, f.deadline or "", n.published)
             retry = max((abs(m["due"]) for m in earlier if m["attempts"]), default=0.0)
             if due > 0:

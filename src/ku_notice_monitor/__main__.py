@@ -23,7 +23,7 @@ from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
 from .revise import change_since, with_note, without_note
-from .select import VERSION, last_seen, skipped
+from .select import VERSION, last_seen, previous_version, skipped
 from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -211,9 +211,10 @@ def _space_out(db: sqlite3.Connection, chat: int) -> None:
 def _summary(db: sqlite3.Connection, mail: dict) -> str:
     """앞의 글을 건너뛰고 고친 글을 받는 사람에게는, 마지막으로 본 글부터 바뀐 점을 적는다."""
     summary = str(mail["summary"] or "")
-    if "#rev:" not in mail["key"] or not skipped(db, mail["chat"], mail["key"]):
+    previous = previous_version(db, mail["key"], mail["post"])
+    seen = last_seen(db, mail["chat"], mail["key"]) if previous else None
+    if not previous or (seen["id"] == previous if seen else not skipped(db, mail["chat"], mail["key"])):
         return summary
-    seen = last_seen(db, mail["chat"], mail["key"])
     now = db.execute(f"select {VERSION} from posts p where id=?", (mail["post"],)).fetchone()
     change = change_since(seen, now) if seen else ""
     return with_note(change, without_note(summary)) if change else without_note(summary)
