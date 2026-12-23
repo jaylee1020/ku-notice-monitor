@@ -165,86 +165,6 @@ _COOLDOWN_AUTH_SEC = 3600.0
 _api_cooldown: dict[tuple[int, str], float] = {}
 _api_cooldown_dbs: dict[tuple[int, str], sqlite3.Connection] = {}
 
-_BIO_STOPWORDS = frozenset(
-    {
-        "안녕하세요",
-        "건국대",
-        "건국대학교",
-        "대학교",
-        "대학",
-        "학생",
-        "학생입니다",
-        "재학",
-        "재학생",
-        "재학중",
-        "공지",
-        "공지사항",
-        "안내",
-        "관련",
-        "대한",
-        "있는",
-        "있어요",
-        "싶어요",
-        "합니다",
-        "입니다",
-        "관심",
-        "정보",
-        "소식",
-        "모집",
-        "신청",
-        "전공",
-        "학년",
-        "학과",
-        "학부",
-        "받고",
-        "원해요",
-        "알림",
-        "부탁",
-        "부탁드려요",
-        "잘부탁",
-        "준비",
-        "준비중",
-        "준비하고",
-        "예정",
-        "예정입니다",
-        "계획",
-        "희망",
-        "희망합니다",
-        "생각",
-        "현재",
-        "내년",
-        "올해",
-        "작년",
-        "이번",
-        "다음",
-        "학기",
-        "방학",
-        "참여",
-        "참여하고",
-        "위해",
-        "통해",
-        "그리고",
-        "하고",
-        "싶습니다",
-        "있습니다",
-        "찾고",
-        "관심있는",
-        "관심이",
-        "많아요",
-        "많습니다",
-        "좋아해요",
-        "좋아합니다",
-        "중입니다",
-        "중이에요",
-        "예요",
-        "이에요",
-        *(
-            "학교 생활 활동 경험 프로그램 지원 참가 대상 가능 필요 기회 확인 일정 기간 마감 시간 이후 이전 추천 "
-            "본인 우리 저희 저는 제가 나는 많은 많이 좋은 모든 다른 같은 하는 되는 함께 직접 아직 딱히 그냥 정말 "
-            "별로 아니요 아니오".split()
-        ),
-    }
-)
 # "부탁드립니다", "열심히"처럼 말을 잇거나 맺는 낱말. 공지 본문에도 늘 나와서 주제로 찾으면 아무 공지나 걸린다.
 _NOT_A_TOPIC_RE = re.compile(
     r"(?:니다|니당|[어아여해예에세네데구죠]요|지만|는데|면서|있음|없음|싶음|하고|싶고|보고|받고|하며|위한|히)$"
@@ -311,7 +231,7 @@ _UNDERGRAD_RE = re.compile(
     r"학부|대학생|(?<!대학원)(?<!대학원 )재학생|학사\s*(?:및|,|·|/|과정|학위)|(?<![가-힣])학\s*[·,]?\s*석|예약\s*입학"
 )
 # 단과대 게시판에 함께 올라오는 학교 소식. 학생이 할 일은 없다.
-_COLLEGE_NEWS_RE = re.compile(r"^건국대\s*,|교수.*(?:수상|표창|선정)")
+_COLLEGE_NEWS_RE = re.compile(r"^(?!.*(?:안내|모집|신청|공고))(?:건국대\s*,|.*교수\w*\s*,.*(?:수상|표창|선정))")
 _FOREIGNER_RE = re.compile(
     r"재(?:일|외)\s*(?:동포|국민|한국인)|외국인\s*(?:유학생|학생|특별\s*전형|전형|신입생)|유학생\s*(?:장학|전용|대상)"
 )
@@ -630,7 +550,7 @@ def _bio_terms(bio: str) -> list[str]:
     for word in re.findall(r"[가-힣A-Za-z0-9]{2,}", bio):
         stem = PARTICLE_RE.sub("", word)
         # "3학년", "2026년", "1학기" describe the person, not a topic.
-        if word in _BIO_STOPWORDS or stem in _BIO_STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
+        if word in interests.STOPWORDS or stem in interests.STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
             continue
         if _NOT_A_TOPIC_RE.search(word):
             continue
@@ -965,7 +885,8 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     colleges = {c for _m, found in known if found for c in found.colleges} | {str(p.get("college") or "")} - {""}
     if n.college != "대학 공통" and not (matched_major or subscribed or n.board in colleges):
         return refused
-    if not matched_major and n.college != "대학 공통" and n.board in colleges and not _COLLEGE_NEWS_RE.search(n.title):
+    idle = _COLLEGE_NEWS_RE.search(n.title) or _NOT_FOR_STUDENTS_RE.search(n.title)
+    if not matched_major and n.college != "대학 공통" and n.board in colleges and not idle:
         # 사범대학과 공과대학 게시판. 교육실습처럼 그 단과대 학생이 꼭 알아야 할 글이 올라온다.
         matched_major = n.board
 
@@ -1055,7 +976,9 @@ def _wanted(p: dict) -> list[str]:
 def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
     topic = _TOPICS.get(term)
     if topic is None:
-        return has_term(haystack, term)
+        # "심리 상담"은 "심리상담"도 찾는다.
+        spaced = " " in term and re.search(r"\s*".join(map(re.escape, term.casefold().split())), haystack)
+        return bool(spaced) or has_term(haystack, term)
     if _NOT_FOR_STUDENTS_RE.search(n.title):
         return False
     if topic.search(f"{n.title} ; {f.topic}"):

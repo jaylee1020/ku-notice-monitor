@@ -71,11 +71,16 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
-def _undecided(text: str) -> bool:
-    if re.search(r"미정|(?:안|못)\s*정", text):
-        return True
-    text = re.sub(r"학과|전공|아직", " ", text)
-    return interests.says_nothing(text) or interests.says_everything(text)
+_UNDECIDED_RE = re.compile(
+    r"\s*(?:(?:저는|제가|아직|잘|학과|학부|전공|복수전공|부전공|다전공)[은는이가를도]?\s*)*"
+    r"(?:미정\w*|(?:안|못)\s*정\w+|모름|몰라\w*|모르\w+|없음|없\w+|아니요|아직\w*)\s*"
+)
+
+
+def _drop_undecided(raw: str) -> str:
+    """"컴공, 복수전공은 미정"에서 정한 학과만 남긴다."""
+    names = re.split(r"[,，/]", raw)
+    return ", ".join(t.strip() for t in names if not _UNDECIDED_RE.fullmatch(t)) if len(names) > 1 else raw
 
 
 def _interest_note(terms: list[str]) -> str:
@@ -157,7 +162,7 @@ PROMPTS = {
     "bio": "추가로 알려주고 싶은 게 있나요? (선택)\n예를 들어 ‘내년 교환학생 준비 중’처럼 한 줄로 적어 주세요. "
     "학번이나 연락처는 적지 마세요. 답을 보내거나 건너뛰면 저장돼요.",
 }
-EVERYTHING = "여덟 가지를 모두 골랐어요. 받지 않을 것이 있으면 눌러서 빼고, 선택 완료를 눌러 주세요."
+EVERYTHING = "골라 둔 관심 분야를 확인해 주세요. 받지 않을 것은 눌러서 빼고, 선택 완료를 눌러 주세요."
 CHOICES = {
     "year": [f"{i}학년" for i in range(1, 7)] + ["해당 없음"],
     "status": ["재학", "휴학", "군휴학", "졸업예정", "졸업", "기타"],
@@ -418,9 +423,7 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if field in ("year", "status") and text not in CHOICES[field]:
             return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요.")
         if field == "interests":
-            if not button and re.search(r"빼고|제외|말고", text):
-                return show("받고 싶은 것만 버튼으로 골라 주세요. ‘모두 고르기’를 누른 뒤 하나씩 뺄 수도 있어요.")
-            picked = draft.get("_picked", [])
+            picked = [] if not button and interests.says_nothing(text) else draft.get("_picked", [])
             terms = picked if button else list(dict.fromkeys([*picked, *interests.read(text)]))
             if not button and interests.says_everything(text):
                 draft["_picked"] = terms
@@ -433,14 +436,16 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
                 return show("관심 분야를 모두 합쳐 180자 안으로 적어 주세요.")
             draft[field] = terms
             note = "" if button else _interest_note(terms)
-        elif field == "major" and _undecided(text) and not majors.parse(text):
+        elif field == "major" and _UNDECIDED_RE.fullmatch(_drop_undecided(text)):
             draft[field] = ""
         elif field == "bio" and interests.says_nothing(text):
             draft[field] = ""
         elif field == "major" and not _normalize_major(text)[0]:
             return show("학과 이름을 입력하거나 학과 미정을 선택해 주세요.")
+        elif field == "major":
+            draft[field] = _drop_undecided(text)
         else:
-            skip = {"major": "미정", "year": "해당 없음", "bio": "건너뛰기"}
+            skip = {"year": "해당 없음", "bio": "건너뛰기"}
             draft[field] = "" if text == skip.get(field) else text
     draft.pop("_picked", None)
     if field == "year":

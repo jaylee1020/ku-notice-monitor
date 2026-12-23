@@ -30,6 +30,31 @@ JOB = Notice("1:2", "[진로취업센터] 자소서 특강 안내", "진로취�
         ("데이터 분석", ("데이터 분석",)),
         ("국가근로", ("국가근로",)),
         ("사랑 나눔", ("사랑 나눔",)),
+        ("희망사다리장학금", ("희망사다리장학금",)),
+        ("정보화 교육", ("정보화 교육",)),
+        ("기말고사", ("기말고사",)),
+        ("학·석사 연계과정", ("학·석사 연계과정",)),
+        ("산·학 협력", ("산·학 협력",)),
+        ("R&D", ("R&D",)),
+        ("취업+인턴", ("취업", "인턴")),
+        # 띄어 쓴 주제와, 주제에 붙은 흔한 말
+        ("수강 신청", ("수강신청",)),
+        ("교환 학생", ("교환학생",)),
+        ("봉사 활동 모집", ("봉사",)),
+        ("교외 장학금", ("장학",)),
+        ("#장학 #인턴", ("장학", "인턴")),
+        ("심리 상담", ("심리 상담",)),
+        ("중요한 공지만", ()),
+        ("1, 3번", ()),
+        ("다 알려주세요", interests.TOPICS),
+        # 빼 달라는 말
+        ("창업은 관심 없어요", ()),
+        ("취업은 별로", ()),
+        ("창업 말고 취업", ("취업",)),
+        ("장학 빼고 다", tuple(t for t in interests.TOPICS if t != "장학")),
+        ("전부, 창업 제외", tuple(t for t in interests.TOPICS if t != "창업")),
+        ("데이터 분석, 전부", ("데이터 분석", *interests.TOPICS)),
+        ("장학 관련 공지, 소식", ("장학",)),
         ("전부", interests.TOPICS),
         ("다 받고 싶어요", interests.TOPICS),
         ("잘 모르겠어요", interests.TOPICS),
@@ -37,6 +62,7 @@ JOB = Notice("1:2", "[진로취업센터] 자소서 특강 안내", "진로취�
         ("없음", ()),
         ("딱히 관심 없어요", ()),
         (" , ", ()),
+        ("법", ()),
     ],
 )
 def test_typed_interests_are_read_as_the_student_meant(typed, expected):
@@ -59,6 +85,11 @@ def test_interests_saved_as_one_phrase_still_find_notices(saved):
 def test_saying_none_never_matches_the_word_none():
     notice = Notice("1:3", "도서관 이용 안내", "학교공지", "2026-12-24", "", "휴관일 없음. 전부 이용할 수 없어요.")
     assert not match(STUDENT | {"interests": ["없음"], "bio": "딱히 없음"}, notice, Facts(""))
+
+
+def test_spacing_inside_an_interest_does_not_matter():
+    n = Notice("1:8", "학생 심리상담 신청", "학교공지", "2026-12-24", "", "")
+    assert match(STUDENT | {"interests": ["심리 상담"]}, n, Facts(""))
 
 
 @pytest.mark.parametrize("bio", ["잘 부탁드립니다", "열심히 하겠습니다", "아직 없어요", "좋은 정보 많이 보내주세요"])
@@ -109,7 +140,7 @@ def test_typed_answers_are_repeated_back_and_saved(chat):
 
 def test_everything_is_shown_for_confirmation_before_saving(chat):
     _until_interests(chat, "아직 안 정했어요")
-    assert "모두 골랐어요" in chat.send("전부 다 받고 싶어요")
+    assert "확인해 주세요" in chat.send("전부 다 받고 싶어요")
     chat.tap("✓ 창업")
     chat.tap("7개 선택 완료")
     chat.tap("건너뛰기")
@@ -120,8 +151,9 @@ def test_everything_is_shown_for_confirmation_before_saving(chat):
 
 def test_select_all_button_and_exclusion_phrase(chat):
     _until_interests(chat, "컴공")
-    assert "받고 싶은 것만" in chat.send("장학 빼고 다")
-    assert not json.loads(chat.row()["draft"]).get("interests")
+    chat.send("장학 빼고 다")
+    assert "장학" in chat.buttons() and "✓ 창업" in chat.buttons()
+    chat.tap("다시 고르기")
     chat.tap("모두 고르기")
     assert "8개 선택 완료" in chat.buttons() and "모두 고르기" not in chat.buttons()
 
@@ -147,8 +179,34 @@ def test_student_with_a_major_may_leave_interests_empty(chat):
     chat.send("모두요")
     chat.tap("9개 선택 완료")
     assert _saved(chat)["interests"] == ["토익", *interests.TOPICS]
+    chat.send("field:interests", button=True)
+    assert "비워 둘게요" in chat.send("없음")
+    assert _saved(chat)["interests"] == []
 
 
 @pytest.mark.parametrize("typed", ["저는 경영학과에요", "경영학과인데요", "건국대 경영학과를 다녀요", "경영학과입니당"])
 def test_departments_inside_a_sentence(typed):
     assert [m.name for m in majors.parse(typed)] == ["경영학과"]
+
+
+@pytest.mark.parametrize(
+    ("typed", "major", "told"),
+    [
+        ("간호학과, 복수전공은 미정", "간호학과", "찾지 못해"),
+        ("정보학과", "정보학과", "찾지 못해"),
+        ("컴공, 복수전공 미정이요", "컴퓨터공학부", ""),
+        ("아직 못 정했어요", "", ""),
+        ("모르겠어요", "", ""),
+        ("없음", "", ""),
+    ],
+)
+def test_only_the_undecided_part_of_a_department_answer_is_dropped(chat, typed, major, told):
+    chat.send("/start")
+    chat.send("edit", button=True)
+    screen = chat.send(typed)
+    assert "[2/5]" in screen and told in screen
+    chat.send("year:2학년", button=True)
+    chat.send("status:재학", button=True)
+    chat.send("장학")
+    chat.tap("건너뛰기")
+    assert _saved(chat)["major"] == major
