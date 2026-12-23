@@ -215,8 +215,16 @@ def parse(b: dict, data: bytes) -> list[Notice]:
     return list(result.values())
 
 
+class Unasked(TimeoutError):
+    """The host is resting after failures, so the page was not requested at all."""
+
+
 class Blocked(OSError):
     """The university firewall answered in place of the site. Asking again soon only prolongs that."""
+
+
+class StillBlocked(Blocked, Unasked):
+    """The host is resting because of the firewall."""
 
 
 def _is_block_page(data: bytes) -> bool:
@@ -232,7 +240,7 @@ class Reader:
         self.failures: dict[str, int] = {}
         self.page_failures: dict[int, int] = {}
         self.blocked: dict[str, int] = {}
-        self.body_failures: dict[str, int] = {}
+        self.body_waits: dict[str, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -250,9 +258,9 @@ class Reader:
                 raise PermissionError(f"robots.txt 수집 차단 ({safe_host}: {parsed.path})")
         wait = self.next.get(host, 0) - time.monotonic()
         if wait > 10 and self.blocked.get(host):
-            raise Blocked(f"학교 웹 방화벽이 봇을 막아 쉬는 중 ({safe_host}: {wait / 60:.0f}분 남음)")
+            raise StillBlocked(f"학교 웹 방화벽이 봇을 막아 쉬는 중 ({safe_host}: {wait / 60:.0f}분 남음)")
         if wait > 10:
-            raise TimeoutError(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
+            raise Unasked(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
         if wait > 0:
             await asyncio.sleep(wait)
         delay = 1 if robots else self.rules[host][1].crawl_delay(AGENT) or 1
@@ -260,7 +268,7 @@ class Reader:
         try:
             async with self.http.get(url, headers={"User-Agent": AGENT, **headers}, allow_redirects=False) as r:
                 if robots and 400 <= r.status < 500:
-                    self.failures[host] = self.blocked[host] = 0
+                    self.failures[host] = 0
                     return b"", "", ""
                 if r.status == 304 and not robots:
                     self.failures[host] = self.blocked[host] = 0
@@ -285,7 +293,9 @@ class Reader:
                         rest = _BLOCK_REST_SEC * 2 ** min(10, self.blocked[host] - _BLOCKS_BEFORE_REST)
                         self.next[host] = time.monotonic() + min(_BLOCK_REST_MAX_SEC, rest)
                     raise Blocked(f"학교 웹 방화벽이 봇을 막음 ({safe_host})")
-                self.failures[host] = self.blocked[host] = 0
+                self.failures[host] = 0
+                if not robots:
+                    self.blocked[host] = 0  # The firewall may let robots.txt through and still block the boards.
                 return bytes(buf), r.headers.get("ETag", ""), r.headers.get("Last-Modified", "")
         except (OSError, aiohttp.ClientError) as error:
             if not isinstance(error, Blocked):
@@ -316,15 +326,16 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         detail, _, _ = await reader.fetch(n.url, {})
     except (PermissionError, ValueError):
         return  # It will not be readable later either.
-    except (aiohttp.ClientError, OSError, TimeoutError):
+    except (aiohttp.ClientError, OSError, TimeoutError) as error:
         # Without its text a notice has no deadline and no eligibility, and it is never read again.
         # Notices are recorded oldest first, so stopping here loses none. A page that keeps failing must not
-        # hold the board back.
-        reader.body_failures[board] = reader.body_failures.get(board, 0) + 1
-        if reader.body_failures[board] <= _BODY_RETRIES:
-            raise
-        return
-    reader.body_failures.pop(board, None)
+        # hold the board back, but a page that was not even requested tells nothing.
+        waited = reader.body_waits.get(board, 0)
+        if waited >= _BODY_RETRIES and not isinstance(error, Unasked):
+            return
+        reader.body_waits[board] = waited + 1
+        raise
+    reader.body_waits.pop(board, None)
     if not detail:
         return
     soup = BeautifulSoup(_decode(detail), "html.parser")
@@ -539,6 +550,7 @@ async def collect(
         facts = await _facts(db, reader, n)
         verdicts = await judge_notice(db, reader.http, n, facts)
         publish(db, n, facts, fingerprint=fp, verdicts=verdicts)
+    reader.body_waits.pop(str(b["id"]), None)
     with db:
         db.execute("insert or replace into cache values(?,?,?)", (url, etag, modified))
         if complete:

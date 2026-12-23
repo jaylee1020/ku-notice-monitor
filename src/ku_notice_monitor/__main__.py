@@ -167,10 +167,16 @@ def format_digest(mode: str, items: list[dict], today: date | None = None) -> tu
         pub = str(row["published"] or "") or "날짜 미상"
         dl = str(row["deadline"] or "").strip()
         meta = f"{board} · {pub}" + (f" · 마감 {dl[:40]}{time_left(dl, pub, today)}" if dl else "")
-        summary = clip(" / ".join(str(row["summary"] or "").splitlines()), 140)
+        whole = str(row["summary"] or "")
+        plain = without_note(whole)
+        # 바뀐 점이 길어도 그 뒤의 요약을 밀어내지 않게 따로 줄인다.
+        change = clip(whole.removesuffix(plain), 190)
+        summary = clip(" / ".join(plain.splitlines()), 140)
         reason = str(row["reason"] or "").strip()[:100]
         url = str(row["url"] or "")
         lines = [f"{len(selected) + 1}. {title}", meta]
+        if change:
+            lines.append(change)
         if summary and summary != title:
             lines.append(summary)
         if reason:

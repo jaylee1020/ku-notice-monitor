@@ -480,6 +480,18 @@ def test_change_note_says_what_the_number_is_about():
     fixed = room.replace("앞이에요", "앞입니다").replace("예정이에요", "예정입니다")
     moved = fixed.replace("온라인으로 받아요", "학생복지처 창구로 직접 가져와야 해요")
     assert "학생복지처 창구로 직접" in note(room, moved)
+    # 문장 전체를 다듬었어도 바뀐 날짜가 줄임표에 가려지면 안 된다.
+    old = "본 행사는 학생들의 진로 탐색을 돕기 위해 마련된 자리로서 많은 학생들의 참여를 바라며 관심 있는 학생은 "
+    new = "이 행사는 학생의 진로 탐색을 도우려고 마련한 자리이니 많은 학생이 참여하기를 바라고 관심 있는 학생의 "
+    old, new = old + "접수는 1월 5일", new + "접수는 1월 9일"
+    assert "9일" in note(old, new)
+
+
+def test_digest_keeps_the_summary_after_a_long_change_note():
+    note = "본문이 바뀌었어요: " + ", ".join(f"“{'가나다 ' * 18}{i}번 창구”" for i in range(2))
+    row = {"title": "[수정] 안내", "board": "장학", "summary": f"✏️ {note}\n대상: 재학생", "url": "https://x"}
+    text = runtime.format_digest("daily", [{"published": "", "deadline": "", "reason": "", **row}])[0]["text"]
+    assert "1번 창구" in text and "\n대상: 재학생\n" in text
 
 
 def test_a_changed_title_shows_the_old_one():
@@ -532,6 +544,35 @@ def test_notice_waits_for_its_text_while_the_page_is_down(phone):
     school.visit(phone.db, board)
     cards = phone.receive()
     assert len(cards) == 2 and all("D-9" in card for card in cards)
+
+
+def test_one_deleted_page_does_not_use_up_the_patience_for_later_notices(phone):
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    school.write(board, "성적 장학생 모집", "대상: 재학생")
+    for _ in range(3):
+        school.visit(phone.db, board)
+    assert len(phone.receive()) == 1
+    school.write(board, "근로 장학생 모집", "대상: 재학생")
+    school.visit(phone.db, board)
+    assert phone.receive() == []
+    school.down = False
+    school.visit(phone.db, board)
+    assert "대상: 재학생" in phone.receive()[0]
+
+
+def test_pages_that_were_not_requested_never_count_as_unreadable(phone):
+    """막힌 서버가 쉬는 동안 남은 공지를 본문 없이 내보내지 않는다."""
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    school.write(board, "성적 장학생 모집", "대상: 재학생")
+    school.error = crawl.StillBlocked
+    for _ in range(5):
+        with contextlib.suppress(crawl.Blocked):
+            school.visit(phone.db, board)
+        assert phone.receive() == []
 
 
 def test_unreadable_page_does_not_hold_the_board_back_forever(phone):

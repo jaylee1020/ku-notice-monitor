@@ -69,7 +69,7 @@ def _normalize_major(raw: str) -> tuple[str, str]:
         for major in found:
             names.append((renamed and major.next_name) or major.name)
             college = college or (renamed and major.next_college) or major.college
-        if not found:
+        if not found and not _SECOND_RE.fullmatch(token):
             names.append(token)
             college = college or (token if token in majors.COLLEGES else "")
     return ", ".join(dict.fromkeys(names)), college
@@ -121,7 +121,7 @@ def _said_year(text: str, major: str = "") -> str:
 
 def _other_major(text: str, major: str) -> str:
     """앞에서 답한 학과(major)를 고치는 말이면 고친 학과. "컴공 3학년"처럼 다른 말이 섞이면 고치지 않는다."""
-    text = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
+    text, denied = re.subn(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
     words = [w for w in re.split(r"[\s,，/+&()（）\[\]:]+", text) if w]
     second = [bool(_SECOND_RE.fullmatch(w)) for w in words]
     if not words or not all(is_label or majors.parse(w) for w, is_label in zip(words, second, strict=True)):
@@ -129,8 +129,10 @@ def _other_major(text: str, major: str) -> str:
     if not _majors_in(text) - _majors_in(major):
         return ""
     # "복수전공은 경영이에요", "경영 복전"은 주전공을 바꾸는 말이 아니라 보태는 말이다.
-    adds = second[0] or 2 * sum(second) >= len(words)
-    return f"{major}, {text}" if adds and major else text
+    if not major or not (second[0] or 2 * sum(second) >= len(words)):
+        return text
+    # "아니, 복전은 경제"는 앞에서 적은 복수전공을 고치는 말이다.
+    return f"{_normalize_major(major)[0].split(', ')[0] if denied else major}, {text}"
 
 
 def _said_status(text: str) -> str:
@@ -159,7 +161,7 @@ def _undecided(answer: str) -> bool:
 def _decided(raw: str) -> str:
     """"컴공, 복수전공은 미정"에서 정한 학과만 남긴다."""
     names = [t.strip(" .!?~") for t in _pieces(raw)]
-    return ", ".join(t for t in names if t and not _undecided(t))
+    return ", ".join(t for t in names if t and not _undecided(t) and not _SECOND_RE.fullmatch(t))
 
 
 def _interest_note(terms: list[str]) -> str:

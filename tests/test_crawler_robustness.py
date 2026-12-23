@@ -143,7 +143,7 @@ def test_parse_whitespace_dedup_rfc2822_and_cp949():
     ],
 )
 def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
-    reader = AsyncMock()
+    reader = AsyncMock(body_waits={})
     html = f"<html><body>{selector_html}</body></html>".encode("cp949")
     reader.fetch.return_value = (html, "", "")
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
@@ -163,7 +163,7 @@ def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
     ],
 )
 def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
-    reader = AsyncMock(body_failures={})
+    reader = AsyncMock(body_waits={})
     reader.fetch.side_effect = exc
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
     if not isinstance(exc, (PermissionError, ValueError)):
@@ -175,7 +175,7 @@ def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
 
 
 def test_enrich_body_skips_when_body_present():
-    reader = AsyncMock()
+    reader = AsyncMock(body_waits={})
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/1", body="이미 있음")
     asyncio.run(crawl._enrich_body(reader, n))
     reader.fetch.assert_not_awaited()
@@ -374,3 +374,18 @@ def test_an_outage_after_a_block_is_not_blamed_on_the_firewall(clock):
         with pytest.raises(expected) as raised:
             asyncio.run(reader.fetch(url, {}))
         assert isinstance(raised.value, crawl.Blocked) == (expected is crawl.Blocked)
+
+
+def test_robots_answers_do_not_hide_that_the_boards_are_blocked(clock):
+    """방화벽이 robots.txt만 통과시켜도 점점 뜸하게 묻는다."""
+    http = MagicMock()
+    http.get.side_effect = lambda url, **_: _resp(404) if url.endswith("robots.txt") else BLOCKED
+    reader = crawl.Reader(http)
+    asked = []
+    for _ in range(4 * 24 * 3):
+        before = http.get.call_count
+        with pytest.raises(crawl.Blocked):
+            asyncio.run(reader.fetch("https://home.konkuk.ac.kr/bbs/home/1/rssList.do", {}))
+        asked += [clock[0]] * (http.get.call_count - before)
+        clock[0] += 900
+    assert len([at for at in asked if at >= 10_000 + 2 * 86400]) <= 8

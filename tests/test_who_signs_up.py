@@ -249,6 +249,27 @@ def test_department_corrected_in_the_year_answer(chat, typed, major):
     assert "[2/5]" in screen and f"학과: {major}\n" in screen + "\n"
 
 
+@pytest.mark.parametrize(
+    ("typed", "major"),
+    [
+        ("아니, 복수전공은 통계", "컴퓨터공학부, 응용통계학과"),
+        ("통계 부전공", "컴퓨터공학부, 경영학과, 응용통계학과"),
+        ("아니, 전자과", "전기전자공학부"),
+        ("전자과, 복수전공 통계", "전기전자공학부, 응용통계학과"),
+    ],
+)
+def test_second_major_corrected_in_the_year_answer(chat, typed, major):
+    chat.send("컴공, 경영")
+    assert f"학과: {major}\n" in chat.send(typed) + "\n"
+
+
+def test_label_alone_is_not_a_department(chat):
+    assert "학과: 컴퓨터공학부\n" in chat.send("컴공, 복수전공") + "\n"
+    assert "학과: 컴퓨터공학부, 경영학과\n" in chat.send("경영, 복수전공") + "\n"
+    chat.tap("◀ 이전")
+    assert "[1/5]" in chat.send("복수전공")
+
+
 @pytest.mark.parametrize("typed", ["공과대학 (컴공)", "공대, 컴공", "공과대학 컴퓨터공학부"])
 def test_college_said_with_its_department_is_dropped(typed):
     assert _normalize_major(typed) == ("컴퓨터공학부", "공과대학")

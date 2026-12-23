@@ -74,7 +74,7 @@ def test_preflight_all_pass_with_mocked_feeds_and_get_me(tmp_path: Path) -> None
 
     boards = catalog()
     by_url = {preflight.listing(b): b for b in boards}
-    reader = AsyncMock()
+    reader = AsyncMock(body_waits={})
 
     async def fake_fetch(url: str, _headers: dict) -> tuple[bytes, str, str]:
         return _fixture_bytes_for_board(by_url[url]), "etag1", ""
@@ -190,7 +190,7 @@ def test_preflight_notices_a_webhook_left_by_the_old_bot(tmp_path: Path) -> None
     http = _mock_get_me_session(
         {"ok": True, "result": {"id": 1, "username": "ku_bot", "url": "https://old.example/hook-secret"}}
     )
-    reader = AsyncMock()
+    reader = AsyncMock(body_waits={})
     reader.fetch.side_effect = OSError("network down")
     report = asyncio.run(preflight.run_preflight(env=env, sample_size=1, http=http, reader=reader))
     check = next(c for c in report["checks"] if c["name"] == "텔레그램 getMe")

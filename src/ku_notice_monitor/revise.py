@@ -13,6 +13,7 @@ EDITED = "[수정] "
 _UNREAD = "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
 _TRIVIAL_LEN = 15
 _NEAR = 12  # 바뀐 두 곳이 이만큼 가까우면 한 덩어리로 보여 준다.
+_QUOTE_LEN = 80
 _WEIGHTY_RE = re.compile(r"\d|취소|마감|연장|연기|중단|종료|불가|제외|가능|추가|변경|정정|대상|필수|않|없|못")
 
 
@@ -73,8 +74,10 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
                 not _WEIGHTY_RE.search(before[a1:a2] + "\n" + after[b1:b2]),
                 not _WEIGHTY_RE.search(re.sub(r"\d", "", new[start:end])),
             )
-            if spans and start - spans[-1][1] <= _NEAR and "\n" not in new[spans[-1][1] : start]:
+            near = bool(spans) and start - spans[-1][1] <= _NEAR and "\n" not in new[spans[-1][1] : start]
+            if near and end - spans[-1][0] <= _QUOTE_LEN:
                 # "3번 창구"가 "5번 창구로 변경"이 되면 "5번"과 "창구로 변경"을 떼지 않는다.
+                # 더 길게 이으면 뒤에 나오는 날짜가 줄임표에 가려진다.
                 spans[-1][1] = max(end, spans[-1][1])
                 ranks[-1] = min(rank, ranks[-1])
             else:
@@ -88,7 +91,7 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         best = sorted(zip(ranks, spans, strict=True), key=lambda pair: (pair[0], pair[1][0] - pair[1][1]))
         quotes: list[str] = []
         for start, end in sorted(span for _, span in best[:2]):
-            quotes.append(clip(_in_context(new, start, end), 80))
+            quotes.append(clip(_in_context(new, start, end), _QUOTE_LEN))
         return "본문이 바뀌었어요: " + ", ".join(f"“{q}”" for q in dict.fromkeys(quotes))
     return f"본문에서 빠졌어요: “{clip(max(removed, key=len), 80)}”"
 
