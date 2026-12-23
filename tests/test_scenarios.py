@@ -508,6 +508,24 @@ class TestOperation:
         monkeypatch.setattr(time, "time", lambda: now + 7200)
         assert not health_check(path, heartbeat_path=beat)["ok"]
 
+    def test_health_check_notices_unreadable_boards_and_a_stopped_bot(self, tmp_path):
+        path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
+        connect(str(path)).close()
+
+        def issues(**fields) -> str:
+            write_heartbeat(beat, {"status": "degraded", "boards_ok": 43, "boards_failed": 1, **fields})
+            result = health_check(path, heartbeat_path=beat)
+            assert result["ok"] == (not result["issues"])
+            return str(result["issues"])
+
+        def failing(hours: int) -> list[dict]:
+            return [{"id": 775, "name": "컴퓨터공학부", "since": time.time() - hours * 3600}]
+
+        assert issues(failing_boards=failing(1)) == "[]"
+        assert "컴퓨터공학부" in issues(failing_boards=failing(30))
+        assert "44개를 읽지 못했습니다" in issues(boards_ok=0, boards_failed=44)
+        assert "멈춰 있습니다" in issues(status="stopped")
+
     def test_starting_a_second_bot_says_why_it_stops(self, tmp_path, monkeypatch):
         path = tmp_path / "ku.sqlite3"
         monkeypatch.setenv("DATABASE_PATH", str(path))
