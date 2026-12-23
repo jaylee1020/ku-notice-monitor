@@ -22,7 +22,7 @@ from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, write_heartbeat
-from .store import AHEAD_OF_DIGEST, connect
+from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
 _PRUNE_INTERVAL_SEC = 86400.0
@@ -187,6 +187,15 @@ def format_digest(mode: str, items: list[sqlite3.Row], today: date | None = None
     return {"text": text, "link_preview_options": {"is_disabled": True}}, selected
 
 
+def _space_out(db: sqlite3.Connection, chat: int) -> None:
+    """한 대화에는 1초에 한 통만 보낸다. 요약보다 먼저 보낼 공지의 음수 표시는 남긴다."""
+    db.execute(
+        """update mail set due=case when due<0 then min(due,-?1) else max(due,?1) end
+           where chat=?2 and sent is null and bundled is null""",
+        (time.time() + 1, chat),
+    )
+
+
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
     local = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul"))
@@ -195,10 +204,10 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
         """select m.chat,m.post,m.reason,m.attempts,m.payload,m.due,u.mode,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join people u using(chat) join posts p on p.id=m.post
- where m.sent is null and m.bundled is null and m.due<=? and u.state='active' and m.attempts<8
+ where m.sent is null and m.bundled is null and abs(m.due)<=? and m.due<=? and u.state='active' and m.attempts<8
  and (u.start is null or u.end is null or u.start=u.end or (? - u.start +24)%24 >= (u.end-u.start+24)%24)
  order by m.due,m.rowid limit 1""",
-        (now, hour),
+        (now, now, hour),
     ).fetchone()
     if not row:
         return False
@@ -208,13 +217,14 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     raw_payload = row["payload"]
     mode = str(row["mode"] or "immediate")
 
-    early = row["due"] == AHEAD_OF_DIGEST
+    early = row["due"] < 0
     if not raw_payload and mode in ("daily", "weekly") and not early:
         items = db.execute(
             """select m.chat,m.post,m.reason,m.attempts,
  p.title,p.board,p.published,p.url,p.summary,p.deadline
  from mail m join posts p on p.id=m.post
- where m.chat=? and m.sent is null and m.bundled is null and m.due<=? and m.attempts<8 and m.payload is null
+ where m.chat=? and m.sent is null and m.bundled is null and m.due between 0 and ? and m.attempts<8
+ and m.payload is null
  order by m.rowid""",
             (chat, now),
         ).fetchall()
@@ -241,10 +251,7 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
                     "update mail set sent=?, attempts=?, due=? where chat=? and post=?",
                     (sent, nxt_attempts, next_due, chat, item["post"]),
                 )
-            db.execute(
-                "update mail set due=max(due,?) where chat=? and sent is null and bundled is null",
-                (time.time() + 1, chat),
-            )
+            _space_out(db, chat)
         return True
 
     next_attempts = row["attempts"] + 1
@@ -279,11 +286,9 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     with db:
         db.execute(
             "update mail set sent=?, attempts=?,due=? where chat=? and post=?",
-            (sent, next_attempts, time.time() + delay, chat, row["post"]),
+            (sent, next_attempts, (time.time() + delay) * (-1 if early else 1), chat, row["post"]),
         )
-        db.execute(
-            "update mail set due=max(due,?) where chat=? and sent is null and bundled is null", (time.time() + 1, chat)
-        )
+        _space_out(db, chat)
     return True
 
 
@@ -432,6 +437,8 @@ async def run(db: sqlite3.Connection) -> None:
                             )
                     # Also recover any reserved rows left by an interrupted run.
                     try:
+                        with db:
+                            hurry(db)
                         asked = grade.ask(db)
                         if asked:
                             logger.info("새 학년 확인 요청", extra={"users": asked})

@@ -9,7 +9,7 @@ import pytest
 from ku_notice_monitor import __main__ as runtime
 from ku_notice_monitor.dialog import handle
 from ku_notice_monitor.select import Notice, local_facts, publish
-from ku_notice_monitor.store import AHEAD_OF_DIGEST, KST, connect, delivery_due, next_digest_due
+from ku_notice_monitor.store import AHEAD_OF_DIGEST, KST, connect, delivery_due, hurry, next_digest_due
 
 TUESDAY = datetime(2026, 12, 8, 14, tzinfo=KST)
 PROFILE = dict(major="컴퓨터공학부", college="공과대학", year="3학년", status="재학", interests=["장학"], bio="")
@@ -73,9 +73,20 @@ def clock(monkeypatch):
 )
 def test_send_time(mode, hour, day, deadline, ahead):
     now = TUESDAY.timestamp()
-    due = delivery_due(now, mode, hour, day, deadline, "2026-12-08")
+    user = dict(mode=mode, digest_hour=hour, digest_day=day, start=None, end=None)
+    due = delivery_due(now, user, deadline, "2026-12-08")  # type: ignore[arg-type]
     assert due == (AHEAD_OF_DIGEST if ahead else next_digest_due(now, mode, hour, day))
-    assert delivery_due(now, "immediate", hour, day, deadline, "2026-12-08") == 0
+    assert delivery_due(now, user | {"mode": "immediate"}, deadline, "2026-12-08") == 0  # type: ignore[arg-type]
+
+
+def test_digest_held_by_quiet_hours_counts_from_when_it_arrives():
+    """매일 23시 요약에 22시~8시 방해 금지면 요약은 다음 날 8시에 온다."""
+    now = TUESDAY.timestamp()
+    user = dict(mode="daily", digest_hour=23, digest_day=0, start=22, end=8)
+    assert delivery_due(now, user, "12월 9일(수) 09:00", "2026-12-08") == AHEAD_OF_DIGEST  # type: ignore[arg-type]
+    assert delivery_due(now, user, "12월 10일(목)", "2026-12-08") > 0  # type: ignore[arg-type]
+    user["start"] = 0
+    assert delivery_due(now, user, "12월 9일(수) 09:00", "2026-12-08") > 0  # type: ignore[arg-type]
 
 
 def test_weekly_student_gets_a_closing_notice_now_and_the_rest_on_monday(clock):
@@ -111,6 +122,41 @@ def test_changing_to_a_later_digest_does_not_bury_a_waiting_notice(clock):
     assert ["봄학기" in m["text"] for m in student.receive()] == [True]
 
 
+def test_several_closing_notices_all_come_as_single_cards(clock):
+    student = Student("weekly", 9)
+    for number in range(3):
+        student.post(number, f"{number}호 재단 장학생 모집", "신청기간: 2026. 12. 11. 18:00까지")
+    got = []
+    for second in range(6):
+        clock(datetime(2026, 12, 8, 14, 0, second, tzinfo=KST))
+        got += student.receive()
+    assert len(got) == 3
+    assert all("먼저 보내요" in m["text"] and "up:" in str(m["reply_markup"]) for m in got)
+
+
+def test_notices_queued_before_the_rule_or_before_a_new_setting_are_pulled_forward(clock):
+    student = Student("weekly", 9)
+    student.post(1, "동계 재단 장학생 모집", "신청기간: 2026. 12. 11. 18:00까지")
+    student.post(2, "봄학기 재단 장학생 모집", "신청기간: 2027. 1. 20.까지")
+    monday = datetime(2026, 12, 14, 9, tzinfo=KST).timestamp()
+    student.db.execute("update mail set due=?", (monday,))
+    assert hurry(student.db) == 1
+    assert hurry(student.db) == 0
+    assert ["동계" in m["text"] for m in student.receive()] == [True]
+    assert student.db.execute("select due from mail where sent is null").fetchone()[0] == monday
+
+
+def test_closed_notice_does_not_claim_to_be_early(clock):
+    student = Student("weekly", 9)
+    student.post(1, "동계 재단 장학생 모집", "신청기간: 2026. 12. 11. 18:00까지")
+    student.say("/pause")
+    assert student.receive() == []
+    clock(datetime(2026, 12, 16, 9, tzinfo=KST))
+    student.say("/resume")
+    text = student.receive()[0]["text"]
+    assert "마감 지났어요" in text and "먼저 보내요" not in text
+
+
 def test_failed_early_notice_is_tried_again(clock):
     student = Student("weekly", 9)
     student.post(1, "동계 재단 장학생 모집", "신청기간: 2026. 12. 11. 18:00까지")
@@ -122,8 +168,9 @@ def test_failed_early_notice_is_tried_again(clock):
     student.call = down  # type: ignore[method-assign]
     assert asyncio.run(runtime.drain(student.db, student))  # type: ignore[arg-type]
     student.call = working  # type: ignore[method-assign]
+    assert student.receive() == []  # 바로 되풀이하지 않는다.
     clock(datetime(2026, 12, 8, 14, 1, tzinfo=KST))
-    assert "동계" in student.receive()[0]["text"]
+    assert "먼저 보내요" in student.receive()[0]["text"]
 
 
 def test_menu_says_that_closing_notices_come_first(clock):

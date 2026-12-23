@@ -28,7 +28,7 @@ from .search import (
     run_search,
 )
 from .select import has_term
-from .store import KST, delivery_due, next_digest_due
+from .store import KST, hurry, next_digest_due
 
 COMMANDS = {
     "start": "처음 시작하거나 이어서 설정하기",
@@ -138,19 +138,9 @@ def _digest_menu(mode: str, hour: int, day: int, notice: str | None = None) -> d
 
 def _apply_digest(db: sqlite3.Connection, uid: int, mode: str, hour: int, day: int) -> None:
     db.execute("update people set mode=?, digest_hour=?, digest_day=? where chat=?", (mode, hour, day, uid))
-    waiting = db.execute(
-        """select m.post,p.deadline,p.published from mail m join posts p on p.id=m.post
-           where m.chat=? and m.sent is null and m.payload is null""",
-        (uid,),
-    ).fetchall()
-    now = time.time()
-    db.executemany(
-        "update mail set due=? where chat=? and post=?",
-        [
-            (delivery_due(now, mode, hour, day, row["deadline"] or "", row["published"] or ""), uid, row["post"])
-            for row in waiting
-        ],
-    )
+    due = next_digest_due(time.time(), mode, hour, day)
+    db.execute("update mail set due=? where chat=? and sent is null and payload is null", (due, uid))
+    hurry(db, uid)
 
 
 def _exclude_menu(excludes: list[str], has_profile: bool, notice: str | None = None) -> dict:

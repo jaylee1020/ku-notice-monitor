@@ -80,6 +80,8 @@ def _notify(result: dict[str, Any], db_path: Path) -> None:
         alert_operator(result, Path(str(db_path) + ".alert.json"), _send_to_operator)
     except Failure as error:
         raise ValueError(f"운영자에게 알리지 못했습니다 (텔레그램 오류 {error.code})") from None
+    except OSError as error:
+        raise ValueError(f"알린 내용을 기록하지 못했습니다. 디스크를 확인하세요 ({error.strerror})") from None
 
 
 def _cmd_health(args: argparse.Namespace) -> int:

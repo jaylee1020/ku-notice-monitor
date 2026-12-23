@@ -43,10 +43,17 @@ TELEGRAM_BOT_TOKEN=<BotFather가 준 토큰>
 DATABASE_PATH=/var/lib/ku-notice-monitor/ku-v2.sqlite3
 ```
 
+아래 문서의 관리 명령은 모두 전용 계정과 이 환경변수로 실행한다. 다른 계정으로 만들거나 복구한 DB는 봇이 열지 못한다. 짧게 쓰도록 셸에 함수를 만들어 둔다(다시 접속하면 다시 만든다). 전용 계정을 쓰지 않는 환경이면 `kubot` 대신 `uv run python`을 쓴다.
+
+```sh
+cd /opt/ku-notice-monitor
+kubot() { sudo -u kubot -H /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python "$@"; }
+```
+
 켜기 전에 점검한다. 메시지는 보내지 않는다.
 
 ```sh
-sudo -u kubot -H /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python scripts/preflight.py --new --all-boards
+kubot scripts/preflight.py --new --all-boards
 ```
 
 환경변수 템플릿은 [`.env.example`](../.env.example)에 정리되어 있다. 봇은 `.env` 파일을 **자동으로 읽지 않으므로**, `uv run --env-file`, `systemd`의 `EnvironmentFile`, 컨테이너 env 등으로 직접 주입해야 한다. DB에는 사용자 프로필·관심사·발송 이력이 평문으로 저장되므로 환경변수 파일, DB, 백업은 전용 계정만 읽게 둔다.
@@ -128,8 +135,7 @@ sudo journalctl -u ku-notice-monitor -f
 새 버전으로 올릴 때는 백업하고, 코드를 받아 다시 시작한다.
 
 ```sh
-cd /opt/ku-notice-monitor
-sudo -u kubot -H /usr/local/bin/uv run --no-sync --env-file /etc/ku-notice-monitor.env python scripts/ops.py backup
+kubot scripts/ops.py backup --keep 14
 sudo -u kubot -H git pull --ff-only
 sudo -u kubot -H /usr/local/bin/uv sync --locked
 sudo systemctl restart ku-notice-monitor
@@ -139,23 +145,23 @@ sudo systemctl restart ku-notice-monitor
 
 ## 5. 운영 CLI (`scripts/ops.py`)
 
-기본 `--db`는 `DATABASE_PATH` 환경변수, 미지정 시 `ku-v2.sqlite3`이다.
+`kubot`은 [2장](#서버에-설치하기)에서 만든 함수다. 기본 `--db`는 `DATABASE_PATH` 환경변수, 미지정 시 `ku-v2.sqlite3`이다.
 
 ```sh
 # 1) 상태 점검 (정상이면 exit 0, 이상 시 exit 1)
-uv run python scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json] [--notify]
+kubot scripts/ops.py health [--db PATH] [--heartbeat PATH] [--max-stale SEC] [--json] [--notify]
 
 # 2) 온라인 백업 (WAL 안전, integrity_check 검증, 권한 0600, 오래된 정기 백업 자동 정리, 복구 전 안전 백업은 유지)
-uv run python scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]
+kubot scripts/ops.py backup [--db PATH] [--out PATH | --dir DIR] [--keep N]
 
 # 3) 검증된 복구 (기본으로 기존 DB 안전 백업 생성 후 복구)
-uv run python scripts/ops.py restore BACKUP [--db PATH] [--no-safety-backup]
+kubot scripts/ops.py restore BACKUP [--db PATH] [--no-safety-backup]
 
 # 4) 읽기 전용 통계 조회
-uv run python scripts/ops.py stats [--db PATH] [--json]
+kubot scripts/ops.py stats [--db PATH] [--json]
 
 # 5) 만료된 캐시 행 정리 (people/posts/mail/receipts/reservations는 절대 삭제하지 않음)
-uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days N]
+kubot scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days N]
 ```
 
 ## 6. 로그와 헬스체크 모니터링
@@ -186,31 +192,26 @@ uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days
 WAL 모드 실행 중에도 안전하게 백업할 수 있다.
 
 ```sh
-uv run python scripts/ops.py backup \
-  --db /var/lib/ku-notice-monitor/ku-v2.sqlite3 \
-  --dir /var/lib/ku-notice-monitor/backups \
-  --keep 14
+kubot scripts/ops.py backup --keep 14
 ```
 
-백업 과정은 임시 파일(`0600`)에 SQLite 온라인 `backup()` API로 복제한 뒤 `PRAGMA integrity_check == 'ok'`를 통과해야만 원자적으로 교체한다. 가능하면 백업 파일을 주기적으로 다른 저장소(오프사이트)에도 복사해 둔다.
+백업은 DB 옆의 `backups/`에 쌓이고, `--keep`보다 오래된 것은 지운다. 기본은 7개이므로 직접 백업할 때도 `cron`과 같은 수를 적는다. 백업 과정은 임시 파일(`0600`)에 SQLite 온라인 `backup()` API로 복제한 뒤 `PRAGMA integrity_check == 'ok'`를 통과해야만 원자적으로 교체한다. 가능하면 백업 파일을 주기적으로 다른 저장소(오프사이트)에도 복사해 둔다.
 
 ### 검증된 복구
 
 1. 실행 중인 봇을 먼저 중지한다(`sudo systemctl stop ku-notice-monitor`).
 2. 백업 파일로 복구한다(기본으로 기존 DB의 안전 백업이 먼저 생성된다). 봇이 실행 중이면 복구를 거부한다. 기존 DB가 손상돼 백업할 수 없으면 원본 바이트를 `backups/*-pre-restore-*.damaged`로 보관한다.
    ```sh
-   uv run python scripts/ops.py restore \
-     /var/lib/ku-notice-monitor/backups/ku-v2-YYYYMMDD-HHMMSS.sqlite3 \
-     --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   kubot scripts/ops.py restore /var/lib/ku-notice-monitor/backups/ku-v2-YYYYMMDD-HHMMSS.sqlite3
    ```
    `restore`는 백업의 `integrity_check`, `user_version >= 200`, 필수 테이블(`people`, `posts`, `mail`, `receipts`, `cursor_state`)을 먼저 검증하므로 손상되거나 잘못된 파일로는 대상 DB를 덮어쓰지 않는다.
 3. 복구한 DB의 사용자 수와 공지 수를 확인한다.
    ```sh
-   uv run python scripts/ops.py stats --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   kubot scripts/ops.py stats
    ```
 4. 봇을 다시 시작하고(`sudo systemctl start ku-notice-monitor`) 첫 수집이 끝난 뒤 상태를 점검한다. 봇이 멈춘 동안에는 `health`가 이상으로 표시된다.
    ```sh
-   uv run python scripts/ops.py health --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   kubot scripts/ops.py health
    ```
 
 ## 8. 무손실 마이그레이션 체크리스트
@@ -218,13 +219,16 @@ uv run python scripts/ops.py backup \
 ### v1 → v2 (`user_version` 1~5 → 201)
 
 기존 봇과 DB 쓰기를 멈춘 뒤 실행한다. 리허설과 최종 이관의 대상 경로는 다르게 잡는다.
-기존 웹훅이 있다면 전환 전에 해제한다. 토큰은 실행 환경에서 주입한다.
+기존 웹훅이 있다면 전환 전에 해제한다. 원본은 전용 계정이 읽을 수 있는 폴더에 복사해서 쓴다. `-wal` 파일이 있으면 함께 복사해야 마지막 기록이 빠지지 않는다.
 
 ```sh
-export DATABASE_PATH=/path/ku-v2.sqlite3
-uv run python scripts/migrate.py /path/service.sqlite3 "$DATABASE_PATH" &&
-uv run python scripts/verify_migration.py /path/service.sqlite3 "$DATABASE_PATH" &&
-uv run python scripts/preflight.py --all-boards
+sudo install -d -o kubot -g kubot -m 700 /var/lib/ku-notice-monitor/v1
+sudo sh -c 'install -o kubot -g kubot -m 600 /path/service.sqlite3* /var/lib/ku-notice-monitor/v1/'
+V1=/var/lib/ku-notice-monitor/v1/service.sqlite3
+V2=/var/lib/ku-notice-monitor/ku-v2.sqlite3
+kubot scripts/migrate.py "$V1" "$V2" &&
+kubot scripts/verify_migration.py "$V1" "$V2" &&
+kubot scripts/preflight.py --all-boards
 ```
 
 - 이관 전 출력되는 자동 백업(기본 대상 폴더의 `backups/`, 권한 0600)과 원본을 보관한다.
@@ -244,16 +248,16 @@ uv run python scripts/preflight.py --all-boards
 
 ```sh
 # 전체 활성 게시판 점검
-uv run python scripts/check_feeds.py
+kubot scripts/check_feeds.py
 
 # 특정 게시판 ID만 점검 (반복 지정 가능)
-uv run python scripts/check_feeds.py --board 234 --board 235
+kubot scripts/check_feeds.py --board 234 --board 235
 
 # www.konkuk.ac.kr 게시판 ID 범위 스캔
-uv run python scripts/check_feeds.py --scan-konkuk 230-260
+kubot scripts/check_feeds.py --scan-konkuk 230-260
 
 # 추가 URL 및 JSON 리포트
-uv run python scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do
+kubot scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do
 ```
 
 모든 점검 대상이 정상이면 종료 코드 `0`, 실패가 있으면 `1`을 반환한다. 수동 실행용 워크플로인 [`.github/workflows/feed-check.yml`](../.github/workflows/feed-check.yml)에서도 같은 CLI를 호출한다.

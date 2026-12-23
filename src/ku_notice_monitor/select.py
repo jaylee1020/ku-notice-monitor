@@ -1371,7 +1371,8 @@ def publish(
         if not post.rowcount or baseline:
             return 0
         users = db.execute(
-            """select chat,profile,mode,digest_hour,digest_day from people where state='active' and profile is not null
+            """select chat,profile,mode,digest_hour,digest_day,start,end from people
+    where state='active' and profile is not null
     and not exists(select 1 from receipts r where r.chat=people.chat and key=?)""",
             (n.key,),
         ).fetchall()
@@ -1390,11 +1391,7 @@ def publish(
                 reason = match(p, n, f)
             if not reason:
                 continue
-            mode = str(row["mode"] or "immediate")
-            due = delivery_due(
-                now, mode, int(row["digest_hour"]), int(row["digest_day"]), f.deadline or "", n.published
-            )
-            rows.append((chat, post_id, reason, due))
+            rows.append((chat, post_id, reason, delivery_due(now, row, f.deadline or "", n.published)))
         if bundle:
             return db.executemany(
                 "insert into mail(chat,post,reason,due,bundled) values(?,?,?,?,0)", rows

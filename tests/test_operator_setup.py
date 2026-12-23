@@ -44,6 +44,11 @@ def test_guide_keeps_every_file_where_the_bot_account_can_write():
         assert target.startswith(home[1] + "/"), target
 
 
+def test_guide_never_shortens_the_kept_backups():
+    kept = [words[words.index("--keep") + 1] for words in commands("ops") if words[0] == "backup"]
+    assert len(kept) >= 3 and set(kept) == {"14"}
+
+
 def test_first_install_passes_preflight_without_a_database(tmp_path):
     missing = tmp_path / "ku-v2.sqlite3"
     assert [c["status"] for c in preflight.check_database(missing, new=True)] == [preflight.STATUS_PASS]
@@ -125,11 +130,27 @@ class TestAlerts:
         assert "학사공지" in both[0] and "메시지를 받지 못하고" in both[0]
         assert server(failing_boards=down(28)) == []
 
-    def test_reminds_every_day(self, server, monkeypatch):
+    def test_reminds_once_a_day(self, server, monkeypatch):
+        begun = time.time()
+        told = []
         assert server(status="stopped")
-        now = time.time() + 86400 + 60
-        monkeypatch.setattr(time, "time", lambda: now)
+        for half_hours in range(1, 100):
+            monkeypatch.setattr(time, "time", lambda now=begun + half_hours * 1800: now)
+            told += server()  # 멈춘 봇의 기록은 점점 오래된다.
+        assert len(told) == 2 and all("멈춰" in text for text in told)
+
+    def test_waits_for_a_full_round_before_saying_it_is_fixed(self, server):
         assert server(status="stopped")
+        assert server(status="starting", boards_ok=0) == []
+        assert server(status="stopped") == []
+        assert "다시 정상" in server(status="ok")[0]
+
+    def test_tells_again_when_a_solved_problem_returns(self, server):
+        board = [{"id": 1, "name": "학사공지", "since": time.time() - 90000}]
+        deaf = {"ok": 0, "failed": 9, "code": 409}
+        assert server(failing_boards=board, chat=deaf)
+        assert server(failing_boards=board) == []
+        assert "메시지를 받지 못하고" in server(failing_boards=board, chat=deaf)[0]
 
     def test_retries_when_the_alert_itself_fails(self, server):
         def offline(text: str) -> None:

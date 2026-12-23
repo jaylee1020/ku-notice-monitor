@@ -560,7 +560,8 @@ def health_check(
                     else:
                         age = max(0.0, time.time() - float(raw_ts))
                         heartbeat_age_sec = round(age, 2)
-                        if age > max_stale_sec:
+                        # 멈춘 봇의 기록이 오래되는 것은 당연하다. 새 문제로 다시 알리지 않는다.
+                        if age > max_stale_sec and parsed.get("status") != "stopped":
                             issues.append(
                                 f"하트비트가 오래되었습니다 ({heartbeat_age_sec:.0f}초 > {max_stale_sec}초)"
                             )
@@ -584,10 +585,9 @@ def _alert_message(issues: list[str], told: dict[str, object]) -> str:
     known = told.get("issues")
     if not issues:
         return "✅ 건대봇이 다시 정상이에요." if known else ""
-    kinds = _issue_kinds(issues)
-    sent = told.get("ts")
+    sent = told.get("told_at")
     quiet = isinstance(sent, (int, float)) and time.time() - sent < ALERT_AGAIN_SEC
-    if isinstance(known, list) and set(kinds) <= set(known) and quiet:
+    if isinstance(known, list) and set(_issue_kinds(issues)) <= set(known) and quiet:
         return ""
     return "🚨 건대봇에 문제가 있어요.\n\n" + "\n".join(f"· {issue}" for issue in issues)
 
@@ -607,10 +607,18 @@ def alert_operator(result: dict[str, object], state_path: Path, send: Callable[[
         told = parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         pass
+    heartbeat = result.get("heartbeat")
+    if not issues and isinstance(heartbeat, dict) and heartbeat.get("status") == "starting":
+        # 막 켜졌을 뿐이다. 게시판을 한 바퀴 읽어 봐야 나았는지 안다.
+        return False
     message = _alert_message(issues, told)
     if message:
         send(redact_secrets(message))
-        write_heartbeat(state_path, {"issues": _issue_kinds(issues)})
+        told["told_at"] = time.time()
+    kinds = _issue_kinds(issues)
+    if message or kinds != (told.get("issues") or []):
+        # 풀린 문제는 잊어야 다시 생겼을 때 알린다.
+        write_heartbeat(state_path, {"issues": kinds, "told_at": told.get("told_at")})
     return bool(message)
 
 

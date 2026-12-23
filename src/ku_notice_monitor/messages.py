@@ -73,7 +73,7 @@ def card(
     if deadline:
         left = time_left(deadline, published or "", today or datetime.now(KST).date())
         lines.append(f"⏰ 마감 · {deadline[:100]}{left}")
-        if early:
+        if early and "지났어요" not in left:
             lines.append("다음 요약 전에 마감해서 먼저 보내요.")
     if summary and summary.strip() != title.strip():
         lines.extend(["", summary[:900]])
