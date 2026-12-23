@@ -1,14 +1,16 @@
 """복수전공생, 편입생, 대학원생처럼 버튼만으로는 다 말하지 못하는 사람이 가입한다."""
 
+import asyncio
 import json
 import time
 from datetime import date, timedelta
 
 import pytest
 from test_first_chat import Chat
-from test_scenarios import TODAY, Phone, School
+from test_scenarios import BOARDS, TODAY, Phone, School
 
-from ku_notice_monitor import majors
+from ku_notice_monitor import crawl, majors
+from ku_notice_monitor.__main__ import Failure, drain
 from ku_notice_monitor.catchup import CatchupSession
 from ku_notice_monitor.onboarding import _normalize_major
 from ku_notice_monitor.select import Notice, local_facts, match
@@ -101,6 +103,11 @@ def test_college_name_is_not_mistaken_for_a_department(chat):
     assert "기술경영학과" in chat.buttons()
 
 
+@pytest.mark.parametrize("typed", ["수의대생", "수의대", "상허교양대학"])
+def test_small_college_opens_its_list_too(chat, typed):
+    assert "대학에서 학과를 골라" in chat.send(typed)
+
+
 def test_college_that_changes_its_name_in_march():
     assert majors.college("생명대", date(2027, 2, 28)) == "생명과학대학"
     assert majors.college("생명대", majors.RENAME_DAY) == "융합생명과학대학"
@@ -129,6 +136,7 @@ def test_other_departments_in_the_year_answer_never_replace_the_major(chat, type
         ("아뇨 전자과요", "전기전자공학부"),
         ("경영/컴공", "경영학과, 컴퓨터공학부"),
         ("경영 + 컴공", "경영학과, 컴퓨터공학부"),
+        ("경영,", "경영학과"),
     ],
 )
 def test_department_corrected_in_the_year_answer(chat, typed, major):
@@ -371,7 +379,7 @@ class TestEditedBeforeDelivery:
             school.edit(235, body=self.body(days))
             school.visit(phone.db, 235)
             got += phone.receive()
-        assert len(got) == 4  # 처음 글, 고친 글, 되돌린 글, 다시 고친 글
+        assert len(got) == 1 + crawl.MAX_VERSIONS
 
     def test_replaced_text_is_not_listed_as_a_change(self, phone):
         school = School()
@@ -393,3 +401,82 @@ class TestEditedBeforeDelivery:
         school.edit(235, body="대상: 재학생\n마감은 그림을 보세요. 문의: 3번 창구로 변경")
         school.visit(phone.db, 235)
         assert any("D-20" in text for text in phone.receive())
+
+    def test_last_text_wins_even_after_switching_twice(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        for days in (25, 20, 25, 20):
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+        assert phone.receive() == []
+
+    def test_long_notice_restored_before_delivery_sends_nothing(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        long = "\n학과 사무실에 문의해 주세요." * 200
+        school.edit(235, body=self.body(20) + long)
+        school.visit(phone.db, 235)
+        phone.receive()
+        for days in (25, 20):
+            school.edit(235, body=self.body(days) + long)
+            school.visit(phone.db, 235)
+        assert phone.receive() == []
+
+    def test_copy_on_another_board_reaches_a_student_whose_copy_was_withdrawn(self, phone):
+        school = School()
+        self.notice(phone, school)
+        school.write(234, "이전 공지")
+        school.visit(phone.db, 234)
+        school.edit(235, body=self.body(20).replace("재학생", "3학년 재학생"))
+        school.visit(phone.db, 235)
+        school.write(234, "재단 장학생 모집", self.body(20))
+        school.visit(phone.db, 234)
+        assert len(phone.receive()) == 1
+
+    def test_edit_while_the_card_is_being_sent(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        send = phone.call
+
+        async def call(method, **payload):
+            phone.call = send
+            school.edit(235, body=self.body(20))
+            await crawl.collect(phone.db, school, BOARDS[235])
+            return await send(method, **payload)
+
+        phone.call = call
+        got = phone.receive()
+        assert len(got) == 2
+        assert "D-25" in got[0] and "마감이 바뀌었어요" in got[1] and "D-20" in got[1]
+
+    def test_title_already_marked_by_the_school(self, phone):
+        school = School()
+        phone.join("컴퓨터공학부", "1학년", "재학", "장학")
+        school.write(235, "이전 공지")
+        school.visit(phone.db, 235)
+        school.write(235, "[수정] 재단 장학생 모집", self.body(20) + "\n장소: A관 101호")
+        school.visit(phone.db, 235)
+        phone.receive()
+        school.edit(235, body=self.body(20) + "\n장소: B관 202호")
+        school.visit(phone.db, 235)
+        got = phone.receive()
+        assert "제목이" not in got[0] and "202호" in got[0]
+
+    def test_edit_does_not_cut_a_retry_wait_short(self, phone):
+        school = School()
+        self.notice(phone, school)
+
+        async def busy(method, **payload):
+            raise Failure(429, 500)
+
+        phone.call = busy
+        asyncio.run(drain(phone.db, phone))
+        school.edit(235, body=self.body(25))
+        school.visit(phone.db, 235)
+        due = phone.db.execute("select due from mail where bundled is null").fetchone()[0]
+        assert due > time.time() + 400

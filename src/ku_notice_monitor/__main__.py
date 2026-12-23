@@ -23,7 +23,7 @@ from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
 from .revise import change_since, with_note, without_note
-from .select import last_seen
+from .select import VERSION, last_seen, skipped
 from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -189,6 +189,16 @@ def format_digest(mode: str, items: list[dict], today: date | None = None) -> tu
     return {"text": text, "link_preview_options": {"is_disabled": True}}, selected
 
 
+def _correct(db: sqlite3.Connection, chat: int, post: int) -> None:
+    """보내는 사이에 학교가 글을 고쳤는데 새 글을 보내지 않기로 했다면, 방금 옛글을 본 사람에게 새 글을 마저 보낸다."""
+    db.execute(
+        """insert into mail(chat,post,reason,due) select m.chat,m.bundled,m.reason,0 from mail m
+           where m.chat=? and m.post=? and m.bundled>0
+           and not exists(select 1 from mail n where n.chat=m.chat and n.post=m.bundled)""",
+        (chat, post),
+    )
+
+
 def _space_out(db: sqlite3.Connection, chat: int) -> None:
     """한 대화에는 1초에 한 통만 보낸다. 요약보다 먼저 보낼 공지의 음수 표시는 남긴다."""
     db.execute(
@@ -201,12 +211,10 @@ def _space_out(db: sqlite3.Connection, chat: int) -> None:
 def _summary(db: sqlite3.Connection, mail: dict) -> str:
     """앞의 글을 건너뛰고 고친 글을 받는 사람에게는, 마지막으로 본 글부터 바뀐 점을 적는다."""
     summary = str(mail["summary"] or "")
-    if not db.execute(
-        "select 1 from mail where chat=? and bundled=? and sent is null", (mail["chat"], mail["post"])
-    ).fetchone():
+    if "#rev:" not in mail["key"] or not skipped(db, mail["chat"], mail["key"]):
         return summary
     seen = last_seen(db, mail["chat"], mail["key"])
-    now = db.execute("select title,body,published,deadline,cut from posts where id=?", (mail["post"],)).fetchone()
+    now = db.execute(f"select {VERSION} from posts p where id=?", (mail["post"],)).fetchone()
     change = change_since(seen, now) if seen else ""
     return with_note(change, without_note(summary)) if change else without_note(summary)
 
@@ -267,6 +275,8 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
                     "update mail set sent=?, attempts=?, due=? where chat=? and post=?",
                     (sent, nxt_attempts, next_due, chat, item["post"]),
                 )
+                if sent:
+                    _correct(db, chat, item["post"])
             _space_out(db, chat)
         return True
 
@@ -306,6 +316,8 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
             "update mail set sent=?, attempts=?,due=? where chat=? and post=?",
             (sent, next_attempts, (time.time() + delay) * (-1 if early else 1), chat, row["post"]),
         )
+        if sent:
+            _correct(db, chat, row["post"])
         _space_out(db, chat)
     return True
 

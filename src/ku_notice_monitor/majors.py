@@ -296,6 +296,7 @@ _COLLEGE_NAMES = {
     "사과대": "사회과학대학",
     "예디대": "예술디자인대학",
     "생명대": "생명과학대학",
+    "수의대": "수의과대학",
 }
 
 _BY_KEY: dict[str, Major] = {}
@@ -333,14 +334,14 @@ def college_named(word: str) -> str:
 
 
 def college(answer: str, today: date) -> str:
-    """"공대생이에요", "사범대학 3학년"처럼 단과대만 말했으면 그 이름. 고를 학과가 여럿인 단과대만 본다."""
+    """"공대생이에요", "사범대학 3학년"처럼 단과대만 말했으면 그 이름. 고를 학과가 있는 단과대만 본다."""
     said = re.sub(r"(?:[1-6]학년)?(?:재학생|학생|재학중|생)?(?:입니다|이?에요|예요|이요|요)?[.!~]*$", "", _key(answer))
     name = _COLLEGE_NAMES.get(said, "")
-    now = [college for _, college in offered(today)]
+    now = {college for _, college in offered(today)}
     if name not in now:
         # 3월부터 "생명대"는 융합생명과학대학이다.
         name = next((m.next_college for m in MAJORS if name and m.college == name and m.next_college in now), "")
-    return name if now.count(name) > 1 else ""
+    return name if name in now else ""
 
 
 def parse(text: str) -> list[Major]:

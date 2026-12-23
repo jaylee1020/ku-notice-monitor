@@ -445,13 +445,13 @@ async def collect(
                 (n.key,),
             ).fetchall()
             before = [v for v in versions if v["fingerprint"] == fp or v["key"].startswith(rev_key)]
-            if len(versions) > MAX_VERSIONS or len(before) > 1 or versions[0] in before:
+            if len(versions) > MAX_VERSIONS or versions[0] in before:
                 continue
             if before:
-                # The school put an earlier text back. Say so once, but not for a page that keeps switching.
-                if not change_since(versions[0], before[0]):
+                # The school put an earlier text back. A page that switches between two trivial variants is not news.
+                if not change_since(versions[0], before[0], unsure=""):
                     continue
-                rev_key += "-2" if before[0]["key"].startswith(rev_key) else ""
+                rev_key += f"-{len(before) + 1}"
             missed = catchup is not None and not catchup.is_recent(n)
             if not missed:
                 await _enrich_body(reader, n)
@@ -461,7 +461,7 @@ async def collect(
             change = what_changed(
                 old["title"].removeprefix(EDITED),
                 old["body"] or "",
-                n.title,
+                n.title.removeprefix(EDITED) if old["title"].startswith(EDITED) else n.title,
                 n.body,
                 n.published,
                 known=old["deadline"] or "",

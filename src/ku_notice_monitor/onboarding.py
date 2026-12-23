@@ -114,8 +114,8 @@ def _said_year(text: str, major: str = "") -> str:
 def _other_major(text: str) -> str:
     """앞에서 답한 학과를 고치는 말이면 그 학과. "복수전공은 경영이에요"나 "컴공 3학년"은 고치는 말이 아니다."""
     text = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
-    words = re.split(r"[\s,，/+&]+", text.strip())
-    return text if all(majors.parse(w) for w in words) else ""
+    words = [w for w in re.split(r"[\s,，/+&]+", text) if w]
+    return text if words and all(majors.parse(w) for w in words) else ""
 
 
 def _said_status(text: str) -> str:

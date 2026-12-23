@@ -107,8 +107,10 @@ def what_changed(
     return _body_change(old_body, new_body, old_cut, new_cut)
 
 
-def change_since(seen: sqlite3.Row, now: sqlite3.Row) -> str:
+def change_since(seen: sqlite3.Row, now: sqlite3.Row, unsure: str = _UNREAD) -> str:
     """저장한 두 글을 견준다. 학생이 마지막으로 본 글로 되돌아왔으면 빈 글자."""
+    if seen["fingerprint"] and seen["fingerprint"] == now["fingerprint"]:
+        return ""
     cut = [True if len(row["body"] or "") >= STORED_LEN else row["cut"] for row in (seen, now)]
     change = what_changed(
         seen["title"].removeprefix(EDITED),
@@ -122,4 +124,4 @@ def change_since(seen: sqlite3.Row, now: sqlite3.Row) -> str:
         known_now=now["deadline"] or "",
     )
     # 끝까지 저장하지 못한 글은 뒤쪽이 바뀌었을 수 있다.
-    return change or (_UNREAD if any(cut) else "")
+    return change or (unsure if any(cut) else "")

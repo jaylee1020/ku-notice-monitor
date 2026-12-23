@@ -1334,6 +1334,8 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
         chats.update(
             int(m["chat"])
             for m in db.execute("select chat from mail where post=? and (sent is not null or attempts<8)", (row["id"],))
+            # 고쳐진 뒤로 받을 글이 없어진 사람은 받은 것이 아니다.
+            if not skipped(db, m["chat"], key) or _alive(db, m["chat"], key)
         )
     return chats
 
@@ -1345,7 +1347,7 @@ def _waiting(db: sqlite3.Connection, n: Notice, f: Facts) -> dict[int, list[sqli
     if not edited:
         return chats
     for row in db.execute(
-        """select m.chat,m.post,m.reason,m.due,p.title,p.body,p.published,p.deadline
+        """select m.chat,m.post,m.reason,m.due,m.attempts,p.title,p.body,p.published,p.deadline
            from mail m join posts p on p.id=m.post
            where (p.key=?1 or (p.key>=?1||'#rev:' and p.key<?1||'#rev;')) and p.key!=?2
            and m.sent is null and m.payload is null and coalesce(m.bundled,0)=0 and m.attempts<8 order by p.id""",
@@ -1359,12 +1361,37 @@ def _waiting(db: sqlite3.Connection, n: Notice, f: Facts) -> dict[int, list[sqli
     return chats
 
 
+_SAME_NOTICE = "(p.key=?2 or (p.key>=?2||'#rev:' and p.key<?2||'#rev;'))"
+VERSION = "p.id,p.title,p.body,p.published,p.deadline,p.cut,p.fingerprint"
+
+
+def skipped(db: sqlite3.Connection, chat: int, key: str) -> bool:
+    """이 사람에게 보내지 않고 고친 글로 갈음한 버전이 있다."""
+    return bool(
+        db.execute(
+            f"""select 1 from mail m join posts p on p.id=m.post join posts s on s.id=m.bundled
+                where m.chat=?1 and m.sent is null and {_SAME_NOTICE} and s.key like ?2||'#rev:%' limit 1""",
+            (chat, key.partition("#rev:")[0]),
+        ).fetchone()
+    )
+
+
+def _alive(db: sqlite3.Connection, chat: int, key: str) -> bool:
+    """이 사람이 같은 글의 어느 버전이든 받았거나 기다린다."""
+    return bool(
+        db.execute(
+            f"""select 1 from mail m join posts p on p.id=m.post where m.chat=?1 and {_SAME_NOTICE}
+                and (m.sent is not null or (coalesce(m.bundled,0)=0 and m.attempts<8)) limit 1""",
+            (chat, key.partition("#rev:")[0]),
+        ).fetchone()
+    )
+
+
 def last_seen(db: sqlite3.Connection, chat: int, key: str) -> sqlite3.Row | None:
     """이 사람이 마지막으로 받은 같은 글의 버전. 재가동 요약에 묶여 간 것도 받은 것이다."""
     row: sqlite3.Row | None = db.execute(
-        """select p.id,p.title,p.body,p.published,p.deadline,p.cut from mail m join posts p on p.id=m.post
-           left join posts s on s.id=m.bundled
-           where m.chat=?1 and (p.key=?2 or (p.key>=?2||'#rev:' and p.key<?2||'#rev;'))
+        f"""select {VERSION} from mail m join posts p on p.id=m.post left join posts s on s.id=m.bundled
+           where m.chat=?1 and {_SAME_NOTICE}
            and (m.sent is not null or (s.id is not null and s.key not like ?2||'#rev:%'))
            order by p.id desc limit 1""",
         (chat, key.partition("#rev:")[0]),
@@ -1419,7 +1446,7 @@ def publish(
         ).fetchall()
         rows: list[tuple[int, int, str, float]] = []
         post_id = int(post.lastrowid or 0)
-        stored = db.execute("select title,body,published,deadline,cut from posts where id=?", (post_id,)).fetchone()
+        stored = db.execute(f"select {VERSION} from posts p where id=?", (post_id,)).fetchone()
         already = _repost_recipients(db, n, f.deadline)
         for row in users:
             chat = int(row["chat"])
@@ -1438,9 +1465,12 @@ def publish(
             if not reason or (earlier and (seen := last_seen(db, chat, n.key)) and not change_since(seen, stored)):
                 continue  # 기다리는 사이에 이미 받은 글로 되돌아왔으면 알릴 것이 없다.
             due = delivery_due(now, row, f.deadline or "", n.published)
+            retry = max((abs(m["due"]) for m in earlier if m["attempts"]), default=0.0)
             if due > 0:
                 # 이미 보낼 차례가 된 공지를 고쳤다고 다음 요약까지 미루지 않는다.
                 due = min([due, *(m["due"] for m in earlier if m["due"] > 0)])
+            elif retry > now:
+                due = -retry if due < 0 else retry
             rows.append((chat, post_id, reason, due))
         # 아직 보내지 않은 앞의 글은 고친 글로 갈음한다. 요약 한 통에 예전 마감과 새 마감이 함께 나오지 않는다.
         reached = {int(row["chat"]) for row in users}
