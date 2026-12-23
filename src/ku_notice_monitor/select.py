@@ -967,9 +967,10 @@ def _families_in(text: str) -> set[int]:
 
 
 def quoted(word: str, closed: str, opened: str) -> str:
-    """‘인턴’과, ‘봉사’와. 받침이 있으면 closed, 없으면 opened를 붙인다."""
+    """‘인턴’과, ‘봉사’와. 받침이 있으면 closed, 없으면 opened. ㄹ받침 뒤에는 "으로"를 안 쓴다."""
     last = ord(word[-1]) - 0xAC00 if word else -1
-    return f"‘{word}’{closed if 0 <= last < 11172 and last % 28 else opened}"
+    final = last % 28 if 0 <= last < 11172 else 0
+    return f"‘{word}’{closed if final and (closed != '으로' or final != 8) else opened}"
 
 
 def _wanted(p: dict) -> list[str]:

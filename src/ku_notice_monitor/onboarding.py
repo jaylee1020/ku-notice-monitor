@@ -71,47 +71,35 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
-_YEAR_RE = re.compile(r"\s*([1-6])\s*(?:요|이요)?[.!\s]*|[^\d\n]{0,8}(?<!\d)([1-6])\s*학년(?!\s*\d)[^\d\n]{0,8}")
-_NEWCOMER_RE = re.compile(
-    r"(?:저는|저|이제|지금)?\s*(?:신입생|새내기)(?:이에요|이예요|예요|에요|입니다|이요|요)?[.!\s]*"
-)
+# 대답 전체가 지금 상태를 말할 때만 읽는다. "휴학 안 해요", "내년에 3학년"처럼 다른 말이 섞이면 다시 묻는다.
+_NOW = r"(?:저는|저|지금은?|현재는?|이제|올해)?"
+_IS = r"(?:이에요|이예요|예요|에요|입니다|이요|요|임|어요|습니다|있어요|있습니다|있음|음)?"
+_YEAR_RE = re.compile(rf"{_NOW}([1-6])(?:학년)?(?:재학중)?{_IS}")
+_NEWCOMER_RE = re.compile(rf"{_NOW}(?:신입생|새내기){_IS}")
+_STATUSES = {
+    status: re.compile(rf"{_NOW}(?:{said}){_IS}")
+    for status, said in {
+        "재학": r"재학(?:중|생)?|(?:학교에?)?다니고|(?:학교에?)?다니는중",
+        "휴학": r"휴학(?:중|생|했)?",
+        "군휴학": r"군휴학(?:중|생|했)?|군대에?(?:갔|왔|가있)|군대에?있|군복무중|복무중|군인",
+        "졸업예정": r"졸업예정(?:자|생)?|졸업유예(?:중|생|했)?|졸업을?앞두고|졸업을?앞둔학생|수료(?:생|했)?",
+        "졸업": r"졸업(?:생|했)?",
+        "기타": r"기타",
+    }.items()
+}
 
 
 def _said_year(text: str) -> str:
-    """"3", "3학년이에요", "신입생". "내년에 3학년"처럼 지금이 아닌 학년은 짐작하지 않고 고르게 한다."""
-    if _NEWCOMER_RE.fullmatch(text):
+    said = re.sub(r"[\s.!~]", "", text)
+    if _NEWCOMER_RE.fullmatch(said):
         return "1학년"
-    found = _YEAR_RE.fullmatch(text)
-    if not found or re.search(r"아니|말고|내년|다음|예정|되|돼|올라|지나|끝|마치|마쳤", text):
-        return text
-    return f"{found[1] or found[2]}학년"
-
-
-# 앞에서부터 찾아 지운다. "군휴학"은 휴학보다, "졸업 예정"은 졸업보다 먼저 본다.
-_STATUSES = (
-    ("군휴학", r"군휴학|군복무(?:중|하)|복무중|군대(?:에|를)?(?:갔|왔|가있|있)|입대했|군인|현역|공익"),
-    ("졸업예정", r"졸업을?(?:예정|유예|준비|앞두)|졸예|수료"),
-    ("휴학", r"휴학"),
-    ("졸업", r"졸업"),
-    ("재학", r"재학|다니고|다녀요|다닙니다|다녀"),
-    ("기타", r"기타"),
-)
-_UNSURE_STATUS_RE = re.compile(
-    r"복학|전역|제대|군필|미필|마치|마쳤|끝|학군단|rotc|다녀왔|아니|말고|(?:안|못)[했갔간가하할다]|멀었|하려|"
-    r"(?:휴학|입대)(?:예정|할)",
-    re.IGNORECASE,
-)
+    found = _YEAR_RE.fullmatch(said)
+    return f"{found[1]}학년" if found else text
 
 
 def _said_status(text: str) -> str:
-    """"재학 중이에요", "군대 갔어요". 둘 이상이거나 지난 일, 앞으로의 일이면 짐작하지 않고 고르게 한다."""
-    said = re.sub(r"\s", "", text)
-    found = []
-    for status, pattern in _STATUSES:
-        if re.search(pattern, said):
-            found.append(status)
-            said = re.sub(pattern, "", said)
-    return found[0] if len(found) == 1 and not _UNSURE_STATUS_RE.search(re.sub(r"\s", "", text)) else text
+    said = re.sub(r"[\s.!~]", "", text)
+    return next((status for status, pattern in _STATUSES.items() if pattern.fullmatch(said)), text)
 
 
 _UNDECIDED_RE = re.compile(r"미정|(?:안|못)\s*정|모름|몰라|모르|(?:^|\s)(?:없|아니요|아직\s*$)")

@@ -32,11 +32,13 @@ _CHANGES = "수정|변경[하해할]~|바꾸~|바꿔~|바꿀~|바뀌~|바뀜|고
 _TURN = "꺼~|끄~|끌~|켜~|켤~|정지|일시정지|중지|멈~|쉬고싶~|쉴래~|쉴게~"
 _REQUESTS: dict[str, tuple[str, ...]] = {
     "/unsubscribe": (
-        "(?:이제|그만)?(?:구독|알림|봇|회원)?[을를]?(?:해지|탈퇴|구독취소|구독끊~)",
+        "(?:이제|그만)?(?:구독|알림|봇|회원)?[을를]?(?:해지|탈퇴)",
+        "구독[을를]?(?:취소|끊~|그만~)",
         "내?정보삭제",
     ),
     "/settings": (
         "그만(?:받~|보내~|와~)?",
+        "(?:공지|알림)[을를은는]?(?:이제|더)?(?:취소|안받~|받기싫~|필요없~)",
         f"(?:공지|알림)?[을를은는]?(?:그만|잠깐만?|잠시만?|당분간|다시)?(?:{_TURN})",
         "(?:알림)?설정",
         "방해금지(?:시간)?",
@@ -74,15 +76,19 @@ _REQUESTS: dict[str, tuple[str, ...]] = {
     ),
 }
 _PATTERNS = {
-    name: re.compile(f"(?:{'|'.join(said)})(?:{'|'.join(_ENDS)})*".replace("~", r"\w{0,5}"))
+    name: re.compile(f"(?:{'|'.join(said)})(?:{'|'.join(_ENDS)}){{0,3}}".replace("~", r"\w{0,5}"))
     for name, said in _REQUESTS.items()
 }
+# 부탁은 짧다. 긴 글을 정규식에 넣으면 한 사람의 메시지가 봇 전체를 멈출 수 있다.
+_LONGEST = 30
 _LEAVING = {"취소": "/cancel", "그만": "/cancel", "그만할래요": "/cancel", "도움말": "/help"}
 
 
 def command(text: str, writing: bool) -> str:
     """이 말이 부탁하는 명령. 없으면 빈 글자. writing이면 내 정보를 적는 중이라 그만두겠다는 말만 읽는다."""
     said = re.sub(r"[\s.!?~,ㅠㅜㅋ^]+", "", text).casefold()
+    if len(said) > _LONGEST:
+        return ""
     if writing:
         return _LEAVING.get(said, "/unsubscribe" if _PATTERNS["/unsubscribe"].fullmatch(said) else "")
     return next((name for name, pattern in _PATTERNS.items() if said and pattern.fullmatch(said)), "")

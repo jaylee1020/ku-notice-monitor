@@ -472,10 +472,10 @@ def _route_input(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: b
         elif not button and not text.startswith("/"):
             if time.time() >= pending["until"]:
                 text = "/expired"
+            elif text.strip("!. ") == "취소":
+                text = "/search" if pending["kind"] == "search" else "/exclude"
             elif pending["kind"] == "search":
                 text = "/search " + text
-            elif text.strip("!. ") == "취소":
-                text = "/exclude"
             else:
                 # Treat '삭제', '초기화', etc. as literal terms when using the add button.
                 text = "/exclude + " + text

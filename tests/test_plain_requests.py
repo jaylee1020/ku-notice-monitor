@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -45,6 +46,8 @@ def chat():
         ("해지할래요", "구독 해지"),
         ("탈퇴", "구독 해지"),
         ("구독 취소해주세요", "구독 해지"),
+        ("구독을 끊을래요", "구독 해지"),
+        ("알림 안 받을래요", "일시정지"),
         ("하루에 한 번만 받고 싶어요", "하루 요약"),
         ("모아서 보내줘", "하루 요약"),
         ("학과 바꾸고 싶어요", "한 항목 수정"),
@@ -167,7 +170,31 @@ def test_long_questions_keep_the_important_word(chat, asked, found):
     assert found in screen if found else "찾은 공지가 없어요" in screen
 
 
+def test_period_words_with_particles_and_words_that_only_look_like_periods(chat):
+    recent = chat.send("이번 주에 올라온 장학 공지")
+    assert "최근 7일" in recent and "지난달" not in recent
+    assert "7일 안에 마감" in chat.send("이번 주에 마감하는 공지")
+    add(chat.db, "234:7", "이번 주제 발표회", "학사공지", 30)
+    assert "이번 주제 발표회" in chat.send("이번 주제 발표회")
+
+
+def test_nickname_prefers_the_board_even_if_one_notice_uses_it(chat):
+    add(chat.db, "234:6", "컴공 학생회 참여", "학사공지", 5)
+    for number in range(3):
+        add(chat.db, f"775:{number + 5}", f"학과 소식 {number}", "컴퓨터공학부", 5)
+    assert "게시판:컴퓨터공학부" in chat.send("컴공 공지")
+
+
+def test_a_message_cannot_freeze_the_bot(chat):
+    for words in ("해지" + "할래" * 40 + "가나다라마바", "알림꺼" * 60, "공지" + "알려" * 90):
+        started = time.perf_counter()
+        chat.send(words)
+        assert time.perf_counter() - started < 1
+
+
 def test_cancel_words_while_answering_a_prompt(chat):
+    chat.send("input:search", button=True)
+    assert "검색 · 취소" not in chat.send("취소")
     chat.send("input:exclude", button=True)
     chat.send("취소")
     assert not json.loads(chat.row()["profile"]).get("excludes")
@@ -210,6 +237,13 @@ def test_year_and_status_can_be_said_in_words(year, status, saved):
         "입대 예정",
         "졸업 안 했어요",
         "졸업하려면 멀었어요",
+        "휴학 안 해요",
+        "휴학생 아님",
+        "군대 가요",
+        "재학 중 아님",
+        "곧 졸업해요",
+        "내년에 졸업해요",
+        "졸업할 예정",
     ],
 )
 def test_an_unclear_status_is_asked_again(unclear):
@@ -233,6 +267,8 @@ def test_an_unclear_status_is_asked_again(unclear):
         "석사 1년차",
         "신입생 아니에요",
         "내년에 3학년",
+        "3학년 아님",
+        "3학년 2학기",
     ],
 )
 def test_an_unclear_year_is_asked_again(unclear):

@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from . import majors
 from .brief import clip
 from .deadline import days_left
-from .interests import STOPWORDS, topic
+from .interests import topic
 from .messages import reply, time_left
 from .select import PARTICLE_RE, Facts, Notice, match, quoted
 from .store import KST
@@ -214,11 +214,14 @@ def _spoken(words: list[str]) -> tuple[list[str], str, int]:
     """기간을 뜻하는 말과 알맹이 없는 말을 덜어 낸다. "오늘 마감"은 올라온 날이 아니라 마감일을 묻는 말이다."""
     said: list[str] = []
     for word in words:
-        if said and said[-1] == "이번" and re.match("[주달]", word):
+        if said and said[-1] == "이번" and re.fullmatch(r"[주달](?:에|에는|은|는|의|까지\w{0,3})?[?!.,~]*", word):
             said[-1] += word
         else:
             said.append(word)
     bare = [w.strip("?!.,~") for w in said]
+    # "이번 주에", "오늘은"
+    times = _PERIOD_WORDS.keys() | _CLOSING.keys()
+    bare = [when if (when := re.sub(r"(?:에는|에|은|는|의)$", "", w)) in times else w for w in bare]
     until = [re.sub(r"까지(?:인|인거|하는)?$", "", w) for w in bare]
     if any(w.startswith("마감") or (u != w and u in _CLOSING) for w, u in zip(bare, until, strict=True)):
         within = next((_CLOSING[u] for u in until if u in _CLOSING), -1)
@@ -318,17 +321,22 @@ _LATEST = """id in (
 )"""
 
 
+# 이전 봇의 발송 기록과 요약용 줄은 공지가 아니다.
+_REAL = "title != '' AND key NOT LIKE 'legacy:delivery:%' AND key NOT LIKE 'catchup:%'"
+_TEXT = (
+    "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "
+    "|| ' ' || coalesce(board,'') || ' ' || coalesce(topic,''))"
+)
+
+
 def _days_left(deadline: str, published: str, today: str) -> int | None:
     return days_left(deadline, published or "", date.fromisoformat(today))
 
 
 def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[list[sqlite3.Row], int, int]:
-    clauses = [_LATEST, "title != ''", "key NOT LIKE 'legacy:delivery:%'", "key NOT LIKE 'catchup:%'"]
+    clauses = [_LATEST, _REAL]
     params: list[object] = []
-    text_expr = (
-        "lower(title || ' ' || coalesce(summary,'') || ' ' || coalesce(body,'') "
-        "|| ' ' || coalesce(board,'') || ' ' || coalesce(topic,''))"
-    )
+    text_expr = _TEXT
     for kw in q.keywords:
         like = f"%{_escape_like(kw.lower())}%"
         clause = f"{text_expr} LIKE ? ESCAPE '\\'"
@@ -381,36 +389,38 @@ def _navigation() -> list[dict[str, str]]:
     ]
 
 
+# "감사위원 모집"에서 "모집"만 남겨 찾으면 아무 공지나 나온다.
+_COMMON = frozenset("신청 모집 안내 공고 방법 추천 관련 대상 기간 일정 확인 선발 접수".split())
+
+
 def forgive(db: sqlite3.Connection, q: SearchQuery, catalog_boards: list[dict]) -> tuple[SearchQuery, list[str]]:
     """Rescue a sentence such as "장학금은 언제까지야?": drop particles and words no notice contains."""
-    anywhere = replace(q, boards=None, since=None, until=None, closing=-1)
-    kept: list[str] = []
-    dropped: list[str] = []
-    for word in q.keywords:
-        bare = word.strip("?!.,~ ")
-        for form in dict.fromkeys((bare, PARTICLE_RE.sub("", bare))):
-            # 고른 기간에만 없는 말이라면 빼지 않는다. 기간을 넓히면 찾을 수 있다.
-            if form and run_search(db, replace(anywhere, keywords=[form]))[1]:
-                kept.append(form)
-                break
-        else:
-            dropped.append(bare or word)
+    said = [word.strip("?!.,~ ") or word for word in q.keywords]
+    forms = [list(dict.fromkeys((word, PARTICLE_RE.sub("", word)))) for word in said]
+    # 어떤 말이 함께 나오는지 공지를 한 번만 훑어 알아낸다. 고른 기간과 게시판은 보지 않는다. 넓히면 찾을 수 있어서다.
+    needles = {form: form.lower().replace(" ", "") for each in forms for form in each if form}
+    together: set[frozenset[str]] = set()
+    for (text,) in db.execute(f"SELECT {_TEXT} FROM posts WHERE {_LATEST} AND {_REAL}"):
+        joined = text.replace(" ", "") if any(len(needle) >= 3 for needle in needles.values()) else ""
+        together.add(
+            frozenset(f for f, needle in needles.items() if f.lower() in text or len(needle) >= 3 and needle in joined)
+        )
+    known = frozenset().union(*together)
+    kept = [next((f for f in each if f in known), "") for each in forms]
+    dropped = [word for word, form in zip(said, kept, strict=True) if not form]
     for word in dropped:
-        there = _at_department(replace(q, keywords=[*kept, word]), word, catalog_boards)
+        there = _at_department(replace(q, keywords=[*filter(None, kept), word]), word, catalog_boards)
         if there and run_search(db, replace(there, since=None, until=None, closing=-1))[1]:
             return there, [w for w in dropped if w != word]
-    kept = [w for w in kept if len(w) > 1]
-    if all(w in STOPWORDS for w in kept):
-        return q, []  # "감사위원 모집"에서 "모집"만 찾으면 아무 공지나 나온다.
-    if not run_search(db, replace(anywhere, keywords=kept))[1]:
-        # 말을 모두 담은 공지가 없다. 주제와 긴 말부터 담아 찾을 수 있는 데까지 찾는다.
-        chosen: list[str] = []
-        for word in sorted(kept, key=lambda w: (not topic(w), w in STOPWORDS, -len(w))):
-            if run_search(db, replace(anywhere, keywords=[*chosen, word]))[1]:
-                chosen.append(word)
-        dropped += [w for w in kept if w not in chosen]
-        kept = [w for w in kept if w in chosen]
-    return replace(q, keywords=kept), dropped
+    # 말을 모두 담은 공지가 없으면 주제와 긴 말부터 담아 찾을 수 있는 데까지 찾는다.
+    chosen: set[str] = set()
+    for form in sorted(filter(None, kept), key=lambda f: (not topic(f), f in _COMMON, -len(f))):
+        if any(chosen | {form} <= found for found in together):
+            chosen.add(form)
+    dropped += [form for form in kept if form and form not in chosen]
+    if dropped and all(form in _COMMON or len(form) < 2 for form in chosen):
+        return q, []
+    return replace(q, keywords=[form for form in kept if form in chosen]), dropped
 
 
 def find(
@@ -418,9 +428,11 @@ def find(
 ) -> tuple[SearchQuery, list[sqlite3.Row], int, int, list[str]]:
     """학과 이름만 말했으면 그 학과 게시판을, 찾은 것이 없으면 너그럽게 다시 찾는다."""
     dropped: list[str] = []
-    if len(q.keywords) == 1 and re.search(r"(?:과|학부)$", q.keywords[0]):
-        there = _at_department(q, q.keywords[0], catalog_boards)
-        if there and run_search(db, replace(there, since=None, until=None, closing=-1))[1]:
+    if len(q.keywords) == 1 and (there := _at_department(q, q.keywords[0], catalog_boards)):
+        # "교육"처럼 흔한 말이기도 한 별칭은 그 말이 든 공지가 훨씬 적을 때만 학과로 본다.
+        here = run_search(db, replace(there, since=None, until=None, closing=-1))[1]
+        named = re.search(r"(?:과|학부)$", q.keywords[0])
+        if here and (named or here >= 3 * run_search(db, replace(q, since=None, until=None, closing=-1))[1]):
             q = there
     rows, total, page = run_search(db, q)
     if not total and q.keywords:
