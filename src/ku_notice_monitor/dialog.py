@@ -578,7 +578,8 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         )
     profile = _load_json_dict(user["profile"])
     registered = has_subscription(profile)
-    if text == "/start" and user["state"] == "blocked":
+    if user["state"] == "blocked":
+        # Any message proves that the student unblocked the bot. Not everyone presses start again.
         save("state", "active")
         user = db.execute("select * from people where chat=?", (uid,)).fetchone()
     if text == "/start" and not user["draft"]:

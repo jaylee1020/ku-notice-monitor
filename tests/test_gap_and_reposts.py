@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +13,7 @@ from test_scenarios import BOARDS, TODAY, Phone, School
 from ku_notice_monitor import __main__ as runtime
 from ku_notice_monitor import crawl
 from ku_notice_monitor.brief import LINE, MAX_LINES, brief, clip
+from ku_notice_monitor.catchup import CatchupSession
 from ku_notice_monitor.deadline import show_day
 from ku_notice_monitor.messages import card, time_left
 from ku_notice_monitor.revise import what_changed
@@ -59,6 +61,15 @@ def test_recovery_does_not_send_notices_older_than_the_records(phone, board):
     assert all(f"새 장학생 모집 {i}\n" in sent for i in range(25))
 
 
+def test_any_message_after_unblocking_brings_notices_back(phone):
+    """차단을 푼 학생이 시작 버튼 대신 바로 말을 걸어도 다시 받는다."""
+    with phone.db:
+        phone.db.execute("update people set state='blocked'")
+    phone.say("국가근로")
+    assert send(phone.db, "235:1", "교내 장학생 모집", published=TODAY.isoformat()) == 1
+    assert len(phone.receive()) == 1
+
+
 def test_no_extra_request_when_nothing_was_pushed_off(db):
     school = School()
     for i in range(30):
@@ -80,7 +91,7 @@ class Unlucky(School):
         return await super().fetch(url, headers, robots)
 
 
-def test_a_failing_second_page_is_retried_then_given_up(phone):
+def test_a_failing_second_page_is_retried_then_put_off(phone):
     school = Unlucky()
     school.write(235, "예전 장학 공지")
     school.visit(phone.db, 235)
@@ -92,6 +103,48 @@ def test_a_failing_second_page_is_retried_then_given_up(phone):
     assert phone.receive() == []
     asyncio.run(crawl.collect(phone.db, school, BOARDS[235]))  # type: ignore[arg-type]
     assert len(phone.receive()) == 20
+    school.write(235, "새 장학생 모집 25")
+    school.visit(phone.db, 235)
+    assert len(phone.receive()) == 1
+    # 봇을 껐다 켜도 학교 서버가 나아지면 나머지가 온다.
+    better = School()
+    better.posts = school.posts
+    better.visit(phone.db, 235)
+    late = "\n".join(phone.receive())
+    assert set(re.findall(r"새 장학생 모집 \d+", late)) == {f"새 장학생 모집 {i}" for i in range(5)}
+    better.calls.clear()
+    better.visit(phone.db, 235)
+    assert phone.receive() == [] and len(better.calls) == 1
+
+
+def test_a_gap_that_stays_unreadable_is_dropped_after_some_days(phone):
+    school = Unlucky()
+    school.write(235, "예전 장학 공지")
+    school.visit(phone.db, 235)
+    for i in range(25):
+        school.write(235, f"새 장학생 모집 {i}")
+    for _ in range(3):
+        school.visit(phone.db, 235)
+    gap = "select count(*) from cache where url like '%#gap'"
+    assert phone.db.execute(gap).fetchone()[0] == 1
+    with phone.db:
+        phone.db.execute("update cache set modified=? where url like '%#gap'", (str(time.time() - 4 * 86400),))
+    school.visit(phone.db, 235)
+    assert phone.db.execute(gap).fetchone()[0] == 0
+
+
+def test_old_notices_found_late_come_in_one_summary(phone):
+    """며칠 응답하지 않던 게시판이 돌아왔을 때 카드가 쏟아지지 않는다."""
+    school = School()
+    school.write(235, "예전 장학 공지", days_ago=9)
+    school.visit(phone.db, 235)
+    for i in range(30):
+        school.write(235, f"새 장학생 모집 {i:02d}", days_ago=3)
+    school.visit(phone.db, 235)
+    CatchupSession().flush(phone.db)
+    texts = phone.receive()
+    assert len(texts) == 21
+    assert all(f"새 장학생 모집 {i:02d}" in "\n".join(texts) for i in range(30))
 
 
 @pytest.mark.parametrize(
@@ -199,25 +252,42 @@ def test_search_shows_that_a_deadline_has_passed(phone):
     assert "마감 지났어요" in phone.say("/search 장학생")
 
 
-@pytest.mark.parametrize("asleep_days,cards,summaries", [(3, 0, 1), (0, 3, 0)])
-def test_waking_from_sleep_sends_one_summary_instead_of_many_cards(phone, monkeypatch, asleep_days, cards, summaries):
+@pytest.mark.parametrize(
+    "asleep_days,broken_days,cards,summaries",
+    [
+        (3, 0, 0, 1),
+        (0, 0, 3, 0),
+        (0, 3, 0, 1),  # 봇은 켜져 있었지만 이 게시판만 며칠 응답하지 않았다.
+        (0, 0.5, 3, 0),
+    ],
+)
+def test_waking_from_sleep_sends_one_summary_instead_of_many_cards(
+    phone, monkeypatch, asleep_days, broken_days, cards, summaries
+):
     """노트북이 며칠 자다 깨면 프로세스는 살아 있지만 멈췄다 켠 것과 같다."""
     monkeypatch.setenv("HEARTBEAT_PATH", "")
     db, school = phone.db, School()
     school.write(235, "이전 공지", days_ago=9)
-    clock = [time.time() - asleep_days * 86400]
-    rounds = []
+    clock = [time.time() - (asleep_days + broken_days) * 86400]
+    broken_rounds = int(broken_days * 24)
+    rounds: list[int] = []
 
     async def wait(stop: asyncio.Event, timeout: float) -> bool:
         if timeout < 60:
             await asyncio.sleep(0.01)
-        elif rounds:
-            stop.set()
-        else:
-            rounds.append(1)
+            return stop.is_set()
+        rounds.append(1)
+        if len(rounds) == 1:
             clock[0] += asleep_days * 86400
             for i in range(3):
                 school.write(235, f"제{i}호 재단 장학생 모집", days_ago=2)
+        if len(rounds) <= broken_rounds:
+            school.broken.add(235)
+            clock[0] += 3600
+        elif school.broken or len(rounds) == 1:
+            school.broken.clear()
+        else:
+            stop.set()
         return stop.is_set()
 
     async def idle(_db, _api) -> bool:

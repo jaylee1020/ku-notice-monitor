@@ -492,6 +492,20 @@ def _crawl_issues(heartbeat: dict[str, object]) -> list[str]:
     return issues
 
 
+def _chat_issues(heartbeat: dict[str, object]) -> list[str]:
+    """Reading the boards says nothing about students: their messages arrive on another path."""
+    chat = heartbeat.get("chat")
+    if not isinstance(chat, dict):
+        return []
+    ok, failed = chat.get("ok"), chat.get("failed")
+    if not isinstance(ok, int) or not isinstance(failed, int) or not 0 < failed >= ok:
+        return []
+    why = "네트워크를 보세요"
+    if chat.get("code") == 409:
+        why = "같은 토큰을 쓰는 다른 봇이 켜져 있거나 예전 웹훅이 남아 있습니다"
+    return [f"학생이 보낸 메시지를 받지 못하고 있습니다. {why}"]
+
+
 def health_check(
     db_path: Path,
     *,
@@ -538,7 +552,7 @@ def health_check(
                     issues.append("하트비트 파일 형식이 올바르지 않습니다")
                 else:
                     heartbeat = parsed
-                    issues.extend(_crawl_issues(parsed))
+                    issues.extend(_crawl_issues(parsed) + _chat_issues(parsed))
                     raw_ts = parsed.get("ts")
                     if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
                         issues.append("하트비트 ts 필드가 누락되었거나 올바르지 않습니다")

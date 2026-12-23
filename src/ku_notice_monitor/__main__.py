@@ -386,6 +386,8 @@ async def run(db: sqlite3.Connection) -> None:
                 logger.warning("봇 정보 갱신 보류", extra={"code": e.code})
 
             last_prune = 0.0
+            # How often this bot could ask Telegram for new messages since the last heartbeat.
+            chat = {"ok": 0, "failed": 0, "code": 0}
             failing: dict[int, float] = {}
             protected_boards: set[int] = set()
             if catchup_enabled() and is_cursor_stale(db):
@@ -408,6 +410,10 @@ async def run(db: sqlite3.Connection) -> None:
                         if stop_event.is_set():
                             return
                         try:
+                            down = time.time() - failing.get(board["id"], time.time())
+                            if catchup_enabled() and down >= catchup_stale_hours() * 3600:
+                                # Only this board was away for days. Its backlog also belongs in a summary.
+                                protected_boards.add(board["id"])
                             guard = catchup if board["id"] in protected_boards else None
                             await collect(db, reader, board, catchup=guard)
                             protected_boards.discard(board["id"])
@@ -456,9 +462,11 @@ async def run(db: sqlite3.Connection) -> None:
                                 if b["id"] in failing
                             ],
                             "crawl_duration_sec": duration,
+                            "chat": dict(chat),
                             **metrics,
                         },
                     )
+                    chat.update(ok=0, failed=0)
                     logger.info(
                         "수집 주기 완료",
                         extra={
@@ -476,8 +484,11 @@ async def run(db: sqlite3.Connection) -> None:
                     try:
                         if await action(db, api) is False:
                             await _wait_or_stop(stop_event, 1)
+                        chat["ok"] += action is poll
                     except Failure as e:
                         logger.warning("Telegram 오류", extra={"code": e.code})
+                        if action is poll:
+                            chat.update(failed=chat["failed"] + 1, code=e.code)
                         if e.code == 401:
                             raise
                         await _wait_or_stop(stop_event, max(3, e.retry))

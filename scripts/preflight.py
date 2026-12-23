@@ -353,6 +353,17 @@ async def check_telegram_get_me(
                 return _result("텔레그램 getMe", STATUS_FAIL, "응답 형식이 올바르지 않습니다")
             username = str(me.get("username") or "(없음)")
             bot_id = me.get("id", "?")
+        async with http.get(url.removesuffix("getMe") + "getWebhookInfo", allow_redirects=False) as resp:
+            data = await resp.json()
+            hook = data.get("result") if isinstance(data, dict) else None
+            if isinstance(hook, dict) and hook.get("url"):
+                # The address itself may hold a secret, so do not show it.
+                return _result(
+                    "텔레그램 getMe",
+                    STATUS_FAIL,
+                    f"@{username}에 예전 웹훅이 남아 있어 학생이 보낸 메시지를 받지 못합니다 — "
+                    "docs/self-hosting.md의 `409 Conflict` 항목대로 해제하세요",
+                )
             return _result(
                 "텔레그램 getMe",
                 STATUS_PASS,

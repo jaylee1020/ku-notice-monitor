@@ -42,6 +42,9 @@ _RSS_CUT_LEN = 270
 _GAP_RSS_ROWS = 200
 _GAP_PAGES = 6
 _GAP_RETRIES = 3
+_GAP_DAYS = 3
+# A cache row with this ending keeps the last notice before an unread gap and when it was found.
+_GAP_MARK = "#gap"
 _DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
 
 
@@ -310,25 +313,31 @@ def _seq(n: Notice) -> int:
     return int(n.key.partition(":")[2])
 
 
-async def _pushed_off(db: sqlite3.Connection, reader: Reader, b: dict, notices: list[Notice]) -> list[Notice]:
-    """Notices that left the first page before this visit, oldest page last.
+async def _pushed_off(
+    db: sqlite3.Connection, reader: Reader, b: dict, notices: list[Notice], gap: sqlite3.Row | None
+) -> tuple[list[Notice], bool]:
+    """Notices that left the first page before this visit, oldest page last, and whether that was all.
 
     The last entry of a page is its oldest regular notice. If even that one is newer than
-    everything recorded, there is a gap between the page and the records.
+    everything recorded, there is a gap between the page and the records. `gap` is one that
+    an earlier visit could not read.
     """
     newest = db.execute(
         "select max(cast(substr(key,?) as integer)) from posts where key>=? and key<?",
         (len(str(b["id"])) + 2, f"{b['id']}:", f"{b['id']};"),
     ).fetchone()[0]
-    if not newest or not notices or _seq(notices[-1]) <= newest:
-        return []
+    if gap:
+        newest = int(gap["etag"])
+    elif not newest or not notices or _seq(notices[-1]) <= newest:
+        return [], True
     url = listing(b)
     if b["parser"] == "k2web_rss":
         pages = [f"{url}?row={_GAP_RSS_ROWS}"]
     elif b["parser"] == "k2web_list":
         pages = [f"{url}?page={page}" for page in range(2, 2 + _GAP_PAGES)]
     else:
-        return []
+        return [], True
+    complete = True
     seen = {n.key for n in notices}
     found: list[Notice] = []
     try:
@@ -343,16 +352,22 @@ async def _pushed_off(db: sqlite3.Connection, reader: Reader, b: dict, notices: 
     except (ValueError, PermissionError):
         pass  # No further page.
     except (OSError, TimeoutError, aiohttp.ClientError):
-        # Retry the whole board next time: publishing the first page now would close the gap
-        # for good. A page that keeps failing must not hold back new notices forever.
+        # Retry the whole board next time, so that everything arrives together. A page that keeps
+        # failing must not hold back new notices: remember where the gap starts and go on.
         failures = reader.page_failures[b["id"]] = reader.page_failures.get(b["id"], 0) + 1
-        if failures < _GAP_RETRIES:
+        if not gap and failures < _GAP_RETRIES:
             raise
-        logger.warning("밀려난 공지 확인 포기", extra={"board_id": b["id"]})
+        complete = gap is not None and time.time() - float(gap["modified"]) > _GAP_DAYS * 86400
+        if complete:
+            logger.warning("밀려난 공지 확인 포기", extra={"board_id": b["id"]})
+        elif not gap:
+            logger.warning("밀려난 공지 확인 미룸", extra={"board_id": b["id"]})
+            with db:
+                db.execute("insert into cache values(?,?,?)", (url + _GAP_MARK, str(newest), str(time.time())))
     reader.page_failures.pop(b["id"], None)
     if found:
         logger.info("밀려난 공지 확인", extra={"board_id": b["id"], "count": len(found)})
-    return found
+    return found, complete
 
 
 async def collect(
@@ -362,16 +377,28 @@ async def collect(
     *,
     catchup: CatchupSession | None = None,
 ) -> None:
-    guard = catchup
     url = listing(b)
     cache = db.execute("select etag,modified from cache where url=?", (url,)).fetchone()
+    gap = db.execute("select etag,modified from cache where url=?", (url + _GAP_MARK,)).fetchone()
     headers = {k: v for k, v in zip(("If-None-Match", "If-Modified-Since"), cache or (), strict=False) if v}
+    if gap:
+        headers = {}  # The gap is still open even when the first page has not changed.
     data, etag, modified = await reader.fetch(url, headers)
     if data is None:
         return
     notices = parse(b, data)
+    complete = True
+    late: set[str] = set()
     if cache:
-        notices += await _pushed_off(db, reader, b, notices)
+        pushed_off, complete = await _pushed_off(db, reader, b, notices, gap)
+        notices += pushed_off
+        late = {n.key for n in pushed_off}
+
+    def is_missed(n: Notice) -> bool:
+        """An old notice found late goes into one summary instead of a card of its own."""
+        guard = catchup or (CatchupSession() if n.key in late else None)
+        return guard is not None and not guard.is_recent(n)
+
     days = [d for n in notices if (d := _day(n.published))]
     newest = max(days) if days else None
     for n in reversed(notices):
@@ -417,7 +444,7 @@ async def collect(
             ).fetchall()
             if len(versions) > MAX_VERSIONS or rev_key in (v["key"] for v in versions):
                 continue
-            missed = guard is not None and not guard.is_recent(n)
+            missed = is_missed(n)
             if not missed:
                 await _enrich_body(reader, n)
             rev_title = n.title if n.title.startswith("[수정]") else f"[수정] {n.title}"
@@ -451,7 +478,7 @@ async def collect(
             # First crawl of a board, or an old pinned notice we never recorded: remember, do not send.
             publish(db, n, Facts(""), True, fingerprint=fp)
             continue
-        if guard is not None and not guard.is_recent(n):
+        if is_missed(n):
             fallback_facts = local_facts(n)
             publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
             continue
@@ -461,3 +488,5 @@ async def collect(
         publish(db, n, facts, fingerprint=fp, verdicts=verdicts)
     with db:
         db.execute("insert or replace into cache values(?,?,?)", (url, etag, modified))
+        if complete:
+            db.execute("delete from cache where url=?", (url + _GAP_MARK,))
