@@ -238,7 +238,7 @@ _BIO_STOPWORDS = frozenset(
         "이에요",
     }
 )
-_BIO_PARTICLE_RE = re.compile(r"(?<=[가-힣]{2})(?:으로|에서|을|를|이|가|은|는|에|의|와|과|도|로)$")
+PARTICLE_RE = re.compile(r"(?<=[가-힣]{2})(?:으로|에서|을|를|이|가|은|는|에|의|와|과|도|로)$")
 
 # "휴학생 제외", "휴학생은 신청 불가", "4학년은 지원할 수 없음"처럼 대상을 빼는 표현.
 _NEGATED = (
@@ -593,7 +593,7 @@ def notice_haystack(n: Notice, topic: str = "") -> str:
 def _bio_terms(bio: str) -> list[str]:
     terms: list[str] = []
     for word in re.findall(r"[가-힣A-Za-z0-9]{2,}", bio):
-        stem = _BIO_PARTICLE_RE.sub("", word)
+        stem = PARTICLE_RE.sub("", word)
         # "3학년", "2026년", "1학기" describe the person, not a topic.
         if word in _BIO_STOPWORDS or stem in _BIO_STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
             continue

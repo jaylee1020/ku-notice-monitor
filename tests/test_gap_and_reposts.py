@@ -1,11 +1,15 @@
 """멈춘 사이 밀려난 공지, 옮겨 올린 글, 알림 카드 요약의 회귀 테스트."""
 
 import asyncio
+import json
+import time
 from datetime import date
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from test_scenarios import BOARDS, TODAY, Phone, School
 
+from ku_notice_monitor import __main__ as runtime
 from ku_notice_monitor import crawl
 from ku_notice_monitor.brief import LINE, MAX_LINES, brief, clip
 from ku_notice_monitor.deadline import show_day
@@ -143,6 +147,7 @@ def test_a_correction_is_sent_even_though_the_original_was(phone):
         ),
         # 표 머리글과 상 이름은 신청 대상이 아니다.
         ("대상(大賞): 총장상\n접수방법: 이메일 제출", "방법: 이메일 제출"),
+        ("신청 방법: 온라인 신청 https://example.com/a?b=1 까지", "방법: 온라인 신청 까지"),
         ("신청기간: 추후 안내\n지원자격\n재학생 및 휴학생", "대상: 재학생 및 휴학생"),
         ("", ""),
     ],
@@ -151,6 +156,11 @@ def test_brief_picks_facts_and_skips_greetings(body, expected):
     text = brief("장학생 모집", body)
     assert all(line in text.split("\n") for line in expected.split("\n"))
     assert "안녕하세요" not in text and "총장상" not in text
+
+
+def test_a_body_with_only_a_link_counts_as_empty():
+    assert brief("해커톤 안내", "온라인 접수: http://contest.example.com") == ""
+    assert brief("설문 안내", "끝.https://www.konkuk.ac.kr/bbs/grad/262/1215392/artclView.do?layout=unknown") == ""
 
 
 def test_brief_is_short_and_only_quotes_the_body():
@@ -186,3 +196,50 @@ def test_search_shows_that_a_deadline_has_passed(phone):
     with phone.db:
         phone.db.execute("update posts set deadline='2020년 1월 5일(일)'")
     assert "마감 지났어요" in phone.say("/search 장학생")
+
+
+@pytest.mark.parametrize("asleep_days,cards,summaries", [(3, 0, 1), (0, 3, 0)])
+def test_waking_from_sleep_sends_one_summary_instead_of_many_cards(phone, monkeypatch, asleep_days, cards, summaries):
+    """노트북이 며칠 자다 깨면 프로세스는 살아 있지만 멈췄다 켠 것과 같다."""
+    monkeypatch.setenv("HEARTBEAT_PATH", "")
+    db, school = phone.db, School()
+    school.write(235, "이전 공지", days_ago=9)
+    clock = [time.time() - asleep_days * 86400]
+    rounds = []
+
+    async def wait(stop: asyncio.Event, timeout: float) -> bool:
+        if timeout < 60:
+            await asyncio.sleep(0.01)
+        elif rounds:
+            stop.set()
+        else:
+            rounds.append(1)
+            clock[0] += asleep_days * 86400
+            for i in range(3):
+                school.write(235, f"제{i}호 재단 장학생 모집", days_ago=2)
+        return stop.is_set()
+
+    async def idle(_db, _api) -> bool:
+        return False
+
+    api = MagicMock(call=AsyncMock(return_value=True))
+    with (
+        patch.object(runtime, "Telegram", return_value=api),
+        patch.object(runtime, "Reader", return_value=school),
+        patch.object(runtime, "catalog", return_value=[BOARDS[235]]),
+        patch.object(runtime, "poll", idle),
+        patch.object(runtime, "drain", idle),
+        patch.object(runtime, "_wait_or_stop", wait),
+        patch("time.time", lambda: clock[0]),
+    ):
+        asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
+    rows = db.execute("select payload from mail where bundled is null").fetchall()
+    assert [sum(not r[0] for r in rows), sum(bool(r[0]) for r in rows)] == [cards, summaries]
+    if summaries:
+        assert "놓친 공지 3건" in json.loads(rows[-1][0])["text"]
+
+
+def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
+    for text in ("안녕하세요 " * 40, "게시판:없는곳", "???", "'"):
+        assert "너무 길어요" not in phone.say(text)
+        assert phone.buttons()

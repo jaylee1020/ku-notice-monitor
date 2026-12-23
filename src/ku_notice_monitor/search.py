@@ -1,12 +1,12 @@
 import math
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 from .brief import clip
 from .messages import reply, time_left
-from .select import Facts, Notice, match
+from .select import PARTICLE_RE, Facts, Notice, match, quoted
 from .store import KST
 
 PAGE_SIZE = 5
@@ -297,6 +297,21 @@ def _navigation() -> list[dict[str, str]]:
     ]
 
 
+def forgive(db: sqlite3.Connection, q: SearchQuery) -> tuple[SearchQuery, list[str]]:
+    """Rescue a sentence such as "장학금은 언제까지야?": drop particles and words no notice contains."""
+    kept: list[str] = []
+    dropped: list[str] = []
+    for word in q.keywords:
+        bare = word.strip("?!.,~ ")
+        for form in dict.fromkeys((bare, PARTICLE_RE.sub("", bare))):
+            if form and run_search(db, replace(q, keywords=[form]))[1]:
+                kept.append(form)
+                break
+        else:
+            dropped.append(bare or word)
+    return (replace(q, keywords=kept), dropped) if kept else (q, [])
+
+
 def help_message(sid: str) -> dict[str, object]:
     return {
         "text": (
@@ -317,7 +332,9 @@ def help_message(sid: str) -> dict[str, object]:
     }
 
 
-def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: int) -> dict[str, object]:
+def render_results(
+    q: SearchQuery, rows: list[sqlite3.Row], total: int, page: int, dropped: list[str] | None = None
+) -> dict[str, object]:
     parts: list[str] = []
     if q.keywords:
         parts.append(" ".join(q.keywords))
@@ -345,6 +362,8 @@ def render_results(q: SearchQuery, rows: list[sqlite3.Row], total: int, page: in
         if total > MAX_RESULTS
         else f"총 {total}건 ({page + 1}/{pages}쪽)"
     )
+    if dropped:
+        count_line = f"{quoted(' '.join(dropped)[:40], '은', '는')} 빼고 찾았어요.\n{count_line}"
     blocks: list[str] = [header, count_line]
     length = len(header) + len(count_line) + 2
     start_idx = page * PAGE_SIZE

@@ -8,6 +8,8 @@ MAX_LINES = 3
 _MARKS = "○●◦◎▪▫◾▶►▷◆◇■□☞※★☆✔✅▌•❍➤"
 _BREAKS = (
     (re.compile(r"[\u200b-\u200d\ufeff\u2060]"), ""),
+    # 주소는 카드에서 눌러도 원문보다 나을 게 없고 자리만 차지한다.
+    (re.compile(r"[,\s]*https?://[\w./?=&%#~:@!$*+,;-]+"), " "),
     (re.compile(rf"\s*(?=[{_MARKS}])"), "\n"),
     # RSS는 줄을 이어 붙인다. "바랍니다.1. 대상"이나 "안내  가. 기간"을 다시 나눈다.
     (re.compile(r"(?<=[가-힣]\.)\s*(?=[가-힣0-9(\[])"), "\n"),
@@ -65,7 +67,7 @@ def clip(text: str, limit: int) -> str:
     space = cut.rfind(" ")
     if space >= limit * 0.6:
         cut = cut[:space]
-    return cut.rstrip(" ,.·:;-~(/[") + "…"
+    return cut.rstrip(" ,.·:;-~(/[…") + "…"
 
 
 def _bare(text: str) -> str:
@@ -121,5 +123,5 @@ def brief(title: str, body: str) -> str:
         room = MAX_LINES - len(facts)
         facts = prose[: 1 if facts else room] + facts
     if not facts:
-        facts = (rich or lines)[:MAX_LINES]
+        facts = (rich or [line for line in lines if line[-1] not in ":："])[:MAX_LINES]
     return "\n".join(clip(line, LINE) for line in facts)

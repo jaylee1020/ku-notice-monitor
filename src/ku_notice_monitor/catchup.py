@@ -9,12 +9,15 @@ from datetime import date, datetime
 from typing import Any
 from uuid import uuid4
 
+from .deadline import days_left
+from .messages import time_left
 from .select import Notice
 from .store import KST, _normalize_receipt_key, _table_names
 
 DEFAULT_CATCHUP_WINDOW_HOURS = 24.0
-MAX_SUMMARY_PREVIEW = 10
+# Telegram allows 4096 characters. The rest is for the heading and the last line.
 MAX_SUMMARY_TEXT_LEN = 3800
+MAX_SUMMARY_MESSAGES = 5
 
 
 def _parse_pos_float(name: str, default: float) -> float:
@@ -98,49 +101,48 @@ def notice_timestamp(notice: Notice) -> float | None:
     return datetime(d.year, d.month, d.day, tzinfo=KST).timestamp()
 
 
-def _format_hours_label(hours: float) -> str:
-    if hours.is_integer():
-        return str(int(hours))
-    return f"{hours:.1f}".rstrip("0").rstrip(".")
+def format_missed_summary(missed: list[tuple[Notice, str]], today: date | None = None) -> list[dict[str, Any]]:
+    """One or more messages with every missed notice and its deadline, most urgent first."""
+    today = today or datetime.now(KST).date()
 
+    def urgency(item: tuple[Notice, str]) -> tuple[int, int]:
+        days = days_left(item[1], item[0].published, today)
+        if days is None:
+            return 1, 0
+        return (0, days) if days >= 0 else (2, 0)
 
-def format_missed_summary(notices: list[Notice], window_hours: float) -> dict[str, Any]:
-    total = len(notices)
-    hours_label = _format_hours_label(window_hours)
-    ordered = sorted(notices, key=lambda n: (n.published or "", n.key), reverse=True)
-
-    header = (
-        f"📦 놓친 공지 {total}건 요약\n\n최근 {hours_label}시간보다 오래됐거나 시각을 확인하기 어려운 공지를 모았어요."
-    )
-    footer_template = "\n\n… 외 {rest}건은 /search 로 확인하실 수 있어요."
-    max_footer_len = len(footer_template.format(rest=total))
-
-    lines: list[str] = []
-    used = len(header)
-    shown = 0
-    for n in ordered[:MAX_SUMMARY_PREVIEW]:
+    ordered = sorted(missed, key=lambda item: (item[0].published or "", item[0].key), reverse=True)
+    ordered.sort(key=urgency)
+    pages: list[list[str]] = [[]]
+    shown = used = 0
+    for n, deadline in ordered:
         title = " ".join(n.title.split())[:100]
-        pub = n.published or "날짜 미상"
-        entry = f"{shown + 1}. [{n.board}] {title} ({pub})"
+        meta = f"{n.board} · {n.published or '날짜 미상'}"
+        if deadline:
+            meta += f" · 마감 {deadline[:40]}{time_left(deadline, n.published, today)}"
+        entry = f"{shown + 1}. {title}\n{meta}"
         if n.url.startswith("https://"):
             entry += f"\n{n.url}"
-        sep = 2
-        if used + sep + len(entry) + max_footer_len > MAX_SUMMARY_TEXT_LEN:
-            break
-        lines.append(entry)
-        used += sep + len(entry)
+        if used + len(entry) + 2 > MAX_SUMMARY_TEXT_LEN:
+            if len(pages) == MAX_SUMMARY_MESSAGES:
+                break
+            pages.append([])
+            used = 0
+        pages[-1].append(entry)
+        used += len(entry) + 2
         shown += 1
 
-    text = header
-    if lines:
-        text += "\n\n" + "\n\n".join(lines)
-    rest = total - shown
-    if rest > 0:
-        text += footer_template.format(rest=rest)
-    elif total > 0:
-        text += "\n\n전체 공지는 /search 로 언제든 다시 찾아보실 수 있어요."
-
-    return {"text": text, "link_preview_options": {"is_disabled": True}}
+    messages = []
+    for number, entries in enumerate(pages, 1):
+        head = f"📦 놓친 공지 {len(missed)}건 요약"
+        if len(pages) > 1:
+            head += f" ({number}/{len(pages)})"
+        if number == 1:
+            head += "\n봇이 쉬는 동안 보내지 못한 공지예요. 마감이 가까운 것부터 보여드려요."
+        if number == len(pages) and shown < len(missed):
+            entries.append(f"… 외 {len(missed) - shown}건은 /search 로 확인하실 수 있어요.")
+        messages.append({"text": "\n\n".join([head, *entries]), "link_preview_options": {"is_disabled": True}})
+    return messages
 
 
 class CatchupSession:
@@ -178,12 +180,12 @@ class CatchupSession:
     def flush(self, db: sqlite3.Connection) -> int:
         # Publish, grouping and receipt writes survive separate process restarts.
         # A crash before commit leaves the original rows reserved for the next cycle.
-        groups: dict[int, dict[str, Notice]] = {}
+        groups: dict[int, dict[str, tuple[Notice, str]]] = {}
         due: dict[int, float] = {}
         legacy = "deliveries" in _table_names(db)
         with db:
             for row in db.execute(
-                """SELECT m.chat,m.due,m.payload,p.key,p.title,p.board,p.published,p.url FROM mail m
+                """SELECT m.chat,m.due,m.payload,p.key,p.title,p.board,p.published,p.url,p.deadline FROM mail m
                 JOIN posts p ON p.id=m.post WHERE m.bundled=0 AND m.sent IS NULL"""
             ):
                 key = row["key"]
@@ -202,21 +204,21 @@ class CatchupSession:
                     ).fetchone()
                     if delivery:
                         key = _normalize_receipt_key(str(delivery[0]))
-                groups.setdefault(row["chat"], {})[key] = Notice(
+                notice = Notice(
                     key, title or "이전 알림", row["board"] or "공지", row["published"] or "", row["url"] or ""
                 )
-            for chat, notices in groups.items():
-                payload = json.dumps(
-                    format_missed_summary(list(notices.values()), self.window_hours), ensure_ascii=False
-                )
-                db.executemany("INSERT OR IGNORE INTO receipts(chat,key) VALUES(?,?)", [(chat, k) for k in notices])
-                post = db.execute(
-                    "INSERT INTO posts(key,title,board,published) VALUES(?,'','재가동 요약',?)",
-                    (f"catchup:{uuid4().hex}", datetime.fromtimestamp(self.now, KST).date().isoformat()),
-                ).lastrowid
-                db.execute(
-                    "INSERT INTO mail(chat,post,reason,payload,due) VALUES(?,?,'',?,?)",
-                    (chat, post, payload, due.get(chat, 0.0)),
-                )
+                groups.setdefault(row["chat"], {})[key] = notice, str(row["deadline"] or "")
+            today = datetime.fromtimestamp(self.now, KST).date()
+            for chat, missed in groups.items():
+                db.executemany("INSERT OR IGNORE INTO receipts(chat,key) VALUES(?,?)", [(chat, k) for k in missed])
+                for message in format_missed_summary(list(missed.values()), today):
+                    post = db.execute(
+                        "INSERT INTO posts(key,title,board,published) VALUES(?,'','재가동 요약',?)",
+                        (f"catchup:{uuid4().hex}", today.isoformat()),
+                    ).lastrowid
+                    db.execute(
+                        "INSERT INTO mail(chat,post,reason,payload,due) VALUES(?,?,'',?,?)",
+                        (chat, post, json.dumps(message, ensure_ascii=False), due.get(chat, 0.0)),
+                    )
                 db.execute("UPDATE mail SET bundled=? WHERE chat=? AND bundled=0", (post, chat))
         return len(groups)
