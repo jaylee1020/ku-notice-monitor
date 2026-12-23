@@ -297,7 +297,12 @@ _SCHOOL_YEAR_RE = re.compile(
     r"(?:초등(?:학교|학생)?|(?:중|고등|중고등)(?:학교|학생))\s*(?:[1-6](?:학년)?\s*[~∼～,·-]\s*)*[1-6]\s*학년"
 )
 _GRADUATE_RE = re.compile(r"대학원(?:생|\s*(?:재학|재적|신입|입학|과정|연구))|석사|박사")
-_UNDERGRAD_RE = re.compile(r"학부|대학생|(?<!대학원)(?<!대학원 )재학생|학사\s*(?:및|,|·|/|과정|학위)")
+# "4+1학석사연계과정"과 "석사예약입학제"는 학부생이 미리 지원하는 제도다. "공학석사"의 "학석"은 아니다.
+_UNDERGRAD_RE = re.compile(
+    r"학부|대학생|(?<!대학원)(?<!대학원 )재학생|학사\s*(?:및|,|·|/|과정|학위)|(?<![가-힣])학\s*[·,]?\s*석|예약\s*입학"
+)
+# 단과대 게시판에 함께 올라오는 학교 소식. 학생이 할 일은 없다.
+_COLLEGE_NEWS_RE = re.compile(r"^건국대\s*,|교수.*(?:수상|표창|선정)")
 _FOREIGNER_RE = re.compile(
     r"재(?:일|외)\s*(?:동포|국민|한국인)|외국인\s*(?:유학생|학생|특별\s*전형|전형|신입생)|유학생\s*(?:장학|전용|대상)"
 )
@@ -946,8 +951,12 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     for m, terms in major_term_sets:
         if not matched_major and any(_contains_term(n.board, t) or _contains_term(title, t) for t in terms):
             matched_major = m
-    if n.college != "대학 공통" and not (matched_major or subscribed or p.get("college") == n.board):
+    colleges = {c for _m, found in known if found for c in found.colleges} | {str(p.get("college") or "")} - {""}
+    if n.college != "대학 공통" and not (matched_major or subscribed or n.board in colleges):
         return refused
+    if not matched_major and n.college != "대학 공통" and n.board in colleges and not _COLLEGE_NEWS_RE.search(n.title):
+        # 사범대학과 공과대학 게시판. 교육실습처럼 그 단과대 학생이 꼭 알아야 할 글이 올라온다.
+        matched_major = n.board
 
     a = _read_audience(n.title, n.body, f.audience, n.published)
     if major_term_sets and a.excluded_majors:
@@ -955,7 +964,6 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
             return refused
     if names and a.majors and not user_terms & a.majors:
         return refused
-    colleges = {c for _m, found in known if found for c in found.colleges} | {str(p.get("college") or "")} - {""}
     if a.colleges and colleges and not colleges & a.colleges and not user_terms & a.majors:
         return refused
 
@@ -1057,7 +1065,8 @@ def _match(p: dict, n: Notice, f: Facts) -> str:
     if not ok:
         return ""
     if matched_major:
-        return f"설정한 학과({matched_major[:24]}) 관련 공지예요."
+        kind = "단과대" if matched_major.endswith("대학") else "학과"
+        return f"설정한 {kind}({matched_major[:24]}) 관련 공지예요."
     interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
     for term in interests:
         if _interested(term, n, f, haystack):
