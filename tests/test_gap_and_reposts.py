@@ -240,6 +240,39 @@ def test_waking_from_sleep_sends_one_summary_instead_of_many_cards(phone, monkey
         assert "놓친 공지 3건" in json.loads(rows[-1][0])["text"]
 
 
+def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch):
+    beat = tmp_path / "beat.json"
+    monkeypatch.setenv("HEARTBEAT_PATH", str(beat))
+    school = School()
+    school.write(235, "공지")
+    school.write(775, "공지")
+    school.broken.add(775)
+    seen = []
+
+    async def wait(stop: asyncio.Event, timeout: float) -> bool:
+        if timeout >= 60:
+            seen.append(json.loads(beat.read_text(encoding="utf-8"))["failing_boards"])
+            school.broken.clear()
+            if len(seen) == 2:
+                stop.set()
+        await asyncio.sleep(0)
+        return stop.is_set()
+
+    async def idle(_db, _api) -> bool:
+        return False
+
+    with (
+        patch.object(runtime, "Telegram", return_value=MagicMock(call=AsyncMock(return_value=True))),
+        patch.object(runtime, "Reader", return_value=school),
+        patch.object(runtime, "catalog", return_value=[BOARDS[235], BOARDS[775]]),
+        patch.object(runtime, "poll", idle),
+        patch.object(runtime, "drain", idle),
+        patch.object(runtime, "_wait_or_stop", wait),
+    ):
+        asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
+    assert [[b["name"] for b in boards] for boards in seen] == [["컴퓨터공학부"], []]
+
+
 def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
     for text in ("안녕하세요 " * 40, "게시판:없는곳", "???", "'"):
         assert "너무 길어요" not in phone.say(text)

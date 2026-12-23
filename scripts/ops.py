@@ -71,6 +71,10 @@ def _cmd_health(args: argparse.Namespace) -> int:
             print(f"하트비트 경과: {age}초")
         else:
             print("하트비트: 없음")
+        heartbeat = result.get("heartbeat")
+        failing = heartbeat.get("failing_boards") if isinstance(heartbeat, dict) else None
+        if isinstance(failing, list) and failing:
+            print(f"읽지 못한 게시판: {', '.join(str(b.get('name')) for b in failing if isinstance(b, dict))}")
         stats = result.get("stats")
         if isinstance(stats, dict) and stats:
             _print_stats(stats)

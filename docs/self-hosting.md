@@ -129,7 +129,7 @@ uv run python scripts/ops.py prune [--db PATH] [--judgment-days N] [--quota-days
 - `LOG_FORMAT=json`으로 설정하면 로그 수집기·스크립트가 파싱하기 쉬운 JSON 한 줄 형식으로 출력된다.
 - 로깅 필터가 `bot<숫자>:<토큰>`, `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `x-goog-api-key` 값을 자동 마스킹하며, 채팅 ID·사용자 프로필 본문은 기록하지 않는다.
 - 봇은 시작 직후와 각 수집 주기 완료 시 `HEARTBEAT_PATH`(기본 `<DATABASE_PATH>.heartbeat.json`)를 원자적으로 갱신(`0600`)한다. 기록 항목에는 시각(`ts`, `kst`), `boards_ok`, `boards_failed`, `crawl_duration_sec`, `pending_mail`, `active_users` 등이 포함된다.
-- `ops.py health`는 DB를 읽기 전용으로 열어 `PRAGMA quick_check`, 통계, heartbeat 경과 시간을 확인한다. 기본 `--max-stale`는 `2400`초(40분)다.
+- `ops.py health`는 DB를 읽기 전용으로 열어 `PRAGMA quick_check`, 통계, heartbeat 경과 시간을 확인한다. 봇이 종료된 상태이거나, 게시판 절반 이상을 읽지 못했거나, 한 게시판을 24시간 넘게 읽지 못했을 때도 이상으로 본다. 읽지 못한 게시판 이름은 `failing_boards`에 남는다. 기본 `--max-stale`는 `2400`초(40분)다.
 
 `cron` 정기 백업·헬스체크 예시(`kubot` 사용자 crontab):
 
@@ -168,12 +168,14 @@ uv run python scripts/ops.py backup \
      --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
    ```
    `restore`는 백업의 `integrity_check`, `user_version >= 200`, 필수 테이블(`people`, `posts`, `mail`, `receipts`, `cursor_state`)을 먼저 검증하므로 손상되거나 잘못된 파일로는 대상 DB를 덮어쓰지 않는다.
-3. 복구 직후 상태를 점검한다.
+3. 복구한 DB의 사용자 수와 공지 수를 확인한다.
    ```sh
-   uv run python scripts/ops.py health --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
    uv run python scripts/ops.py stats --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
    ```
-4. 봇을 다시 시작하고 로그를 확인한다(`sudo systemctl start ku-notice-monitor`).
+4. 봇을 다시 시작하고(`sudo systemctl start ku-notice-monitor`) 첫 수집이 끝난 뒤 상태를 점검한다. 봇이 멈춘 동안에는 `health`가 이상으로 표시된다.
+   ```sh
+   uv run python scripts/ops.py health --db /var/lib/ku-notice-monitor/ku-v2.sqlite3
+   ```
 
 ## 8. 무손실 마이그레이션 체크리스트
 
@@ -232,6 +234,6 @@ uv run python scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/
 | `409 Conflict` | 동일 토큰으로 다른 long polling 프로세스가 실행 중이거나 웹훅이 남아 있음. 중복 프로세스 종료 및 웹훅 제거 |
 | 특정 사용자 `blocked` 전환 | 사용자가 봇을 차단해 Telegram `403`을 수신한 정상 처리 결과. 사용자가 다시 `/start`로 대화를 열면 복구 가능 |
 | `health`에서 heartbeat 지연 | 프로세스 중단 여부, `CRAWL_INTERVAL_SEC` 대비 `--max-stale` 값, 디스크 여유 공간 및 네트워크 지연 확인 |
-| 특정 게시판 수집 실패 지속 | `scripts/check_feeds.py --board <ID>`로 목록·형식 변경·robots 정책 여부 확인. 단일 상세 페이지 실패는 게시판 전체를 멈추지 않음 |
+| 특정 게시판 수집 실패 지속 | `scripts/check_feeds.py --board <ID>`로 목록·형식 변경·robots 정책 여부 확인. 학교가 게시판을 옮겼으면 `boards.yaml`의 주소를 고치고, 없앴으면 `enabled: false`로 끈다. 단일 상세 페이지 실패는 게시판 전체를 멈추지 않음 |
 | Gemini 응답 중단 | `ops.py stats`로 일일·월간 예약량 확인. `GEMINI_MONTHLY_USD=0` 여부, `429`/`401`/`403` 쿨다운 진입 여부 확인(쿨다운 중에도 로컬 규칙으로 정상 발송됨) |
 | DB 손상 또는 잠김 | 실행 중인 중복 프로세스 확인 후 `ops.py health` 실행. 손상 시 최신 정상 백업으로 `ops.py restore` 진행 |

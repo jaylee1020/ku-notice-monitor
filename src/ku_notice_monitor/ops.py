@@ -21,6 +21,7 @@ KST = ZoneInfo("Asia/Seoul")
 PT = ZoneInfo("America/Los_Angeles")
 REQUIRED_V2_TABLES = frozenset({"people", "posts", "mail", "receipts", "cursor_state"})
 MIN_V2_SCHEMA_VERSION = 200
+BOARD_DOWN_SEC = 86400
 DEFAULT_MAX_STALE_SEC = 2400
 DEFAULT_BACKUP_KEEP = 7
 
@@ -474,6 +475,23 @@ def collect_stats(db: sqlite3.Connection) -> dict[str, object]:
     }
 
 
+def _crawl_issues(heartbeat: dict[str, object]) -> list[str]:
+    """A fresh heartbeat only means that the process ran. Also check that it reads the boards."""
+    if heartbeat.get("status") == "stopped":
+        return ["봇이 멈춰 있습니다 (정상 종료). 점검이 끝났다면 다시 시작하세요"]
+    issues = []
+    ok, failed = heartbeat.get("boards_ok"), heartbeat.get("boards_failed")
+    if isinstance(ok, int) and isinstance(failed, int) and failed > ok:
+        issues.append(f"게시판 {ok + failed}개 가운데 {failed}개를 읽지 못했습니다. 네트워크와 학교 사이트를 보세요")
+    failing = heartbeat.get("failing_boards")
+    for board in failing if isinstance(failing, list) and not issues else []:
+        since = board.get("since") if isinstance(board, dict) else None
+        if isinstance(since, (int, float)) and time.time() - since >= BOARD_DOWN_SEC:
+            hours = int((time.time() - since) // 3600)
+            issues.append(f"‘{board.get('name')}’ 게시판을 {hours}시간째 읽지 못했습니다. 주소가 바뀌었는지 확인하세요")
+    return issues
+
+
 def health_check(
     db_path: Path,
     *,
@@ -520,6 +538,7 @@ def health_check(
                     issues.append("하트비트 파일 형식이 올바르지 않습니다")
                 else:
                     heartbeat = parsed
+                    issues.extend(_crawl_issues(parsed))
                     raw_ts = parsed.get("ts")
                     if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
                         issues.append("하트비트 ts 필드가 누락되었거나 올바르지 않습니다")

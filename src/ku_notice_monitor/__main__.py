@@ -385,6 +385,7 @@ async def run(db: sqlite3.Connection) -> None:
                 logger.warning("봇 정보 갱신 보류", extra={"code": e.code})
 
             last_prune = 0.0
+            failing: dict[int, float] = {}
             protected_boards: set[int] = set()
             if catchup_enabled() and is_cursor_stale(db):
                 protected_boards.update(board["id"] for board in boards)
@@ -409,10 +410,12 @@ async def run(db: sqlite3.Connection) -> None:
                             guard = catchup if board["id"] in protected_boards else None
                             await collect(db, reader, board, catchup=guard)
                             protected_boards.discard(board["id"])
+                            failing.pop(board["id"], None)
                             boards_ok += 1
                         except Exception as error:
                             # Also an unexpected parser error: one board must not end the whole process.
                             boards_failed += 1
+                            failing.setdefault(board["id"], time.time())
                             logger.warning(
                                 "수집 보류",
                                 extra={"board_id": board["id"], "error": type(error).__name__},
@@ -443,6 +446,11 @@ async def run(db: sqlite3.Connection) -> None:
                             "status": "ok" if boards_failed == 0 else "degraded",
                             "boards_ok": boards_ok,
                             "boards_failed": boards_failed,
+                            "failing_boards": [
+                                {"id": b["id"], "name": b.get("name", ""), "since": round(failing[b["id"]])}
+                                for b in boards
+                                if b["id"] in failing
+                            ],
                             "crawl_duration_sec": duration,
                             **metrics,
                         },
