@@ -402,8 +402,9 @@ def test_major_alias_and_korean_reason_messages():
 
 def test_parse_years_and_statuses_extended():
     assert _parse_years("신·편입생") == ({1, 3}, set())
-    assert _parse_years("신·편입생 제외") == (set(), {1, 3})
-    assert _parse_years("신입생 및 편입생 제외") == (set(), {1, 3})
+    # 편입생만 빼는 공지로 3학년 전체를 빼면 안 된다. 프로필에는 편입 여부가 없다.
+    assert _parse_years("신·편입생 제외") == (set(), {1})
+    assert _parse_years("신입생 및 편입생 제외") == (set(), {1})
     assert _parse_years("고학년") == ({3, 4}, set())
     assert _parse_years("고학년 불가") == (set(), {3, 4})
     assert _parse_years("저학년") == ({1, 2}, set())
@@ -462,14 +463,15 @@ def test_expanded_semantic_families(interest, notice_title, board):
 @pytest.mark.parametrize(
     "body,expected_substr",
     [
-        ("제출기한: 2026.12.28(월) 17:00", "제출기한: 2026.12.28(월) 17:00"),
-        ("모집기간: 2026.12.20 ~ 2027.01.05", "모집기간: 2026.12.20 ~ 2027.01.05"),
-        ("지원기간 2026-12-10 ~ 2026-12-24", "지원기간 2026-12-10 ~ 2026-12-24"),
-        ("일정: 2026.12.20 ~ 2026.12.31", "2026.12.20 ~ 2026.12.31"),
-        ("접수: 12.21(월) ~ 12.29(화)", "12.21(월) ~ 12.29(화)"),
-        ("신청 ~ 1.15.(금) 18:00", "~ 1.15.(금) 18:00"),
-        ("신청 마감: 2026년 4월 10일 18:00까지", "마감: 2026년 4월 10일 18:00까지"),
-        ("12월 31일 23:59까지", "12월 31일 23:59까지"),
+        ("제출기한: 2026.12.28(월) 17:00", "12월 28일(월) 17:00"),
+        ("모집기간: 2026.12.20 ~ 2027.01.05", "2027년 1월 5일(화)"),
+        ("지원기간 2026-12-10 ~ 2026-12-24", "12월 24일(목)"),
+        ("신청 일정: 2026.12.20 ~ 2026.12.31", "12월 31일(목)"),
+        ("행사 일정: 2026.12.20 ~ 2026.12.31", ""),
+        ("접수: 12.21(월) ~ 12.29(화)", "12월 29일(화)"),
+        ("신청 ~ 1.15.(금) 18:00", "2027년 1월 15일(금) 18:00"),
+        ("신청 마감: 2027년 4월 10일 18:00까지", "2027년 4월 10일(토) 18:00"),
+        ("12월 31일 23:59까지", "12월 31일(목) 23:59"),
         ("작성일: 2026.12.18 / 문의: 02-450-3114", ""),
     ],
 )
@@ -477,10 +479,7 @@ def test_deadline_regex_fallback(db, monkeypatch, body, expected_substr):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     n = Notice("234:1", "공지 제목", "학사공지", "2026-12-18", "https://www.konkuk.ac.kr/1", body)
     facts = asyncio.run(analyze(db, MagicMock(), n))
-    if expected_substr:
-        assert expected_substr in facts.deadline
-    else:
-        assert facts.deadline == ""
+    assert facts.deadline == expected_substr
 
 
 # ---------------------------------------------------------------------------

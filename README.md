@@ -43,7 +43,10 @@ uv run ruff check .
 uv run mypy src scripts
 uv run pytest --cov=ku_notice_monitor --cov-branch
 uv run python scripts/load_test.py
+uv run python scripts/evaluate.py
 ```
+
+`scripts/evaluate.py`는 실제 공지로 만든 고정 자료와 흐름 시나리오로 판정·마감일·중복·가독성·검색을 채점한다. 기준과 라운드별 점수는 [docs/quality.md](docs/quality.md)에 있다.
 
 부하 테스트 출력은 사용자 수, 모의 발송 건수, 매칭·저장 시간(초), 모의 전송까지 총 시간(초)이다. 인메모리 SQLite와 가상 시계를 사용하므로 실서비스의 디스크·네트워크 지연은 포함하지 않는다.
 
@@ -62,6 +65,7 @@ uv run python scripts/load_test.py
 - `crawl.py`: [boards.yaml](boards.yaml)의 활성 게시판 44개(`k2web_rss` 17, `k2web_list` 26, `itsp_list` 1)를 순회한 뒤 `CRAWL_INTERVAL_SEC`(기본 `900`초)만큼 대기한다. RFC-2822·점(`.`)·슬래시(`/`) 날짜 정규화, UTF-8/CP949 디코딩, RSS 본문이 비었거나 300자에서 잘렸을 때 상세 페이지로 보강(실패해도 게시판 수집은 계속), 호스트별 robots 정책, 1초 이상 간격, 지수 백오프, 조건부 요청, 2MB 제한(리다이렉트 미추적)을 적용한다.
   - 수동 점검: `uv run python scripts/check_feeds.py [--board ID ...] [--scan-konkuk START-END] [--json] [URLS ...]`
 - `select.py`: 게시판·글 번호당 최초 1회 분석하며, 제목이나 RSS 본문 지문이 바뀐 수정 공지는 `[수정]` 알림으로 별도 판정·통지한다. 1차 규칙 필터(학과·학년·학적·제외어·관심/주제군)를 통과한 후보만 선택적으로 Gemini Decision 2로 익명 프로필과 대조한다. 제목과 본문이 같은 글이 14일 안에 다른 게시판에 다시 올라오면 이미 받은 사람에게는 보내지 않는다. 자유문장과 복잡한 지원 자격은 오판할 수 있으므로 마감·자격은 원문에서 확인한다.
+- `majors.py`: 학교 홈페이지의 학과 이름·단과대·옛 이름과 게시판의 대응표다. 학과 이름이 바뀌면 이 표만 고친다. `deadline.py`는 제목과 본문에서 신청 마감일을 읽는다.
 - `search.py`: 저장된 공지(`posts`)를 키워드·게시판·기간 조건과 페이지네이션으로 검색한다.
 - `store.py`: SQLite(스키마 v201, WAL 모드)에 공지·수신자별 발송 대기 건·판단 캐시·할당량을 커밋한다.
 - `dialog.py`: 개인 대화의 명령과 버튼, 검색·제외어 입력, 요약·설정·해지를 처리한다. `onboarding.py`는 가입과 프로필 수정, `messages.py`는 첫 화면·알림 카드·수신 확인을 담당한다.

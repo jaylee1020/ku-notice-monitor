@@ -4,13 +4,14 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections import Counter
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from ku_notice_monitor import __main__ as runtime
-from ku_notice_monitor.crawl import catalog
+from ku_notice_monitor import majors
 from ku_notice_monitor.dialog import COMMANDS, handle
 from ku_notice_monitor.messages import BOT_ABOUT, BOT_DESCRIPTION
 from ku_notice_monitor.select import Facts, Notice, publish
@@ -116,8 +117,8 @@ def test_first_contact_through_first_real_notification(chat):
 def test_all_colleges_and_departments_can_be_selected_from_buttons(chat):
     chat.send("안녕")
     chat.tap("동의하고 시작하기")
-    boards = [b for b in catalog() if b["college"] != "대학 공통"]
-    colleges_with_depts = {b["college"] for b in boards if b.get("category") == "department" or b.get("department")}
+    offered = majors.offered(datetime.now(KST).date())
+    sizes = Counter(college for _name, college in offered)
     for college in ("공과대학", "사범대학"):
         chat.tap("단과대에서 찾기")
         chat.tap(college)
@@ -126,18 +127,12 @@ def test_all_colleges_and_departments_can_be_selected_from_buttons(chat):
         chat.tap("취소")
         chat.tap("동의하고 시작하기")
 
-    for board in boards:
-        college = board["college"]
-        is_dept = board.get("category") == "department" or bool(board.get("department"))
-        if not is_dept and college in colleges_with_depts:
-            continue
+    for name, college in offered:
         chat.tap("단과대에서 찾기")
-        if board["name"] == college:
-            assert "[2/5]" in chat.tap(college)
-        else:
+        if sizes[college] > 1:
             chat.tap(college)
-            assert "[2/5]" in chat.tap(board["name"])
-        assert json.loads(chat.row()["draft"])["major"] == board["name"]
+        assert "[2/5]" in chat.tap(name)
+        assert json.loads(chat.row()["draft"])["major"] == name
         chat.tap("◀ 이전")
 
 
