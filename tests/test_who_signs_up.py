@@ -122,6 +122,26 @@ def test_other_departments_in_the_year_answer_never_replace_the_major(chat, type
     assert draft["major"] == "컴공" and "year" not in draft
 
 
+@pytest.mark.parametrize(
+    ("typed", "major"),
+    [
+        ("아니, 경영", "경영학과"),
+        ("아뇨 전자과요", "전기전자공학부"),
+        ("경영/컴공", "경영학과, 컴퓨터공학부"),
+        ("경영 + 컴공", "경영학과, 컴퓨터공학부"),
+    ],
+)
+def test_department_corrected_in_the_year_answer(chat, typed, major):
+    chat.send("컴공")
+    screen = chat.send(typed)
+    assert "[2/5]" in screen and f"학과: {major}\n" in screen + "\n"
+
+
+@pytest.mark.parametrize("typed", ["공과대학 (컴공)", "공대, 컴공", "공과대학 컴퓨터공학부"])
+def test_college_said_with_its_department_is_dropped(typed):
+    assert _normalize_major(typed) == ("컴퓨터공학부", "공과대학")
+
+
 @pytest.mark.parametrize("typed", ["컴공 + 미정", "컴공(복전 미정)", "컴공+복전 미정", "컴공, 복수전공 미정"])
 def test_undecided_second_major_keeps_the_first(chat, typed):
     screen = chat.send(typed)
@@ -239,7 +259,7 @@ class TestEditedBeforeDelivery:
         school.visit(phone.db, 235)
         got = phone.receive()
         assert len(got) == 1
-        assert "마감이 바뀌었어요" in got[0] and "3번 창구" in got[0] and "D-10" in got[0]
+        assert "마감이 바뀌었어요" in got[0] and "D-10" in got[0]
 
     def test_two_deadline_changes_become_one(self, phone):
         school = School()
@@ -315,3 +335,61 @@ class TestEditedBeforeDelivery:
             phone.db.execute("update people set state='active' where chat=7")
         got = phone.receive()
         assert len(got) == 1 and "D-25" in got[0]
+
+    def test_restored_text_replaces_the_mistaken_edit(self, phone):
+        school = School()
+        self.notice(phone, school)
+        for days in (25, 30, 25, 20):
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1 and "D-20" in got[0]
+
+    def test_mistake_fixed_before_delivery_sends_nothing(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        for days in (25, 20):
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+        assert phone.receive() == []
+
+    def test_restored_deadline_is_told_to_those_who_saw_the_mistake(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        for days in (25, 20):
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+            assert "마감이 바뀌었어요" in phone.receive()[0]
+
+    def test_page_that_keeps_switching_stops(self, phone):
+        school = School()
+        self.notice(phone, school)
+        got = phone.receive()
+        for days in (25, 20) * 10:
+            school.edit(235, body=self.body(days))
+            school.visit(phone.db, 235)
+            got += phone.receive()
+        assert len(got) == 4  # 처음 글, 고친 글, 되돌린 글, 다시 고친 글
+
+    def test_replaced_text_is_not_listed_as_a_change(self, phone):
+        school = School()
+        self.notice(phone, school)
+        phone.receive()
+        for place in ("A관 101호", "B관 202호"):
+            school.edit(235, body=f"{self.body(20)}\n설명회 장소: {place}로 변경")
+            school.visit(phone.db, 235)
+        got = phone.receive()
+        assert len(got) == 1 and "B관 202호" in got[0] and "A관 101호" not in got[0]
+
+    def test_deadline_only_ai_could_read_is_not_lost(self, phone):
+        school = School()
+        self.notice(phone, school)
+        with phone.db:
+            phone.db.execute(
+                "update posts set body='대상: 재학생\n마감은 그림을 보세요' where title='재단 장학생 모집'"
+            )
+        school.edit(235, body="대상: 재학생\n마감은 그림을 보세요. 문의: 3번 창구로 변경")
+        school.visit(phone.db, 235)
+        assert any("D-20" in text for text in phone.receive())

@@ -19,7 +19,7 @@ from . import interests, majors
 from .brief import brief, quoted
 from .deadline import conflict, find_deadline, tidy
 from .grade import possible
-from .revise import STORED_LEN, what_changed
+from .revise import STORED_LEN, change_since, what_changed
 from .store import KST, delivery_due
 
 _FAMILIES: tuple[tuple[str, ...], ...] = (
@@ -1345,15 +1345,31 @@ def _waiting(db: sqlite3.Connection, n: Notice, f: Facts) -> dict[int, list[sqli
     if not edited:
         return chats
     for row in db.execute(
-        """select m.chat,m.post,m.reason,m.due,p.deadline from mail m join posts p on p.id=m.post
+        """select m.chat,m.post,m.reason,m.due,p.title,p.body,p.published,p.deadline
+           from mail m join posts p on p.id=m.post
            where (p.key=?1 or (p.key>=?1||'#rev:' and p.key<?1||'#rev;')) and p.key!=?2
            and m.sent is null and m.payload is null and coalesce(m.bundled,0)=0 and m.attempts<8 order by p.id""",
         (base, n.key),
     ):
-        # 고친 글을 끝까지 읽지 못해 마감을 모르면, 마감이 적힌 앞의 글도 그대로 보낸다.
-        if not (n.cut and row["deadline"] and not f.deadline):
-            chats.setdefault(int(row["chat"]), []).append(row)
+        if row["deadline"] and not f.deadline:
+            # 마감을 지운 것인지, 이번에 읽지 못한 것인지 모르면 마감이 적힌 앞의 글도 그대로 보낸다.
+            if n.cut or not find_deadline(row["title"], row["body"] or "", row["published"] or ""):
+                continue
+        chats.setdefault(int(row["chat"]), []).append(row)
     return chats
+
+
+def last_seen(db: sqlite3.Connection, chat: int, key: str) -> sqlite3.Row | None:
+    """이 사람이 마지막으로 받은 같은 글의 버전. 재가동 요약에 묶여 간 것도 받은 것이다."""
+    row: sqlite3.Row | None = db.execute(
+        """select p.id,p.title,p.body,p.published,p.deadline,p.cut from mail m join posts p on p.id=m.post
+           left join posts s on s.id=m.bundled
+           where m.chat=?1 and (p.key=?2 or (p.key>=?2||'#rev:' and p.key<?2||'#rev;'))
+           and (m.sent is not null or (s.id is not null and s.key not like ?2||'#rev:%'))
+           order by p.id desc limit 1""",
+        (chat, key.partition("#rev:")[0]),
+    ).fetchone()
+    return row
 
 
 def _allowed(p: dict, n: Notice, f: Facts) -> bool:
@@ -1403,6 +1419,7 @@ def publish(
         ).fetchall()
         rows: list[tuple[int, int, str, float]] = []
         post_id = int(post.lastrowid or 0)
+        stored = db.execute("select title,body,published,deadline,cut from posts where id=?", (post_id,)).fetchone()
         already = _repost_recipients(db, n, f.deadline)
         for row in users:
             chat = int(row["chat"])
@@ -1415,11 +1432,11 @@ def publish(
                 reason = (ai_reason or match(p, n, f) or "프로필과 관련된 공지예요.") if send else ""
             else:
                 reason = match(p, n, f)
-            if not reason and earlier and _allowed(p, n, f):
+            if not reason and earlier and chat not in (verdicts or {}) and _allowed(p, n, f):
                 # 보내기로 한 까닭이 고친 글에서는 보이지 않는다. 받지 못할 사람이라고 적지 않았으면 고친 글을 보낸다.
                 reason = str(earlier[-1]["reason"] or "")
-            if not reason:
-                continue
+            if not reason or (earlier and (seen := last_seen(db, chat, n.key)) and not change_since(seen, stored)):
+                continue  # 기다리는 사이에 이미 받은 글로 되돌아왔으면 알릴 것이 없다.
             due = delivery_due(now, row, f.deadline or "", n.published)
             if due > 0:
                 # 이미 보낼 차례가 된 공지를 고쳤다고 다음 요약까지 미루지 않는다.

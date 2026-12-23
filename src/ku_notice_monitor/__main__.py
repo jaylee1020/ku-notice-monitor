@@ -22,7 +22,8 @@ from .crawl import Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
-from .revise import since_last_seen
+from .revise import change_since, with_note, without_note
+from .select import last_seen
 from .store import connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
@@ -198,15 +199,16 @@ def _space_out(db: sqlite3.Connection, chat: int) -> None:
 
 
 def _summary(db: sqlite3.Connection, mail: dict) -> str:
-    """고친 글은 이 사람이 마지막으로 본 글부터 바뀐 점을 적는다."""
-    if "#rev:" not in mail["key"]:
-        return str(mail["summary"] or "")
-    unsent = db.execute(
-        """select p.key,p.summary from mail m join posts p on p.id=m.post
-           where m.chat=? and m.bundled=? and m.sent is null order by p.id""",
-        (mail["chat"], mail["post"]),
-    ).fetchall()
-    return since_last_seen(str(mail["summary"] or ""), [(row["key"], row["summary"] or "") for row in unsent])
+    """앞의 글을 건너뛰고 고친 글을 받는 사람에게는, 마지막으로 본 글부터 바뀐 점을 적는다."""
+    summary = str(mail["summary"] or "")
+    if not db.execute(
+        "select 1 from mail where chat=? and bundled=? and sent is null", (mail["chat"], mail["post"])
+    ).fetchone():
+        return summary
+    seen = last_seen(db, mail["chat"], mail["key"])
+    now = db.execute("select title,body,published,deadline,cut from posts where id=?", (mail["post"],)).fetchone()
+    change = change_since(seen, now) if seen else ""
+    return with_note(change, without_note(summary)) if change else without_note(summary)
 
 
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:

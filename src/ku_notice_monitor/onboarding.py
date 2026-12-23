@@ -46,7 +46,8 @@ def _drop_college_words(raw: str) -> str:
     named = {c for w in words if not _COLLEGE_WORD_RE.search(w) for m in majors.parse(w) for c in m.colleges}
 
     def repeated(word: str) -> bool:
-        return bool(_COLLEGE_WORD_RE.search(word)) and any(named & set(m.colleges) for m in majors.parse(word))
+        said = {majors.college_named(word), *(c for m in majors.parse(word) for c in m.colleges)}
+        return bool(_COLLEGE_WORD_RE.search(word)) and bool(named & said)
 
     return "".join(w for w in words if not repeated(w))
 
@@ -110,10 +111,11 @@ def _said_year(text: str, major: str = "") -> str:
     return f"{found[1]}학년" if found else text
 
 
-def _only_majors(text: str) -> bool:
-    """대답 전체가 학과 이름이다. "복수전공은 경영이에요"나 "컴공 3학년"은 학과를 고치는 말이 아니다."""
-    words = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text).replace(",", " ").split()
-    return bool(words) and all(majors.parse(w) for w in words)
+def _other_major(text: str) -> str:
+    """앞에서 답한 학과를 고치는 말이면 그 학과. "복수전공은 경영이에요"나 "컴공 3학년"은 고치는 말이 아니다."""
+    text = re.sub(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
+    words = re.split(r"[\s,，/+&]+", text.strip())
+    return text if all(majors.parse(w) for w in words) else ""
 
 
 def _said_status(text: str) -> str:
@@ -481,9 +483,9 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             return show("아래 버튼을 누르거나 180자 안으로 적어 주세요.")
         if field == "year" and not button:
             text = _said_year(text, str((existing if "_field" in draft else draft).get("major") or ""))
-            if text not in CHOICES[field] and "_field" not in draft and _only_majors(text):
+            if text not in CHOICES[field] and "_field" not in draft and (other := _other_major(text)):
                 # 바로 앞에서 적은 학과를 고치려는 말이다.
-                draft["major"] = _decided(text)
+                draft["major"] = _decided(other)
                 return show(_major_heard(draft["major"]))
         if field == "status" and not button:
             text = _said_status(text)

@@ -328,6 +328,10 @@ def named(word: str) -> Major | None:
     return _BY_KEY.get(key) or (_BY_KEY.get(key[:-1]) if len(key) > 2 and key.endswith("과") else None)
 
 
+def college_named(word: str) -> str:
+    return _COLLEGE_NAMES.get(_key(word), "")
+
+
 def college(answer: str, today: date) -> str:
     """"공대생이에요", "사범대학 3학년"처럼 단과대만 말했으면 그 이름. 고를 학과가 여럿인 단과대만 본다."""
     said = re.sub(r"(?:[1-6]학년)?(?:재학생|학생|재학중|생)?(?:입니다|이?에요|예요|이요|요)?[.!~]*$", "", _key(answer))
