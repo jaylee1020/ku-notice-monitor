@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from . import majors
+from . import interests, majors
 from .brief import brief
 from .deadline import conflict, find_deadline, tidy
 from .grade import possible
@@ -238,7 +238,16 @@ _BIO_STOPWORDS = frozenset(
         "중이에요",
         "예요",
         "이에요",
+        *(
+            "학교 생활 활동 경험 프로그램 지원 참가 대상 가능 필요 기회 확인 일정 기간 마감 시간 이후 이전 추천 "
+            "본인 우리 저희 저는 제가 나는 많은 많이 좋은 모든 다른 같은 하는 되는 함께 직접 아직 딱히 그냥 정말 "
+            "별로 아니요 아니오".split()
+        ),
     }
+)
+# "부탁드립니다", "열심히"처럼 말을 잇거나 맺는 낱말. 공지 본문에도 늘 나와서 주제로 찾으면 아무 공지나 걸린다.
+_NOT_A_TOPIC_RE = re.compile(
+    r"(?:니다|니당|[어아여해예에세네데구죠]요|지만|는데|면서|있음|없음|싶음|하고|싶고|보고|받고|하며|위한|히)$"
 )
 PARTICLE_RE = re.compile(r"(?<=[가-힣]{2})(?:으로|에서|을|를|이|가|은|는|에|의|와|과|도|로)$")
 
@@ -623,6 +632,8 @@ def _bio_terms(bio: str) -> list[str]:
         # "3학년", "2026년", "1학기" describe the person, not a topic.
         if word in _BIO_STOPWORDS or stem in _BIO_STOPWORDS or re.fullmatch(r"\d+[가-힣]*", word):
             continue
+        if _NOT_A_TOPIC_RE.search(word):
+            continue
         terms.extend(dict.fromkeys((word, stem)))
     return terms
 
@@ -996,8 +1007,7 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     if status and status in excluded_states:
         return refused
 
-    interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
-    about = " ".join((raw_major, *interests, str(p.get("bio") or "")))
+    about = " ".join((raw_major, *(str(t) for t in p.get("interests") or []), str(p.get("bio") or "")))
     if a.graduate_only and year_num in (1, 2, 3, 4) and not re.search(r"대학원|석사|박사", about):
         return refused
     if a.foreigner_only and not re.search(r"외국인|유학생", about):
@@ -1036,6 +1046,12 @@ def quoted(word: str, closed: str, opened: str) -> str:
     return f"‘{word}’{closed if 0 <= last < 11172 and last % 28 else opened}"
 
 
+def _wanted(p: dict) -> list[str]:
+    """관심 분야로 적은 말이 뜻하는 주제와 찾을 말. 예전에 문장째 저장한 관심사도 여기서 읽는다."""
+    terms = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
+    return list(dict.fromkeys(word for term in terms for word in interests.read(term)))
+
+
 def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
     topic = _TOPICS.get(term)
     if topic is None:
@@ -1067,13 +1083,16 @@ def _match(p: dict, n: Notice, f: Facts) -> str:
     if matched_major:
         kind = "단과대" if matched_major.endswith("대학") else "학과"
         return f"설정한 {kind}({matched_major[:24]}) 관련 공지예요."
-    interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
-    for term in interests:
+    for term in _wanted(p):
         if _interested(term, n, f, haystack):
             return f"관심 분야 {quoted(term[:24], '과', '와')} 관련된 공지예요."
     bio = str(p.get("bio") or "")
+    subject = f"{n.title} {n.board} {f.topic}".casefold()
     for word in _bio_terms(bio):
-        if has_term(haystack, word):
+        topic = interests.topic(word)
+        # 소개는 스쳐 가듯 적은 말이라, 본문에 한 번 나온 것만으로는 그 이야기를 하는 공지로 보지 않는다.
+        about = has_term(subject, word) or (has_term(haystack, word) and n.body.casefold().count(word.casefold()) > 1)
+        if _interested(topic, n, f, haystack) if topic else about:
             return f"자기소개에 적은 {quoted(word[:24], '과', '와')} 관련 있어요."
     if _is_core_academic_match(n, allowed_years, allowed_states, year_num, status):
         return "등록한 학년·학적에 해당하는 핵심 학사 공지예요."
@@ -1088,10 +1107,10 @@ def candidate(p: dict, n: Notice, f: Facts) -> bool:
     if not any(ok for ok, *_rest in checked):
         return False
     haystack = checked[0][-1] or notice_haystack(n, f.topic)
-    interests = [str(t).strip() for t in (p.get("interests") or []) if str(t).strip()]
-    if any(has_term(haystack, term) for term in interests):
+    wanted = _wanted(p)
+    if any(has_term(haystack, term) for term in wanted):
         return True
-    user_text = " ".join((*interests, str(p.get("bio") or "")))
+    user_text = " ".join((*wanted, str(p.get("bio") or "")))
     if not user_text.strip():
         return False
     notice_text = f"{n.title} {n.board} {f.topic} {f.summary}"

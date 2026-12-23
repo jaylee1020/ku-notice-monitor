@@ -5,10 +5,11 @@ import re
 import sqlite3
 from datetime import datetime
 
-from . import grade, majors
+from . import grade, interests, majors
 from .crawl import catalog
 from .grade import school_year
 from .messages import delivery_status, reply, welcome
+from .select import quoted
 from .store import KST
 
 
@@ -25,8 +26,8 @@ def _load_json_dict(raw: object) -> dict:
 def _has_profile_info(p: dict) -> bool:
     if any(str(p.get(k) or "").strip() for k in ("major", "year", "status", "bio")):
         return True
-    interests = p.get("interests")
-    return isinstance(interests, list) and any(str(x).strip() for x in interests)
+    topics = p.get("interests")
+    return isinstance(topics, list) and any(str(x).strip() for x in topics)
 
 
 def _get_excludes(p: dict) -> list[str]:
@@ -70,6 +71,23 @@ def _normalize_major(raw: str) -> tuple[str, str]:
     return ", ".join(dict.fromkeys(names)), college
 
 
+def _undecided(text: str) -> bool:
+    if re.search(r"미정|(?:안|못)\s*정", text):
+        return True
+    text = re.sub(r"학과|전공|아직", " ", text)
+    return interests.says_nothing(text) or interests.says_everything(text)
+
+
+def _interest_note(terms: list[str]) -> str:
+    """직접 적은 말을 어떻게 알아들었는지 알려 준다. 말없이 넘어가면 엉뚱하게 저장돼도 모른다."""
+    if not terms:
+        return "관심 분야는 비워 둘게요. 학과 공지와 내 학년에 맞는 학사 공지를 보내드려요."
+    note = f"관심 분야: {', '.join(terms)}"
+    if literal := [t for t in terms if t not in interests.TOPICS]:
+        note += f"\n{quoted(', '.join(literal)[:80], '은', '는')} 그 말이 들어간 공지를 찾아드려요."
+    return note
+
+
 def _major_note(major: str) -> str:
     """학과 게시판을 연결하지 못했다면 알려 준다. 말없이 넘어가면 학과 공지가 오는 줄 안다."""
     names = [m.strip() for m in major.split(",") if m.strip()]
@@ -102,7 +120,7 @@ def _format_profile_summary(p: dict, user: sqlite3.Row) -> str:
     college = str(p.get("college") or "").strip()
     year = str(p.get("year") or "").strip()
     status = str(p.get("status") or "").strip()
-    interests = [str(x).strip() for x in (p.get("interests") or []) if str(x).strip()]
+    topics = [str(x).strip() for x in (p.get("interests") or []) if str(x).strip()]
     excludes = _get_excludes(p)
     bio = str(p.get("bio") or "").strip()
 
@@ -116,7 +134,7 @@ def _format_profile_summary(p: dict, user: sqlite3.Row) -> str:
         lines.append(f"· 학년·학적: {year_status or '미설정'}")
         if "boards" in p:
             lines.append(f"· 기존 구독 게시판 {len(p['boards'])}개")
-        lines.append(f"· 관심 분야: {', '.join(interests) if interests else '미설정'}")
+        lines.append(f"· 관심 분야: {', '.join(topics) if topics else '미설정'}")
         if excludes:
             lines.append(f"· 제외 키워드: {', '.join(excludes)}")
         if bio:
@@ -139,10 +157,11 @@ PROMPTS = {
     "bio": "추가로 알려주고 싶은 게 있나요? (선택)\n예를 들어 ‘내년 교환학생 준비 중’처럼 한 줄로 적어 주세요. "
     "학번이나 연락처는 적지 마세요. 답을 보내거나 건너뛰면 저장돼요.",
 }
+EVERYTHING = "여덟 가지를 모두 골랐어요. 받지 않을 것이 있으면 눌러서 빼고, 선택 완료를 눌러 주세요."
 CHOICES = {
     "year": [f"{i}학년" for i in range(1, 7)] + ["해당 없음"],
     "status": ["재학", "휴학", "군휴학", "졸업예정", "졸업", "기타"],
-    "interests": ["장학", "인턴", "교환학생", "창업", "수강신청", "취업", "공모전", "봉사"],
+    "interests": list(interests.TOPICS),
 }
 
 
@@ -217,6 +236,8 @@ def _question(draft: dict, existing: dict, notice: str = "", group: str = "") ->
         if picked:
             lines.append(f"선택한 관심 분야: {', '.join(picked)}")
             rows.append([(f"{len(picked)}개 선택 완료", "pick:done"), ("다시 고르기", "pick:reset")])
+        else:
+            rows.append([("모두 고르기", "pick:all")])
     elif field == "bio":
         rows = [[("한 줄 소개 지우기" if existing.get("bio") else "건너뛰기", "bio:건너뛰기")]]
     else:
@@ -274,6 +295,8 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
         return asking
     label = FIELDS[single] if single else "내 정보"
     note = _major_note(profile.get("major") or "") if single in (None, "major") else ""
+    if single == "interests" and any(t not in interests.TOPICS for t in profile["interests"] or [""]):
+        note = _interest_note(profile["interests"])
     if note:
         message += f"\n\n💡 {note}"
     return reply(
@@ -325,7 +348,8 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             )
         draft = {"_field": key}
         if key == "interests":
-            draft["_picked"] = existing.get("interests") or []
+            known = [str(x) for x in existing.get("interests") or []]
+            draft["_picked"] = list(dict.fromkeys(word for x in known for word in interests.read(x)))
         return show()
     if not active:
         if action.startswith(("step:", "pick:", "college:", "dept:")) or action.partition(":")[0] in FIELDS:
@@ -340,7 +364,7 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             ("설정 이어하기", "step:resume"),
             ("설정 취소", "step:cancel"),
         )
-    field = _current(draft)
+    field, note = _current(draft), ""
     if action == "step:back" and "_field" not in draft:
         if field == "major":
             return show("첫 단계예요.")
@@ -368,6 +392,9 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
             if item == "reset":
                 draft.pop("_picked", None)
                 return show()
+            if item == "all":
+                draft["_picked"] = list(dict.fromkeys([*picked, *CHOICES[field]]))
+                return show(EVERYTHING)
             if item in CHOICES[field]:
                 if item in picked:
                     picked.remove(item)
@@ -391,11 +418,25 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         if field in ("year", "status") and text not in CHOICES[field]:
             return show(f"아래에서 {FIELDS[field]} 항목을 골라 주세요.")
         if field == "interests":
-            terms = [t.strip() for t in re.split("[,，]", text) if t.strip()]
-            terms = list(dict.fromkeys([*draft.get("_picked", []), *terms]))
-            if not terms or len(", ".join(terms)) > 180:
-                return show("관심 분야를 하나 이상, 모두 합쳐 180자 안으로 적어 주세요.")
+            if not button and re.search(r"빼고|제외|말고", text):
+                return show("받고 싶은 것만 버튼으로 골라 주세요. ‘모두 고르기’를 누른 뒤 하나씩 뺄 수도 있어요.")
+            picked = draft.get("_picked", [])
+            terms = picked if button else list(dict.fromkeys([*picked, *interests.read(text)]))
+            if not button and interests.says_everything(text):
+                draft["_picked"] = terms
+                return show(EVERYTHING)
+            major_known = bool(draft.get("major", existing.get("major")) or existing.get("boards"))
+            if not terms and not (interests.says_nothing(text) and major_known):
+                why = "" if major_known else "학과를 정하지 않아서 관심 분야로 공지를 찾아요. "
+                return show(f"{why}관심 분야를 하나 이상 골라 주세요.")
+            if len(", ".join(terms)) > 180:
+                return show("관심 분야를 모두 합쳐 180자 안으로 적어 주세요.")
             draft[field] = terms
+            note = "" if button else _interest_note(terms)
+        elif field == "major" and _undecided(text) and not majors.parse(text):
+            draft[field] = ""
+        elif field == "bio" and interests.says_nothing(text):
+            draft[field] = ""
         elif field == "major" and not _normalize_major(text)[0]:
             return show("학과 이름을 입력하거나 학과 미정을 선택해 주세요.")
         else:
@@ -406,4 +447,4 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
         draft["_year_of"] = school_year(datetime.now(KST).date())
     if "_field" in draft or field == "bio":
         return _finish(db, user, draft, existing)
-    return show(_major_note(_normalize_major(draft["major"])[0]) if field == "major" else "")
+    return show(_major_note(_normalize_major(draft["major"])[0]) if field == "major" else note)
