@@ -72,9 +72,13 @@ def _dates(text: str, base: date) -> Iterator[_Found]:
         yield _Found(m.start(), m.end(), day, " ".join((time or "").split()), bool(m["tilde"] or m["dash"]), until)
 
 
+def show_day(day: date, base: date) -> str:
+    year = f"{day.year}년 " if day.year != base.year else ""
+    return f"{year}{day.month}월 {day.day}일({WEEKDAYS[day.weekday()]})"
+
+
 def _show(found: _Found, base: date) -> str:
-    year = f"{found.day.year}년 " if found.day.year != base.year else ""
-    text = f"{year}{found.day.month}월 {found.day.day}일({WEEKDAYS[found.day.weekday()]})"
+    text = show_day(found.day, base)
     return f"{text} {found.time}" if found.time else text
 
 

@@ -475,7 +475,7 @@ def _route_input(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: b
     navigating = text.startswith("/") or (
         button
         and (
-            text.startswith(("input:", "digest:", "srch:", "exclude:", "notify:"))
+            text.startswith(("input:", "digest:", "srch:", "exclude:", "notify:", "stop:"))
             or text in ("recent", "personal", "pause", "resume", "night", "off")
         )
     )
@@ -538,7 +538,13 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     def save(field, value):
         db.execute(f"update people set {field}=? where chat=?", (value, uid))
 
-    if text == "/stop" and not button:
+    if button and text == "stop:ask":
+        return reply(
+            "정말 해지할까요?\n내 정보, 설정, 받은 알림 기록을 모두 지우고 새 공지를 보내지 않아요. 되돌릴 수 없어요.",
+            ("네, 삭제하고 해지", "stop:yes"),
+            ("아니요, 계속 받기", "/profile"),
+        )
+    if (text == "/stop" and not button) or (button and text == "stop:yes"):
         # A migrated DB also holds the original tables. Re-importing after
         # deletion would restore the personal data from the offline snapshot.
         tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
@@ -556,7 +562,10 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         db.execute("delete from mail where chat=?", (uid,))
         db.execute("delete from receipts where chat=?", (uid,))
         db.execute("delete from people where chat=?", (uid,))
-        return reply("구독을 해지하고 운영 DB에서 개인 데이터를 삭제했어요.")
+        return reply(
+            "구독을 해지하고 내 정보와 알림 기록을 삭제했어요. 다시 받고 싶으면 언제든 시작을 눌러 주세요.",
+            ("다시 시작", "/start"),
+        )
     profile = _load_json_dict(user["profile"])
     registered = has_subscription(profile)
     if text == "/start" and user["state"] == "blocked":
@@ -586,8 +595,9 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     if text == "/unsubscribe":
         return reply(
             "잠시 쉬고 싶다면 일시정지를 누르세요. 내 정보는 그대로 남아요.\n\n"
-            "완전히 해지하려면 /stop 을 보내세요. 구독과 개인 기록이 즉시 삭제되며 되돌릴 수 없어요.",
+            "완전히 해지하면 내 정보와 알림 기록을 모두 지우고 되돌릴 수 없어요. 다음 화면에서 한 번 더 확인해요.",
             ("일시정지", "pause"),
+            ("구독 해지", "stop:ask"),
             ("돌아가기", "/start"),
         )
     if text == "/help":

@@ -1,0 +1,188 @@
+"""멈춘 사이 밀려난 공지, 옮겨 올린 글, 알림 카드 요약의 회귀 테스트."""
+
+import asyncio
+from datetime import date
+
+import pytest
+from test_scenarios import BOARDS, TODAY, Phone, School
+
+from ku_notice_monitor import crawl
+from ku_notice_monitor.brief import LINE, MAX_LINES, brief, clip
+from ku_notice_monitor.deadline import show_day
+from ku_notice_monitor.messages import card, time_left
+from ku_notice_monitor.select import Notice, local_facts, publish
+from ku_notice_monitor.store import connect
+
+LONG = (
+    "신청 대상: 재학생. 장학금 100만원 지급. 신청 방법: 위인전 시스템에서 온라인으로 신청합니다. "
+    "문의는 학생지원팀으로 하면 됩니다."
+)
+
+
+@pytest.fixture
+def db(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    conn = connect(":memory:")
+    yield conn
+    conn.close()
+
+
+@pytest.fixture
+def phone(db):
+    student = Phone(db)
+    student.join("컴퓨터공학부", "2학년", "재학", "장학")
+    return student
+
+
+def send(db, key: str, title: str, body: str = "", published: str = "2026-12-15", board: str = "장학") -> int:
+    n = Notice(key, title, board, published, f"https://www.konkuk.ac.kr/{key}", body)
+    return publish(db, n, local_facts(n))
+
+
+@pytest.mark.parametrize("board", [235, 262])
+def test_recovery_does_not_send_notices_older_than_the_records(phone, board):
+    """첫 방문 때 둘째 쪽에 있던 글은 기록에 없지만 새 공지도 아니다."""
+    school = School()
+    for i in range(60):
+        school.write(board, f"예전 장학생 모집 {i}", days_ago=5)
+    school.visit(phone.db, board)
+    for i in range(25):
+        school.write(board, f"새 장학생 모집 {i}")
+    school.visit(phone.db, board)
+    sent = "\n".join(phone.receive())
+    assert "예전" not in sent
+    assert all(f"새 장학생 모집 {i}\n" in sent for i in range(25))
+
+
+def test_no_extra_request_when_nothing_was_pushed_off(db):
+    school = School()
+    for i in range(30):
+        school.write(235, f"공지 {i}")
+    school.visit(db, 235)
+    school.write(235, "새 공지")
+    school.calls.clear()
+    school.visit(db, 235)
+    assert not [url for url in school.calls if "?" in url]
+
+
+class Unlucky(School):
+    """둘째 쪽부터 응답하지 않는 학교 서버."""
+
+    async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes, str, str]:
+        if "?" in url:
+            self.calls.append(url)
+            raise TimeoutError
+        return await super().fetch(url, headers, robots)
+
+
+def test_a_failing_second_page_is_retried_then_given_up(phone):
+    school = Unlucky()
+    school.write(235, "예전 장학 공지")
+    school.visit(phone.db, 235)
+    for i in range(25):
+        school.write(235, f"새 장학생 모집 {i}")
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            asyncio.run(crawl.collect(phone.db, school, BOARDS[235]))  # type: ignore[arg-type]
+    assert phone.receive() == []
+    asyncio.run(crawl.collect(phone.db, school, BOARDS[235]))  # type: ignore[arg-type]
+    assert len(phone.receive()) == 20
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        # 매달 같은 양식
+        (("11월 취업장학 상담 안내", LONG + " 11월 20일 14시"), ("12월 취업장학 상담 안내", LONG + " 12월 18일 14시")),
+        (("장학 상담 안내", LONG + " 일시: 11월 20일 14시"), ("장학 상담 안내", LONG + " 일시: 12월 18일 14시")),
+        # 차수와 추가 모집
+        (("장학생 모집 안내(1차)", LONG), ("장학생 모집 안내(2차)", LONG)),
+        (("장학생 모집 안내", LONG), ("장학생 모집 안내(추가)", LONG)),
+        # 제목만 같은 다른 글
+        (("장학 안내", LONG), ("장학 안내", "교외 장학 재단에서 새로 뽑는 인원과 심사 기준을 알려 드립니다. " * 3)),
+        # 본문이 그림이라 견줄 수 없는데 제목이 너무 흔함
+        (("장학 안내", ""), ("장학 안내", "")),
+    ],
+)
+def test_similar_but_different_notices_are_both_sent(phone, first, second):
+    assert send(phone.db, "235:1", *first) == 1
+    assert send(phone.db, "405:1", *second, board="컴퓨터공학부") == 1
+
+
+@pytest.mark.parametrize(
+    "title,body",
+    [
+        ("[학생지원팀] 2027학년도 동문 장학생 모집 안내(~1/8)", LONG[:60]),
+        ("2027학년도 동문 장학생 모집", ""),
+    ],
+)
+def test_a_copy_on_a_department_board_is_not_sent_again(phone, title, body):
+    assert send(phone.db, "235:1", "2027학년도 동문 장학생 모집 안내", LONG) == 1
+    assert send(phone.db, "405:1", title, body, board="컴퓨터공학부") == 0
+
+
+def test_copy_still_reaches_students_who_did_not_get_the_first(phone):
+    assert send(phone.db, "235:1", "2027학년도 동문 장학생 모집 안내", LONG) == 1
+    late = Phone(phone.db, uid=8)
+    late.join("컴퓨터공학부", "2학년", "재학", "장학")
+    assert send(phone.db, "405:1", "2027학년도 동문 장학생 모집 안내", LONG, board="컴퓨터공학부") == 1
+    assert [r[0] for r in phone.db.execute("select chat from mail order by rowid")] == [7, 8]
+
+
+def test_a_correction_is_sent_even_though_the_original_was(phone):
+    assert send(phone.db, "235:1", "2027학년도 동문 장학생 모집 안내", LONG) == 1
+    assert send(phone.db, "235:1#rev:abc", "[수정] 2027학년도 동문 장학생 모집 안내", LONG) == 1
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            "안녕하세요. 학생지원팀입니다.\n1. 대상: 2학년 재학생\n2. 장학금액: 200만원",
+            "대상: 2학년 재학생\n혜택: 200만원",
+        ),
+        # 표 머리글과 상 이름은 신청 대상이 아니다.
+        ("대상(大賞): 총장상\n접수방법: 이메일 제출", "방법: 이메일 제출"),
+        ("신청기간: 추후 안내\n지원자격\n재학생 및 휴학생", "대상: 재학생 및 휴학생"),
+        ("", ""),
+    ],
+)
+def test_brief_picks_facts_and_skips_greetings(body, expected):
+    text = brief("장학생 모집", body)
+    assert all(line in text.split("\n") for line in expected.split("\n"))
+    assert "안녕하세요" not in text and "총장상" not in text
+
+
+def test_brief_is_short_and_only_quotes_the_body():
+    text = brief("장학생 모집", ("대상: 재학생 " + "아주 긴 설명 " * 40 + "\n") * 5)
+    assert len(text.split("\n")) <= MAX_LINES and all(len(line) <= LINE for line in text.split("\n"))
+    assert text.endswith("…")
+
+
+def test_clip_cuts_between_words():
+    assert clip("장학생 모집", 20) == "장학생 모집"
+    assert clip("2027학년도 1학기 국가근로 장학생 모집", 18) == "2027학년도 1학기 국가근로…"
+
+
+def test_time_left_and_image_only_card():
+    today = date(2026, 12, 23)
+    left = {d: time_left(show_day(date(2026, 12, d), today), "2026-12-15", today) for d in (22, 23, 24, 28)}
+    assert left == {22: " · 마감 지났어요", 23: " · 오늘 마감", 24: " · 내일 마감", 28: " · D-5"}
+    assert time_left("", "2026-12-15", today) == ""
+    shown = card(1, "특강", "학과", "2026-12-15", "https://a.kr/1", "", "", "관심 분야", today)["text"]
+    assert "그림이나 첨부파일" in shown
+
+
+def test_search_finds_words_written_apart_and_ranks_titles_first(phone):
+    day = TODAY.isoformat()
+    send(phone.db, "235:1", "2027학년도 1학기 국가 근로 신청", "대상: 재학생", published=day)
+    send(phone.db, "235:2", "교내 식당 휴무", "국가근로 학생은 확인하세요", published=day)
+    text = phone.say("/search 국가근로")
+    assert text.index("국가 근로 신청") < text.index("식당 휴무")
+
+
+def test_search_shows_that_a_deadline_has_passed(phone):
+    send(phone.db, "235:1", "장학생 모집", "신청기간: 2026. 1. 2. ~ 2026. 1. 5.", published=TODAY.isoformat())
+    with phone.db:
+        phone.db.execute("update posts set deadline='2020년 1월 5일(일)'")
+    assert "마감 지났어요" in phone.say("/search 장학생")

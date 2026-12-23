@@ -1,8 +1,9 @@
 """Plain-text messages and buttons for private Telegram chats."""
 
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
+from .deadline import days_left, show_day
 from .store import DEFAULT_DIGEST_DAY, DEFAULT_DIGEST_HOUR, KST
 
 WEEKDAYS = ("월", "화", "수", "목", "금", "토", "일")
@@ -44,12 +45,35 @@ def welcome(note: str = "") -> dict:
     return result
 
 
-def card(post: int, title: str, board: str, published: str, url: str, summary: str, deadline: str, reason: str) -> dict:
+def time_left(deadline: str, published: str, today: date) -> str:
+    """" · D-5"처럼 마감 옆에 붙일 말. 날짜를 알 수 없으면 빈 글자."""
+    left = days_left(deadline, published, today)
+    if left is None:
+        return ""
+    if left < 0:
+        return " · 마감 지났어요"
+    return {0: " · 오늘 마감", 1: " · 내일 마감"}.get(left, f" · D-{left}")
+
+
+def card(
+    post: int,
+    title: str,
+    board: str,
+    published: str,
+    url: str,
+    summary: str,
+    deadline: str,
+    reason: str,
+    today: date | None = None,
+) -> dict:
     lines = [f"📌 {title[:240]}", f"{board} · {published or '날짜 미상'}"]
     if deadline:
-        lines.append(f"⏰ 마감 · {deadline[:100]}")
+        left = time_left(deadline, published or "", today or datetime.now(KST).date())
+        lines.append(f"⏰ 마감 · {deadline[:100]}{left}")
     if summary and summary.strip() != title.strip():
         lines.extend(["", summary[:900]])
+    else:
+        lines.extend(["", "본문을 글로 읽지 못했어요. 그림이나 첨부파일일 수 있으니 원문에서 확인해 주세요."])
     if reason:
         lines.extend(["", f"왜 나에게? {reason[:180]}"])
     rows = []
@@ -98,7 +122,7 @@ def preview(user: sqlite3.Row, profile: dict, registered: bool) -> dict:
         today.isoformat(),
         "",
         "참여하려면 학교 포털에서 신청해 주세요.",
-        f"{today + timedelta(days=5):%m월 %d일} 18시",
+        f"{show_day(today + timedelta(days=5), today)} 18:00",
         reason,
     )
     mode = format_delivery(user["mode"], user["digest_hour"], user["digest_day"])

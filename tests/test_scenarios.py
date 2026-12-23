@@ -27,8 +27,6 @@ from ku_notice_monitor.select import Facts, Notice, local_facts, publish
 from ku_notice_monitor.store import KST, connect
 
 ROOT = Path(__file__).resolve().parents[1]
-# 아직 고치지 못한 약점. 고치면 이 표시를 지워야 통과한다.
-known_gap = pytest.mark.xfail(reason="다음 라운드에서 고칠 약점", strict=True)
 TODAY = datetime.now(KST).date()
 BOARDS = {b["id"]: b for b in crawl.catalog()}
 
@@ -107,6 +105,7 @@ class School:
         self.http = MagicMock()
         self.posts: dict[int, list[dict]] = {}
         self.broken: set[int] = set()
+        self.page_failures: dict[int, int] = {}
         self.calls: list[str] = []
 
     def write(self, board: int, title: str, body: str = "", days_ago: int = 0) -> None:
@@ -230,7 +229,6 @@ class TestDelivery:
         school.visit(phone.db, 235, after_outage=True)
         assert phone.receive() == []
 
-    @known_gap
     @pytest.mark.parametrize("board", [235, 262])
     def test_notices_pushed_off_the_first_page_are_recovered(self, db, school, board):
         with db:
@@ -286,13 +284,11 @@ class TestReadability:
         publish(phone.db, n, local_facts(n), verdicts={7: (True, "관심 분야예요.")})
         return phone.receive()[0]
 
-    @known_gap
     def test_image_only_notice_says_so(self, phone):
         phone.join("컴퓨터공학부", "1학년", "재학", "장학")
         text = self._card(phone, "재단 장학생 선발 안내", "")
         assert re.search("그림|이미지|첨부", text) and "원문" in text
 
-    @known_gap
     def test_deadline_tells_how_many_days_are_left(self, phone):
         phone.join("컴퓨터공학부", "1학년", "재학", "장학")
         end = TODAY + timedelta(days=5)
@@ -348,7 +344,6 @@ class TestSettings:
         school.visit(phone.db, 235)
         assert phone.receive() == []
 
-    @known_gap
     def test_unsubscribe_needs_one_confirmation_and_no_typing(self, phone):
         phone.join("전기전자공학부", "4학년", "졸업예정", "취업")
         phone.say("/unsubscribe")

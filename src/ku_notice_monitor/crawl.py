@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import logging
 import re
 import sqlite3
 import time
@@ -15,9 +16,11 @@ import aiohttp
 import yaml
 from bs4 import BeautifulSoup, Tag
 
+from .brief import brief
 from .catchup import CatchupSession
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
 
+logger = logging.getLogger("ku_notice_monitor")
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
 STALE_DAYS = 30
 MAX_REVISIONS = 2
@@ -31,6 +34,10 @@ _CHARSET_RE = re.compile(
 )
 # Tags and spaces are removed after the 300-character cut, so a cut body can be a little shorter.
 _RSS_CUT_LEN = 270
+# How far back to look when the bot was away: one long RSS page, or some more list pages.
+_GAP_RSS_ROWS = 200
+_GAP_PAGES = 6
+_GAP_RETRIES = 3
 _DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
 
 
@@ -132,7 +139,7 @@ def fingerprint(n: Notice) -> str:
 def parse(b: dict, data: bytes) -> list[Notice]:
     rss = b["parser"] == "k2web_rss"
     doc = BeautifulSoup(_decode(data), "xml" if rss else "html.parser")
-    result = {}
+    result: dict[str, Notice] = {}
     base = listing(b)
 
     def read(row: Tag, selector: str) -> str:
@@ -171,6 +178,9 @@ def parse(b: dict, data: bytes) -> list[Notice]:
             link = urlsplit(urljoin(base, link)).path
         title = " ".join(title.split())
         if title:
+            # A pinned notice can show up twice. Keep its regular position, so that the last
+            # entry is the oldest regular notice of the page.
+            result.pop(seq, None)
             result[seq] = Notice(
                 f"{b['id']}:{seq}",
                 title,
@@ -192,6 +202,7 @@ class Reader:
         self.rules: dict[str, tuple[float, RobotFileParser]] = {}
         self.next: dict[str, float] = {}
         self.failures: dict[str, int] = {}
+        self.page_failures: dict[int, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -287,6 +298,55 @@ def _day(published: str) -> date | None:
         return None
 
 
+def _seq(n: Notice) -> int:
+    return int(n.key.partition(":")[2])
+
+
+async def _pushed_off(db: sqlite3.Connection, reader: Reader, b: dict, notices: list[Notice]) -> list[Notice]:
+    """Notices that left the first page before this visit, oldest page last.
+
+    The last entry of a page is its oldest regular notice. If even that one is newer than
+    everything recorded, there is a gap between the page and the records.
+    """
+    newest = db.execute(
+        "select max(cast(substr(key,?) as integer)) from posts where key>=? and key<?",
+        (len(str(b["id"])) + 2, f"{b['id']}:", f"{b['id']};"),
+    ).fetchone()[0]
+    if not newest or not notices or _seq(notices[-1]) <= newest:
+        return []
+    url = listing(b)
+    if b["parser"] == "k2web_rss":
+        pages = [f"{url}?row={_GAP_RSS_ROWS}"]
+    elif b["parser"] == "k2web_list":
+        pages = [f"{url}?page={page}" for page in range(2, 2 + _GAP_PAGES)]
+    else:
+        return []
+    seen = {n.key for n in notices}
+    found: list[Notice] = []
+    try:
+        for page in pages:
+            data, _, _ = await reader.fetch(page, {})
+            older = [n for n in parse(b, data or b"") if n.key not in seen]
+            # Anything below the newest record was already there before the first visit.
+            found.extend(n for n in older if _seq(n) > newest)
+            seen.update(n.key for n in older)
+            if not older or _seq(older[-1]) <= newest:
+                break
+    except (ValueError, PermissionError):
+        pass  # No further page.
+    except (OSError, TimeoutError, aiohttp.ClientError):
+        # Retry the whole board next time: publishing the first page now would close the gap
+        # for good. A page that keeps failing must not hold back new notices forever.
+        failures = reader.page_failures[b["id"]] = reader.page_failures.get(b["id"], 0) + 1
+        if failures < _GAP_RETRIES:
+            raise
+        logger.warning("밀려난 공지 확인 포기", extra={"board_id": b["id"]})
+    reader.page_failures.pop(b["id"], None)
+    if found:
+        logger.info("밀려난 공지 확인", extra={"board_id": b["id"], "count": len(found)})
+    return found
+
+
 async def collect(
     db: sqlite3.Connection,
     reader: Reader,
@@ -302,6 +362,8 @@ async def collect(
     if data is None:
         return
     notices = parse(b, data)
+    if cache:
+        notices += await _pushed_off(db, reader, b, notices)
     days = [d for n in notices if (d := _day(n.published))]
     newest = max(days) if days else None
     for n in reversed(notices):
@@ -319,7 +381,7 @@ async def collect(
                            published=coalesce(nullif(published,''),?), url=coalesce(nullif(url,''),?),
                            body=coalesce(nullif(body,''),?), summary=coalesce(nullif(summary,''),?)
                            where key=?""",
-                        (fp, n.title, n.board, n.published, n.url, n.body[:2000], n.body[:180], n.key),
+                        (fp, n.title, n.board, n.published, n.url, n.body[:2000], brief(n.title, n.body), n.key),
                     )
                 continue
             if stored_fp == fp:
@@ -339,7 +401,7 @@ async def collect(
                 rev = Notice(
                     rev_key, rev_title, n.board, n.published, n.url, n.body, n.college, published_at=n.published_at
                 )
-                fallback_facts = Facts(rev.body[:180] or rev.title)
+                fallback_facts = local_facts(rev)
                 publish(db, rev, fallback_facts, bundle=True, fingerprint=fp)
                 continue
             await _enrich_body(reader, n)
@@ -356,7 +418,7 @@ async def collect(
             publish(db, n, Facts(""), True, fingerprint=fp)
             continue
         if guard is not None and not guard.is_recent(n):
-            fallback_facts = Facts(n.body[:180] or n.title)
+            fallback_facts = local_facts(n)
             publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)
