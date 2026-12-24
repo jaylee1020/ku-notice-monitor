@@ -137,7 +137,7 @@ def format_missed_summary(missed: list[tuple[Notice, str]], today: date | None =
         if number == 1:
             head += "\n봇이 쉬는 동안 보내지 못한 공지예요. 마감이 가까운 것부터 보여드려요."
         if number == len(pages) and shown < len(missed):
-            entries.append(f"… 외 {len(missed) - shown}건은 /search 로 확인하실 수 있어요.")
+            entries.append(f"나머지 {len(missed) - shown}건은 /search 로 찾아보세요.")
         messages.append({"text": "\n\n".join([head, *entries]), "link_preview_options": {"is_disabled": True}})
     return messages
 

@@ -313,7 +313,7 @@ def test_format_missed_summary_splits_a_large_backlog() -> None:
     messages = format_missed_summary([(n, "") for n in notices])
     assert len(messages) == 5
     shown = sum(m["text"].count("https://") for m in messages)
-    assert f"외 {300 - shown}건은 /search 로 확인하실 수 있어요." in messages[-1]["text"]
+    assert f"나머지 {300 - shown}건은 /search 로 찾아보세요." in messages[-1]["text"]
     for m in messages:
         assert len(m["text"]) <= 4000 and m["link_preview_options"] == {"is_disabled": True}
 

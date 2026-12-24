@@ -335,7 +335,7 @@ def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> 
         if sep and kl in ("게시판", "board", "b"):
             resolved = _resolve_board(v, catalog_boards)
             if resolved is None:
-                return None, f"게시판 '{v}'을 찾지 못했어요. 예: 게시판:학사공지, 게시판:장학"
+                return None, f"게시판 {quoted(v, '을', '를')} 찾지 못했어요. 예: 게시판:학사공지, 게시판:장학"
             boards, board_label = resolved
             continue
         if sep and kl in ("기간", "period", "days", "d"):
@@ -650,7 +650,7 @@ def received(db: sqlite3.Connection, chat: int, today: date) -> dict:
            order by coalesce(m.sent,b.sent) desc, p.id desc limit 10""",
         (chat,),
     ).fetchall()
-    none = "다시 보여드릴 공지가 아직 없어요. 앞으로 보내드린 공지를 여기에서 볼 수 있어요."
+    none = "다시 보여드릴 공지가 아직 없어요. 앞으로 보내드리는 공지를 여기에서 볼 수 있어요."
     lines = [f"📬 최근에 보내드린 공지 {len(rows)}건" if rows else none]
     for number, row in enumerate(rows, 1):
         meta = f"{row['board'] or '게시판 미상'} · {row['published'] or '날짜 미상'}"
