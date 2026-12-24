@@ -104,6 +104,18 @@ def readers(n: Notice, major: str = "", *interests: str) -> list[tuple[str, str]
         ("2027년 2월 졸업유예 신청 안내", "", EVERYONE),
         ("다전공 신청 안내", "대상: 2~4학년 재학생, 휴학생 신청 불가", [SOPHOMORE, JUNIOR, SENIOR, LEAVING]),
         ("졸업생 교류 행사", "대상: 졸업생 (재학생, 휴학생 제외)", []),
+        # "대상: 가, 나 제외"에서 빼는 사람은 나뿐이다.
+        ("교내 근로 안내", "대상: 재학생, 조기졸업자 제외", [*EVERYONE[:4], LEAVING]),
+        ("교내 근로 안내", "대상: 3학년, 4학년, 휴학생 제외", [JUNIOR, SENIOR, LEAVING]),
+        ("교내 근로 안내", "신청 대상: 전체 재학생 ※ 휴학생, 졸업생 신청 불가", [*EVERYONE[:4], LEAVING]),
+        # 10월에 올라온 글의 "2027년 2월 졸업자"는 아직 졸업하지 않았다.
+        ("2027년 2월 졸업자 학위증 수령 안내", "", [SENIOR, LEAVING]),
+        ("2026년 2월 졸업자 학위증 수령 안내", "", []),
+        ("학과 간담회 안내", "대상: 신입생 및 재입학생 (재학생 제외)", [FRESHMAN, ON_LEAVE, LEAVING]),
+        ("신입생 맞이 오리엔테이션 안내", "", [FRESHMAN]),
+        ("졸업유예 신청자 안내", "대상: 졸업유예 신청자", [LEAVING]),
+        ("재학생 학술대회 지원 안내", "대상: 대학원생", []),
+        ("대학원 진학 설명회, 신입생 환영회 안내", "", [FRESHMAN]),
         # 프로필로 알 수 없는 사람도 함께 부르면 학년으로 막지 않는다.
         ("전공 설명회", "대상: 1학년 및 전과 희망자", EVERYONE),
         ("전과생 및 편입생 간담회", "", EVERYONE),
@@ -121,6 +133,13 @@ def readers(n: Notice, major: str = "", *interests: str) -> list[tuple[str, str]
 def test_department_notices_reach_the_students_they_are_about(title, body, expected):
     n = post(title, body, board="국어국문학과", key="330:1")
     assert readers(n, "국어국문학과") == expected
+
+
+def test_a_range_that_starts_with_newcomers_includes_the_longer_degrees():
+    """건축대학은 5학년, 수의과대학은 6학년까지 있다."""
+    n = post("학과 간담회 안내", "대상: 신입생부터 재학생까지", board="건축학부", key="397:1")
+    p = person("건축학부", "5학년", "재학") | {"boards": [397]}
+    assert match(p, n, Facts(""))
 
 
 def test_students_who_want_to_join_the_teaching_course_hear_about_it():
@@ -179,6 +198,9 @@ def test_graduate_programmes_open_to_undergraduates_still_arrive(title):
         ("2026년도 8월 140회 학위수여식 및 졸업가능여부 조회 안내", [SENIOR, LEAVING]),
         ("2026년 8월 미졸업신청서 제출 안내", [SENIOR, LEAVING]),
         ("2027년 2월 졸업유예 신청 안내", [SENIOR, LEAVING]),
+        ("2027학년도 신입생 및 재입학생 수강신청 안내", [FRESHMAN]),
+        ("신입생 맞이 수강신청 안내", [FRESHMAN]),
+        ("졸업유예 신청자 등록금 납부 안내", [LEAVING]),
         # 때를 놓치면 제적된다.
         ("2027학년도 1학기 복학 신청 안내", [ON_LEAVE]),
         ("2027학년도 1학기 휴학 및 복학 개시 안내", [ON_LEAVE]),
@@ -205,6 +227,7 @@ def test_must_know_academic_notices_do_not_depend_on_interests(title, expected):
     "title,board",
     [
         ("2027학년도 1학기 등록금 납부(등록) 안내", "학사공지"),
+        ("2027학년도 1학기 최종등록 안내", "학사공지"),
         # 떠날 학생에게 다음 학기 등록금은 필요 없다.
     ],
 )
@@ -226,6 +249,9 @@ def test_students_about_to_leave_do_not_get_next_terms_tuition(title, board):
         ("등록금심의위원회 학생위원 등록 안내", "학사공지"),
         ("등록금 납부확인서 발급 안내", "학사공지"),
         ("등록금 납부 영수증 발급 안내", "학사공지"),
+        ("수업료(등록금) 납부확인서 발급 안내", "학사공지"),
+        ("등록금 반환 계좌 등록 안내", "학사공지"),
+        ("도서관 안면인식 미등록자 등록 안내", "일반공지"),
         ("신입생 멘토 모집 안내", "학사공지"),
         ("졸업 후 진로 특강 신청 안내", "학사공지"),
         ("2027학년도 새내기 모집 안내", "학사공지"),

@@ -82,6 +82,7 @@ def chat():
         ("아이폰인데 안 와요", "지금 테스트 받기"),
         ("안 울려요", "지금 테스트 받기"),
         ("알림 소리가 안 나요", "지금 테스트 받기"),
+        ("알림 소리가 안 울려요", "지금 테스트 받기"),
     ],
 )
 def test_requests_open_the_matching_screen(chat, said, expected):
