@@ -511,7 +511,7 @@ def _grounded(value: str, text: str) -> bool:
 
 
 def local_facts(n: Notice) -> Facts:
-    return Facts(brief(n.title, n.body), find_deadline(n.title, n.body, n.published))
+    return Facts(brief(n.title, n.body, n.published), find_deadline(n.title, n.body, n.published))
 
 
 def has_subscribers(db: sqlite3.Connection) -> bool:

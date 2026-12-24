@@ -499,7 +499,7 @@ async def collect(
                             n.url,
                             n.cut,
                             n.body[:STORED_LEN],
-                            brief(n.title, n.body),
+                            brief(n.title, n.body, n.published),
                             n.key,
                         ),
                     )
