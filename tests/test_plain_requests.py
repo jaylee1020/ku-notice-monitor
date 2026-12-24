@@ -110,6 +110,11 @@ def test_requests_open_the_matching_screen(chat, said, expected):
         "주말 특강",
         "이 공지",
         "공지 많은 게시판",
+        "수강신청 추가하는 방법",
+        "수강신청 추가할 수 있나요",
+        "수강신청 빼는 법",
+        "안나푸르나",
+        "취업 빼고 다",
     ],
 )
 def test_words_that_look_for_notices_are_still_searched(words):

@@ -1,9 +1,14 @@
 """대상을 잘못 읽어 정작 필요한 학생이 못 받던 공지. 제목과 본문은 저장한 실제 공지에서 옮겼다."""
 
+import asyncio
+import json
+from unittest.mock import MagicMock
+
 import pytest
 
 from ku_notice_monitor import majors
-from ku_notice_monitor.select import Facts, Notice, match
+from ku_notice_monitor.select import Facts, Notice, judge_notice, match, publish
+from ku_notice_monitor.store import connect
 
 FRESHMAN, SOPHOMORE, JUNIOR, SENIOR = (
     ("1학년", "재학"),
@@ -71,6 +76,15 @@ def readers(n: Notice, major: str = "", *interests: str) -> list[tuple[str, str]
             "가. 박사(석박사통합과정 포함) 2) (박사)안내문 내 박사학위자 대상 한정 참석여부 사전조사 설문 작성 필수",
             EVERYONE,
         ),
+        # 범위를 적은 말과 정말 신입생에게 하는 말은 그대로 읽는다.
+        ("학과 간담회 안내", "대상: 신입생부터 4학년까지", EVERYONE),
+        ("학과 개강 모임 안내", "대상: 신입생부터 2학년까지", [FRESHMAN, SOPHOMORE, ON_LEAVE]),
+        ("학과 새내기 간담회 안내", "", [FRESHMAN]),
+        ("교류 행사 안내", "대상: 대학원생 및 학부 신입생", [FRESHMAN]),
+        ("조기졸업예정자 신청 안내", "", [SENIOR, LEAVING]),
+        # 학부 졸업논문을 학위논문이라고 적는 학과도 있다.
+        ("학위논문 제출 안내", "대상: 4학년 졸업예정자", [SENIOR, LEAVING]),
+        ("2026학년도 후기 졸업논문(학위논문) 제출 안내", "", EVERYONE),
     ],
 )
 def test_department_notices_reach_the_students_they_are_about(title, body, expected):
@@ -99,6 +113,7 @@ def test_students_who_want_to_join_the_teaching_course_hear_about_it():
         ("2026학년도 2학기 대학원 복지장학생 선발 안내", "가. 대상학기: 2026-2학기"),
         ("[졸업] 2026학년도 2학기 대학원 지도교수 신규위촉 및 변경 신청 안내", ""),
         ("2027학년도 전기 대학원 AI-바이오푸드테크 계약학과(채용조건형) 신입생 모집 안내", ""),
+        ("행정학부 연구장학생 모집", "대상: 대학원생"),
     ],
 )
 def test_undergraduates_do_not_get_notices_for_graduate_students(title, body):
@@ -131,6 +146,9 @@ def test_graduate_programmes_open_to_undergraduates_still_arrive(title):
         # 신입생
         ("2026학년도 신입생 기초학력평가 실시 안내", [FRESHMAN]),
         ("[신입생용] 2026 건국대학교 가이드북 배포 안내", [FRESHMAN]),
+        ("2026 새내기 새로배움터 안내", [FRESHMAN]),
+        ("2026학년도 신·편입생 오리엔테이션 안내", [FRESHMAN]),
+        ("2026학년도 신(편)입생 학생증 발급 안내", [FRESHMAN]),
         # 등록금을 내지 않으면 제적된다. 휴학생은 복학할 수 있으니 함께 알린다.
         ("2026학년도 2학기 등록금 납부(등록) 안내", EVERYONE),
         ("2026학년도 2학기 재학생 등록금 최종 납부 안내", [FRESHMAN, SOPHOMORE, JUNIOR, SENIOR, LEAVING]),
@@ -162,7 +180,25 @@ def test_students_about_to_leave_do_not_get_next_terms_tuition(title, board):
         ("[졸업] 일반대학원 학과별 학위명 정보 안내", "학사공지"),
         ("졸업작품 전시회 개최 안내", "학생생활"),
         ("시간강사 재임용 신청 안내", "학사공지"),
+        ("등록금심의위원회 학생위원 등록 안내", "학사공지"),
+        ("등록금 납부확인서 발급 안내", "학사공지"),
+        ("졸업 후 진로 특강 신청 안내", "학사공지"),
+        ("2027학년도 새내기 모집 안내", "학사공지"),
     ],
 )
 def test_must_know_rule_stays_narrow(title, board):
     assert readers(post(title, board=board), "철학과", "봉사") == []
+
+
+def test_the_ai_cannot_hold_back_a_must_know_notice(monkeypatch):
+    """AI는 관심 분야와 맞는지를 본다. 등록금 안내는 묻지 않고 보낸다."""
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy")
+    with connect(":memory:") as db:
+        for chat, topic in ((1, "봉사"), (2, "수강신청")):
+            profile = json.dumps(person("철학과", "2학년", "재학", topic), ensure_ascii=False)
+            db.execute("insert into people(chat,profile) values(?,?)", (chat, profile))
+        n = post("2026학년도 2학기 등록금 납부(등록) 안내", "수강신청 전에 확인하세요.")
+        http = MagicMock()
+        verdicts = asyncio.run(judge_notice(db, http, n, Facts("")))
+        assert verdicts == {} and not http.post.called
+        assert publish(db, n, Facts(""), verdicts=verdicts) == 2
