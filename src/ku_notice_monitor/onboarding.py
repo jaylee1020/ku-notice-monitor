@@ -10,17 +10,11 @@ from .brief import quoted
 from .crawl import catalog
 from .grade import school_year
 from .messages import delivery_status, reply, welcome
-from .store import KST
+from .store import KST, _load_json
 
 
 def _load_json_dict(raw: object) -> dict:
-    if not isinstance(raw, str) or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except ValueError:
-        return {}
+    return _load_json(raw, {})
 
 
 def _has_profile_info(p: dict) -> bool:
@@ -217,8 +211,8 @@ def _why_interests(major: str, boards: object = None) -> str:
     if not major:
         return "학과를 정하지 않아서 관심 분야로 공지를 찾아요."
     if not all(majors.find(name.strip()) for name in major.split(",")):
-        return f"{major} 게시판을 찾지 못해서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
-    return f"{major} 게시판은 아직 모으지 않아서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
+        return f"{major} 게시판을 찾지 못했어요. 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
+    return f"{major} 게시판은 아직 모으지 않아요. 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
 
 
 def _major_heard(answer: str) -> str:
@@ -230,13 +224,12 @@ def _major_heard(answer: str) -> str:
 def _format_step_value(p: dict, field: str) -> str:
     if field == "interests":
         items = [str(x).strip() for x in (p.get("interests") or []) if str(x).strip()]
-        return ", ".join(items) if items else "없음"
-    val = str(p.get(field) or "").strip()
-    return val if val else "없음"
+        return ", ".join(items) or "없음"
+    return str(p.get(field) or "").strip() or "없음"
 
 
 def _format_profile_summary(p: dict, user: sqlite3.Row) -> str:
-    lines = ["👤 내 프로필"]
+    lines = ["👤 내 정보"]
     major = str(p.get("major") or "").strip()
     college = str(p.get("college") or "").strip()
     year = str(p.get("year") or "").strip()
@@ -294,7 +287,7 @@ def has_subscription(p: dict) -> bool:
 def profile_menu(user: sqlite3.Row, p: dict) -> dict:
     if not has_subscription(p):
         excludes = _get_excludes(p)
-        note = "아직 내 정보가 등록되지 않았어요."
+        note = "아직 내 정보가 없어요."
         if excludes:
             note += f"\n제외 키워드: {', '.join(excludes)}"
         return welcome(note)
@@ -432,7 +425,7 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
     if single == "interests" and any(t not in interests.TOPICS for t in profile["interests"] or [""]):
         note = _interest_note(profile["interests"])
     if note:
-        message += f"\n\n💡 {note}"
+        message += f"\n\n{note}"
     return reply(
         f"✅ {label} 저장 완료\n{message}\n\n{_format_profile_summary(profile, user)}",
         *extra,

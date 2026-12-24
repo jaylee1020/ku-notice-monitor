@@ -265,7 +265,7 @@ def test_exclude_before_start_does_not_break_start_or_profile(db):
     # Adding excludes before onboarding stores them safely
     res = send(db, "/exclude 홍보, 설문")
     assert "홍보" in res["text"] and "설문" in res["text"]
-    assert "프로필이 없어요" in res["text"]
+    assert "내 정보가 없어요" in res["text"]
 
     # /start still greets as a new user
     start = send(db, "/start")
@@ -273,7 +273,7 @@ def test_exclude_before_start_does_not_break_start_or_profile(db):
 
     # /profile clearly reports profile isn't registered yet while showing excludes
     prof = send(db, "/profile")
-    assert "등록되지 않았어요" in prof["text"]
+    assert "내 정보가 없어요" in prof["text"]
     assert "홍보, 설문" in prof["text"]
 
     # Completing onboarding keeps excludes
@@ -310,7 +310,7 @@ def test_exclude_add_dedup_reject_limit_remove_clear_and_callbacks(db):
     added = send(db, f"/exclude 홍보, 홍보, /cmd, {too_long}, 설문")
     assert "홍보" in added["text"] and "설문" in added["text"]
     assert "건너뛰었어요" in added["text"]
-    assert "제외했어요" in added["text"]
+    assert "추가하지 않았어요" in added["text"]
     p = json.loads(db.execute("select profile from people where chat=1").fetchone()[0])
     assert p["excludes"] == ["홍보", "설문"]
 
@@ -340,7 +340,7 @@ def test_exclude_add_dedup_reject_limit_remove_clear_and_callbacks(db):
 
     deleted = send(db, "exclude:del:0", button=True, mid=44)
     assert deleted["message_id"] == 44
-    assert "‘키0’을(를) 삭제했어요" in deleted["text"]
+    assert "‘키0’ 단어를 삭제했어요" in deleted["text"]
     stale = send(db, "exclude:del:99", button=True, mid=44)
     assert "만료된" in stale["text"]
 

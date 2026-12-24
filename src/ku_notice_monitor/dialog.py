@@ -30,7 +30,7 @@ from .search import (
     run_search,
 )
 from .select import has_term
-from .store import KST, hurry, next_digest_due
+from .store import KST, _table_names, hurry, next_digest_due
 
 COMMANDS = {
     "start": "처음 시작하거나 이어서 설정하기",
@@ -154,7 +154,7 @@ def _exclude_menu(excludes: list[str], has_profile: bool, notice: str | None = N
         lines.append("등록된 제외 키워드가 없어요.")
         lines.append("받고 싶지 않은 단어를 추가하면 그 단어가 들어간 공지는 보내지 않아요.")
     if not has_profile:
-        lines.append("\n💡 아직 프로필이 없어요. /start 로 내 정보를 등록하면 함께 적용돼요.")
+        lines.append("\n아직 내 정보가 없어요. /start 로 등록하면 함께 적용돼요.")
     if notice:
         lines.extend(["", notice])
 
@@ -259,7 +259,7 @@ def _handle_exclude_cmd(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> 
     if skipped_dup:
         notes.append(f"이미 등록된 {skipped_dup}개는 건너뛰었어요.")
     if rejected:
-        notes.append(f"사용할 수 없는 {rejected}개(빈 값, '/' 시작, {MAX_EXCLUDE_LEN}자 초과)는 제외했어요.")
+        notes.append(f"‘/’로 시작하거나 {MAX_EXCLUDE_LEN}자를 넘는 {rejected}개는 추가하지 않았어요.")
     if over_limit:
         notes.append(f"최대 {MAX_EXCLUDES}개까지만 등록할 수 있어 {over_limit}개는 추가하지 못했어요.")
     return _exclude_menu(new_list, has_profile, notice=" ".join(notes) if notes else None)
@@ -287,7 +287,7 @@ def _handle_exclude_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> 
             if 0 <= idx < len(excludes):
                 removed = excludes.pop(idx)
                 _save_excludes(db, uid, profile, excludes)
-                return _exclude_menu(excludes, has_profile, notice=f"‘{removed}’을(를) 삭제했어요.")
+                return _exclude_menu(excludes, has_profile, notice=f"‘{removed}’ 단어를 삭제했어요.")
         return _exclude_menu(excludes, has_profile, notice="이미 삭제되었거나 만료된 버튼이에요.")
     return _exclude_menu(excludes, has_profile, notice="알 수 없는 버튼이에요.")
 
@@ -581,7 +581,7 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     if (text == "/stop" and not button) or (button and text == "stop:yes"):
         # A migrated DB also holds the original tables. Re-importing after
         # deletion would restore the personal data from the offline snapshot.
-        tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+        tables = _table_names(db)
         if "users" in tables:
             if "deliveries" in tables:
                 if "outbox" in tables:

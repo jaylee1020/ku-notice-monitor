@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .deadline import act_by, days_left
@@ -217,7 +218,7 @@ def connect(path: str) -> sqlite3.Connection:
     return db
 
 
-def _load_json(raw: object, default: object) -> object:
+def _load_json(raw: object, default: object) -> Any:
     if not isinstance(raw, str) or not raw.strip():
         return default
     try:
@@ -261,8 +262,7 @@ def _board_maps() -> tuple[dict[str, str], dict[int, dict]]:
 
 
 def convert(row: sqlite3.Row, colleges: dict[str, str] | None = None) -> dict:
-    old_raw = _load_json(row["profile"], {})
-    old = old_raw if isinstance(old_raw, dict) else {}
+    old = _load_json(row["profile"], {})
     facts = old.get("facts", []) if isinstance(old.get("facts"), list) else []
     prefs = old.get("preferences", []) if isinstance(old.get("preferences"), list) else []
 
@@ -288,7 +288,7 @@ def convert(row: sqlite3.Row, colleges: dict[str, str] | None = None) -> dict:
     college = next((college_map[m] for m in majors if m in college_map), "")
 
     raw_keywords = _load_json(row["keywords"], [])
-    keywords = [str(k).strip() for k in raw_keywords if str(k).strip()] if isinstance(raw_keywords, list) else []
+    keywords = [str(k).strip() for k in raw_keywords if str(k).strip()]
     priorities = [
         str(p.get("statement", "")).strip()
         for p in prefs
@@ -303,11 +303,7 @@ def convert(row: sqlite3.Row, colleges: dict[str, str] | None = None) -> dict:
         )
     )
     raw_boards = _load_json(row["boards"], [])
-    boards = (
-        [int(b) for b in raw_boards if isinstance(b, int) or (isinstance(b, str) and b.isdigit())]
-        if isinstance(raw_boards, list)
-        else []
-    )
+    boards = [int(b) for b in raw_boards if isinstance(b, int) or (isinstance(b, str) and b.isdigit())]
 
     result: dict[str, object] = dict(
         major=major,
@@ -493,8 +489,7 @@ def _import_legacy(src: sqlite3.Connection, dst: sqlite3.Connection) -> tuple[in
                             seen_board_ids.add(bid)
 
             feed_row = src.execute("select value from checkpoint where key='feed_state'").fetchone()
-            feed_state = _load_json(feed_row[0] if feed_row else "", {})
-            feed_map = feed_state if isinstance(feed_state, dict) else {}
+            feed_map = _load_json(feed_row[0] if feed_row else "", {})
             for board_id in seen_board_ids:
                 board = boards_by_id.get(board_id)
                 if not board:

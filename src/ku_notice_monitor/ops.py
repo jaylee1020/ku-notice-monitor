@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-KST = ZoneInfo("Asia/Seoul")
+from .store import KST, _table_names
+
 PT = ZoneInfo("America/Los_Angeles")
 REQUIRED_V2_TABLES = frozenset({"people", "posts", "mail", "receipts", "cursor_state"})
 MIN_V2_SCHEMA_VERSION = 200
@@ -84,9 +85,7 @@ def _redact_value(value: Any) -> Any:
         return redact_secrets(value)
     if isinstance(value, dict):
         return {str(k): _redact_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(v) for v in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_redact_value(v) for v in value]
     return value
 
@@ -195,10 +194,6 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _table_names(db: sqlite3.Connection) -> set[str]:
-    return {str(row[0]) for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-
-
 def _backup_sort_key(path: Path, stem: str) -> tuple[int, str, int]:
     """Sort backup files chronologically, handling same-second collision suffixes."""
     mtime_ns = path.stat().st_mtime_ns
@@ -295,8 +290,7 @@ def _validate_v2_backup(backup_path: Path) -> None:
             version = int(ver_row[0]) if ver_row else 0
             if version < MIN_V2_SCHEMA_VERSION:
                 raise ValueError(f"지원하지 않는 스키마 버전: {version}")
-            tables = _table_names(conn)
-            missing = REQUIRED_V2_TABLES - tables
+            missing = REQUIRED_V2_TABLES - _table_names(conn)
             if missing:
                 raise ValueError(f"필수 v2 테이블 누락: {', '.join(sorted(missing))}")
     except sqlite3.Error as exc:
@@ -579,11 +573,10 @@ def health_check(
                 version = int(ver_row[0]) if ver_row else 0
                 if version < MIN_V2_SCHEMA_VERSION:
                     issues.append(f"지원하지 않는 스키마 버전: {version}")
-                tables = _table_names(conn)
-                missing = REQUIRED_V2_TABLES - tables
+                missing = REQUIRED_V2_TABLES - _table_names(conn)
                 if missing:
                     issues.append(f"필수 v2 테이블 누락: {', '.join(sorted(missing))}")
-                if not missing:
+                else:
                     stats = collect_stats(conn)
         except sqlite3.Error as exc:
             issues.append(f"DB 검사 실패: {exc}")

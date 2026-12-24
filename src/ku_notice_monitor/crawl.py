@@ -11,7 +11,6 @@ from functools import cache as cached
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
-from zoneinfo import ZoneInfo
 
 import aiohttp
 import yaml
@@ -21,6 +20,7 @@ from .brief import brief
 from .catchup import CatchupSession, catchup_enabled
 from .revise import EDITED, STORED_LEN, change_since, what_changed, with_note
 from .select import Facts, Notice, analyze, has_subscribers, judge_notice, local_facts, publish
+from .store import KST
 
 logger = logging.getLogger("ku_notice_monitor")
 AGENT = "KUNoticeBot/2.0 (+https://github.com/jaylee1020/ku-notice-monitor)"
@@ -40,7 +40,6 @@ _BODY_RETRIES = 2
 _BOARD_WAITS = 4
 # A longer Crawl-delay would hold up every other board.
 _LONGEST_PAUSE_SEC = 60
-KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _CHARSET_RE = re.compile(
@@ -571,8 +570,7 @@ async def collect(
             continue
         guard = catchup or (late_guard if n.key in late else None)
         if guard is not None and not guard.is_recent(n):
-            fallback_facts = local_facts(n)
-            publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
+            publish(db, n, local_facts(n), bundle=True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)
         facts = await _facts(db, reader, n)

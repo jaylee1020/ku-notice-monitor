@@ -90,7 +90,7 @@ def check_env(env: Mapping[str, str], db_override: Path | None = None) -> tuple[
         checks.append(_result("환경변수 DATABASE_PATH", STATUS_PASS if raw_db else STATUS_WARN, detail))
     elif raw_db:
         db_path = Path(raw_db)
-        checks.append(_result("환경변수 DATABASE_PATH", STATUS_PASS, f"{db_path}"))
+        checks.append(_result("환경변수 DATABASE_PATH", STATUS_PASS, str(db_path)))
     else:
         db_path = Path("ku-v2.sqlite3")
         checks.append(
@@ -262,10 +262,9 @@ async def check_feeds_sample(
 ) -> dict[str, Any]:
     total_catalog = len(boards)
     if skip_network:
-        status = STATUS_WARN
         return _result(
             "게시판 피드 응답 샘플",
-            status,
+            STATUS_WARN,
             f"네트워크 점검 생략 (--skip-network) · 활성 카탈로그 {total_catalog}개",
             catalog_count=total_catalog,
             sampled=0,
@@ -304,8 +303,8 @@ async def check_feeds_sample(
             failed=fail_count,
             sample_results=ok_items,
         )
+    err_preview = ", ".join(f"{f['name']}({f['error']})" for f in failed_items[:3])
     if ok_count == 0:
-        err_preview = ", ".join(f"{f['name']}({f['error']})" for f in failed_items[:3])
         return _result(
             "게시판 피드 응답 샘플",
             STATUS_FAIL,
@@ -315,7 +314,6 @@ async def check_feeds_sample(
             failed=fail_count,
             failures=failed_items,
         )
-    err_preview = ", ".join(f"{f['name']}({f['error']})" for f in failed_items[:3])
     detail = f"{catalog_note} 중 샘플 {ok_count}/{sampled}개 정상"
     if fail_count:
         detail += f", 실패 {fail_count}개: {err_preview}"
@@ -349,7 +347,6 @@ async def check_telegram_get_me(
             data = await resp.json()
             if not isinstance(data, dict) or not data.get("ok"):
                 code = data.get("error_code", resp.status) if isinstance(data, dict) else resp.status
-
                 return _result(
                     "텔레그램 getMe", STATUS_FAIL, f"API 오류 (code={code if isinstance(code, int) else resp.status})"
                 )
@@ -381,8 +378,7 @@ async def check_telegram_get_me(
                 username=username,
             )
     except (aiohttp.ClientError, TimeoutError, ValueError, OSError) as exc:
-        msg = f"연결 실패: {type(exc).__name__}"
-        return _result("텔레그램 getMe", STATUS_FAIL, msg)
+        return _result("텔레그램 getMe", STATUS_FAIL, f"연결 실패: {type(exc).__name__}")
 
 
 async def run_preflight(

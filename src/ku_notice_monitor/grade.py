@@ -136,7 +136,7 @@ def answer(db: sqlite3.Connection, uid: int, p: dict, data: str) -> dict:
             profile_button,
         )
     return reply(
-        f"고마워요. {choice}학년으로 맞춰 보내드릴게요. 휴학이나 복학을 했다면 학적도 바꿔 주세요.",
+        f"{choice}학년으로 맞춰 공지를 보내드릴게요. 휴학이나 복학을 했다면 학적도 바꿔 주세요.",
         ("학적 바꾸기", "field:status"),
         ("맞춤 공지 보기", "personal"),
         profile_button,
