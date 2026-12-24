@@ -335,7 +335,7 @@ def parse_query(raw: str, catalog_boards: list[dict], today: date, sid: str) -> 
         if sep and kl in ("게시판", "board", "b"):
             resolved = _resolve_board(v, catalog_boards)
             if resolved is None:
-                return None, f"게시판 {quoted(v, '을', '를')} 찾지 못했어요. 예: 게시판:학사공지, 게시판:장학"
+                return None, f"‘{v}’ 게시판을 찾지 못했어요. 예: 게시판:학사공지, 게시판:장학"
             boards, board_label = resolved
             continue
         if sep and kl in ("기간", "period", "days", "d"):

@@ -287,7 +287,7 @@ def _handle_exclude_cb(db: sqlite3.Connection, user: sqlite3.Row, data: str) -> 
             if 0 <= idx < len(excludes):
                 removed = excludes.pop(idx)
                 _save_excludes(db, uid, profile, excludes)
-                return _exclude_menu(excludes, has_profile, notice=f"‘{removed}’ 단어를 지웠어요.")
+                return _exclude_menu(excludes, has_profile, notice=f"‘{removed}’ 단어를 삭제했어요.")
         return _exclude_menu(excludes, has_profile, notice="이미 삭제되었거나 만료된 버튼이에요.")
     return _exclude_menu(excludes, has_profile, notice="알 수 없는 버튼이에요.")
 

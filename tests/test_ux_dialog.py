@@ -340,7 +340,7 @@ def test_exclude_add_dedup_reject_limit_remove_clear_and_callbacks(db):
 
     deleted = send(db, "exclude:del:0", button=True, mid=44)
     assert deleted["message_id"] == 44
-    assert "‘키0’ 단어를 지웠어요" in deleted["text"]
+    assert "‘키0’ 단어를 삭제했어요" in deleted["text"]
     stale = send(db, "exclude:del:99", button=True, mid=44)
     assert "만료된" in stale["text"]
 
