@@ -213,21 +213,21 @@ _PERSON = (
 # 조기졸업을 하려는 학생. 프로필로는 알 수 없고, "졸업예정자"나 "졸업자"로 읽으면 엉뚱한 사람을 막는다.
 _EARLY = r"조기\s*졸업\s*(?:대상|예정|신청|희망)?\s*(?:자|생)"
 _EARLY_EXCLUDED_RE = re.compile(
-    rf"(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*)*{_EARLY}(?:\s*(?:[,·ㆍ/]|및|또는)\s*(?:{_EARLY}|{_PERSON}))*\s*{_NEGATED}"
+    rf"(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*){{0,9}}{_EARLY}(?:\s*(?:[,·ㆍ/]|및|또는)\s*(?:{_EARLY}|{_PERSON})){{0,9}}\s*{_NEGATED}"
 )
 # 프로필로 알 수 없는 사람. "1학년 및 전과 희망자"처럼 함께 부르면 학년만으로 막지 못한다.
 _UNKNOWN_PERSON = r"(?:전과|재입학|다전공|복수\s*전공|부전공|교환)\s*(?:희망\s*자|희망\s*학생|학생|생)"
 _WITH_UNKNOWN_RE = re.compile(
     rf"{_PERSON}\s*(?:및|또는)\s*{_UNKNOWN_PERSON}(?!\s*{_NEGATED})|{_UNKNOWN_PERSON}\s*(?:및|또는)\s*{_PERSON}(?!\s*{_NEGATED})"
 )
-_PERSON_LIST_RE = re.compile(rf"({_PERSON}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})+)\s*{_NEGATED}")
+_PERSON_LIST_RE = re.compile(rf"({_PERSON}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON}){{1,12}})\s*{_NEGATED}")
 _SEMESTER = (
     r"[1-6]\s*학년\s*[12]\s*학기(?:\s*(?:[~∼～〜,·ㆍ/-]|및|또는|부터)\s*(?:[1-6]\s*학년\s*)?[12]\s*학기)*"
     r"(?:\s*(?:이상|이후|까지))?\s*(?P<who>(?:재학생|휴학생|학생|이수자|등록자)?)"
 )
 _SEMESTER_LIMIT_RE = re.compile(
-    rf"(?P<before>(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*)*){_SEMESTER}"
-    rf"(?P<after>(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})*)\s*(?P<no>{_NEGATED})"
+    rf"(?P<before>(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*){{0,12}}){_SEMESTER}"
+    rf"(?P<after>(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON}){{0,12}})\s*(?P<no>{_NEGATED})"
 )
 # 프로필로 판단할 수 없는 말. 목록 사이에 끼면 뒤의 "휴학생 불가"를 읽지 못한다.
 _NOISE_RE = re.compile(
@@ -778,7 +778,7 @@ def _parse_statuses(target: str, *, required: bool = False) -> tuple[set[str], s
             excluded.add(_norm_status(tok))
         return " "
 
-    rem = re.sub(rf"({token_pat}(?:\s*[,·ㆍ/및]\s*{token_pat})*)\s*{_NEGATED}", take_excl, target)
+    rem = re.sub(rf"({token_pat}(?:\s*[,·ㆍ/및]\s*{token_pat}){{0,12}})\s*{_NEGATED}", take_excl, target)
     allowed: set[str] = set()
     for tok in re.findall(token_pat, rem):
         norm = _norm_status(tok)
@@ -874,11 +874,13 @@ def _plain_people(text: str, school_year: int, *, title: bool = False) -> str:
     def entered(m: re.Match[str]) -> str:
         return " " if m["since"] or (m["year"] and int(m["year"]) < school_year) else m[0]
 
-    return re.sub(
+    text = re.sub(
         r"(?:(?P<year>20\d\d)\s*학년도\s*(?:[^\s;.,]{1,8}\s+){0,2}?)?(?:신입|신편입|편입|입학)생(?P<since>\s*부터)?",
         entered,
         text,
     )
+    # 지운 자리에 빈칸이 길게 이어지면 뒤의 규칙들이 느려진다.
+    return re.sub(r"[ \t\xa0]{2,}", " ", text)
 
 
 def _split_people(m: re.Match[str]) -> str:

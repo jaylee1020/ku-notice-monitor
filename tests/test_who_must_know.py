@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -273,3 +274,12 @@ def test_the_ai_cannot_hold_back_a_must_know_notice(monkeypatch):
         verdicts = asyncio.run(judge_notice(db, http, n, Facts("")))
         assert verdicts == {} and not http.post.called
         assert publish(db, n, Facts(""), verdicts=verdicts) == 2
+
+
+@pytest.mark.parametrize("word", ["재학생, ", "조기졸업자, ", "신입생부터 ", "4학년 2학기 재학생, "])
+def test_a_long_list_of_people_does_not_hold_up_the_bot(word):
+    """글 하나를 읽는 동안 봇 전체가 멈춘다."""
+    n = post("안내", (word * 10_000)[:20_000])
+    started = time.perf_counter()
+    match(person("철학과", "2학년", "재학", "봉사"), n, Facts(""))
+    assert time.perf_counter() - started < 1
