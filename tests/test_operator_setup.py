@@ -235,7 +235,7 @@ def test_health_notices_that_notices_have_lost_their_text(tmp_path):
     assert issues({"철학과": 2, "경영학과": 1}) == []
     assert "‘경영학과’ 게시판에서" in issues({"철학과": 2, "경영학과": 3})[0]
     assert "여러 게시판에서" in issues({f"학과{i}": 3 for i in range(5)})[0]
-    assert "‘경영학과’ 게시판에서" in issues({"경영학과": 5}, in_a_row=5)[0]
+    assert "‘경영학과’ 게시판에서" in issues({"경영학과": 5, "철학과": 1}, in_a_row=5)[0]
     # 한 게시판에 한 건씩이어도 이어서 다섯 건이면 학교 전체의 문제다.
     assert issues({f"학과{i}": 1 for i in range(6)}, in_a_row=4) == []
     assert "여러 게시판에서" in issues({f"학과{i}": 1 for i in range(6)}, in_a_row=6)[0]

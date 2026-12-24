@@ -465,6 +465,13 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (INFO, INFO.replace("재학생", "휴학생"), "휴학생"),
         (INFO.replace("재학생", "재학생, 휴학생"), INFO, "“대상: 재학생”"),
         (INFO.replace("재학생", "재학생은"), INFO.replace("재학생", "재학생이"), ""),
+        # 인사말, 조사, 마침표만 바뀐 것은 알리지 않는다.
+        (INFO, INFO + "많은 관심과 참여 바랍니다. 이상입니다.", ""),
+        (INFO + "https://www.konkuk.ac.kr/artclView.do", INFO + "https://www.konkuk.ac.kr/artclView.do.", ""),
+        (INFO + "학생은 하루 전에 오세요", INFO + "학생이 하루 전에 오세요", ""),
+        (INFO + "신청은 상시로 받아요", INFO + "신청이 상시로 받아요", ""),
+        (INFO, INFO.replace("행사 설명", "행사의 설명", 1), ""),
+        (INFO + "문의: 홍길동", INFO + "문의: 김길동", ""),
         # 바뀌지 않은 숫자나 대상 옆에서 조사와 기호만 바뀐 것도 알리지 않는다.
         (INFO.replace("201호", "201호에서"), INFO, ""),
         (INFO, INFO.replace("201호", "201호에서"), ""),
@@ -478,6 +485,9 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (LISTED, LISTED.replace("휴학생 신청 가능", "휴학생 신청 불가능"), "불가능"),
         (LISTED, LISTED.replace("10월 1일", "10월 11일"), "10월 11일"),
         (INFO, INFO.replace("학생회관", "상허관"), "상허관"),
+        (INFO, INFO.replace("학생회관", "신학생회관"), "신학생회관"),
+        ("제출 서류: 신청서\n" + INFO, "제출 서류: 신청서, 신분증 사본\n" + INFO, "신분증 사본"),
+        (INFO.replace("학생회관", "법학도서관"), INFO.replace("학생회관", "도서관"), "도서관"),
         (INFO, INFO.replace("학생회관 201호", "상허연구관 강의실"), "상허연구관 강의실"),
         (INFO.replace("14시", "오전 10시"), INFO.replace("14시", "오후 10시"), "오후 10시"),
         (INFO + "참가비는 무료", INFO + "참가비는 유료", "유료"),
@@ -527,10 +537,10 @@ def test_change_note_says_what_the_number_is_about():
 
 
 def test_change_note_never_ends_in_an_empty_quote():
-    link = "자세한 내용은 https://www.konkuk.ac.kr/bbs/konkuk/1111/artclView.do?layout=" + "category" * 8 + "&page=1 참고"
+    link = "자세한 내용은 https://www.konkuk.ac.kr/konkuk/1111/artclView.do?layout=" + "category" * 8 + "&page=1 참고"
     edited = link.replace("1111", "2222").replace("page=1", "page=7")
     change = what_changed("안내", link, "안내", edited, "2026-12-15")
-    assert change and "“”" not in change
+    assert "2222" in change and "page=7" in change and "“”" not in change
 
 
 def test_digest_keeps_the_summary_after_a_long_change_note():

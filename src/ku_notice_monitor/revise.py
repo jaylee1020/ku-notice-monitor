@@ -12,7 +12,7 @@ STORED_LEN = 2000  # 이만큼만 저장한다.
 _NOTE = "✏️ "
 EDITED = "[수정] "
 _UNREAD = "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
-_TRIVIAL_LEN = 15
+_TRIVIAL_LEN = 8  # 인사말과 기호를 빼고 이보다 많이 바뀌면 알린다.
 _NEAR = 12  # 바뀐 두 곳이 이만큼 가까우면 한 덩어리로 보여 준다.
 _QUOTE_LEN = 80
 _CONTEXT = 8  # 숫자나 낱말 가운데만 바뀌어도 그 말 전체를 견주도록 앞뒤 같은 글자를 이만큼 넣는다.
@@ -20,10 +20,18 @@ _WEIGHTY_RE = re.compile(
     r"\d+|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
     r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|"
     r"온라인|오프라인|비대면|대면|방문|우편|이메일|"
-    r"오전|오후|[월화수목금토일]요일|이상|이하|이내|미만|초과|교직원|무료|유료"
+    # 빈칸을 뺀 글에서 "학생이 하루"를 "이하"로 읽지 않게 단위 뒤에서만 본다.
+    r"오전|오후|[월화수목금토일]요일|(?<=[\d명점회년급원%개])(?:이상|이하|이내|미만|초과)|교직원|무료|유료"
 )
-_PLACE_RE = re.compile(r"(?:장소|위치|제출처|접수처|집결지?)\W?.{0,20}$")
-_ENDINGS_RE = re.compile(r"\W*(?:에서|으로|에|로|은|는|이|가|을|를|임|입니다|이며|예정)*\W*")
+# 이 항목에 적힌 말은 짧아도 바뀌면 알린다.
+_FIELD_RE = re.compile(
+    r"(?:장소|위치|제출처|접수처|집결지?|서류|준비물|방법|자격|대상)(?:\s*[:：)\]】]|[는가은이]\s)[^:：\n]{0,25}$"
+)
+_SMALL_RE = re.compile(
+    r"감사합니다|고맙습니다|이상입니다|안녕하(?:세요|십니까)|"
+    r"(?:많은)?(?:관심|참여|신청|이용)?(?:[과와](?:관심|참여))?[을를]?(?:부탁드립니다|바랍니다)|[\W_]+"
+)
+_ENDINGS_RE = re.compile(r"(?:에서|으로|에|로|은|는|이|가|을|를|임|입니다|이며|예정)*")
 
 
 def _squeeze(text: str) -> tuple[str, list[int]]:
@@ -45,10 +53,14 @@ def _weight(text: str) -> Counter[str]:
 
 def _words(text: str, places: list[int], first: int, last: int) -> tuple[int, int]:
     """빈칸을 뺀 자리 first~last를 원래 글의 자리로 옮기고 그 낱말의 처음과 끝까지 넓힌다."""
-    start, end = places[first], places[last - 1] + 1
-    start = max(text.rfind(" ", 0, start), text.rfind("\n", 0, start)) + 1
-    tail = re.search(r"\s", text[end:])
-    return start, end + tail.start() if tail else len(text)
+    low, high = places[first], places[last - 1] + 1
+    start = max(text.rfind(" ", 0, low), text.rfind("\n", 0, low)) + 1
+    tail = re.search(r"\s", text[high:])
+    end = high + tail.start() if tail else len(text)
+    if end - start > _QUOTE_LEN:
+        # 긴 링크 가운데가 바뀌었으면 바뀐 자리의 둘레만 보여 준다.
+        return max(start, low - 20), min(end, high + 20)
+    return start, end
 
 
 def _slide(text: str, places: list[int], first: int, last: int, left: int, right: int) -> tuple[int, int, bool]:
@@ -98,8 +110,9 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     after = after[: len(before) + (200 if old_cut else 2000)]
     ops = SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
     same = [a2 - a1 if op == "equal" else 0 for op, a1, a2, _, _ in ops] + [0]
-    spans: list[tuple[bool, int, int]] = []  # (뜻이 큰지, 새 글에서 보여 줄 자리)
-    dropped: list[tuple[bool, str]] = []
+    # 첫 값은 보여 줄 차례: 숫자나 중요한 말 0, 장소 같은 항목에 적힌 말 1, 나머지 2.
+    spans: list[tuple[int, int, int]] = []
+    dropped: list[tuple[int, str]] = []
     amount = 0
     for i, (op, a1, a2, b1, b2) in enumerate(ops):
         at_end = a2 == len(before) and b2 == len(after)
@@ -107,34 +120,35 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
             continue
         # 앞뒤로 같은 글자를 똑같이 넣고 견준다. "201호에서"가 "201호"가 된 것은 번호가 바뀐 게 아니다.
         left, right = min(same[i - 1], _CONTEXT), min(same[i + 1], _CONTEXT)
-        heavy = _weight(before[a1 - left : a2 + right]) != _weight(after[b1 - left : b2 + right])
-        if op == "replace" and _PLACE_RE.search(before[max(0, a1 - 30) : a1]):
-            # "공학관"이 "상허관"이 되면 두 글자 차이라도 다른 곳으로 간다.
-            heavy |= not all(_ENDINGS_RE.fullmatch(part) for part in (before[a1:a2], after[b1:b2]))
-        amount += a2 - a1
+        heavier = _weight(before[a1 - left : a2 + right]) != _weight(after[b1 - left : b2 + right])
+        rank = 0 if heavier else 2
+        parts = [_SMALL_RE.sub("", part) for part in (before[a1:a2], after[b1:b2])]
+        amount += sum(map(len, parts))
+        if _FIELD_RE.search(new[: new_places[b1]] if op == "insert" else old[: old_places[a1]]):
+            # "공학관"이 "신공학관"이 되면 한 글자 차이라도 다른 곳으로 간다.
+            rank = min(rank, 2 if all(_ENDINGS_RE.fullmatch(part) for part in parts) else 1)
         if op == "delete":
             a1, a2, whole = _slide(old, old_places, a1, a2, same[i - 1], same[i + 1])
             if whole:
-                dropped.append((heavy, old[old_places[a1] : old_places[a2 - 1] + 1]))
+                dropped.append((rank, old[old_places[a1] : old_places[a2 - 1] + 1]))
                 continue
             # 낱말 가운데가 빠졌으면 고쳐진 자리를 보여 준다.
             b1, b2 = max(0, b1 - 1), max(b2, 1)
         elif op == "insert":
             b1, b2, _ = _slide(new, new_places, b1, b2, same[i - 1], same[i + 1])
         start, end = _words(new, new_places, b1, b2)
-        amount += end - start
         near = bool(spans) and start - spans[-1][2] <= _NEAR and "\n" not in new[spans[-1][2] : start]
         if near and end - spans[-1][1] <= _QUOTE_LEN:
             # "3번 창구"가 "5번 창구로 변경"이 되면 "5번"과 "창구로 변경"을 떼지 않는다.
             # 더 길게 이으면 뒤에 나오는 날짜가 줄임표에 가려진다.
-            spans[-1] = (heavy or spans[-1][0], min(start, spans[-1][1]), max(end, spans[-1][2]))
+            spans[-1] = (min(rank, spans[-1][0]), min(start, spans[-1][1]), max(end, spans[-1][2]))
         else:
-            spans.append((heavy, start, end))
-    if amount <= _TRIVIAL_LEN and not any(heavy for heavy, *_ in [*spans, *dropped]):
+            spans.append((rank, start, end))
+    if amount <= _TRIVIAL_LEN and all(rank == 2 for rank, *_ in [*spans, *dropped]):
         return ""
     # 긴 말 하나만 보이면 다른 곳에서 바뀐 날짜나 번호를 놓친다. 뜻이 큰 말을 먼저 두 곳까지 적는다.
-    found = [(not heavy, start - end, start, end, "") for heavy, start, end in spans]
-    found += [(not heavy, -len(text), len(new), len(new), text) for heavy, text in dropped]
+    found = [(rank, start - end, start, end, "") for rank, start, end in spans]
+    found += [(rank, -len(text), len(new), len(new), text) for rank, text in dropped]
     best = sorted(found)[:2]
     ranges: list[tuple[int, int]] = []
     for start, end in sorted(_in_context(new, start, end) for _, _, start, end, text in best if not text):

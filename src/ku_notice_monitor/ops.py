@@ -525,9 +525,8 @@ def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
     in_a_row = heartbeat.get("unread_in_a_row")
     everywhere = isinstance(in_a_row, int) and in_a_row >= UNREAD_IN_A_ROW
     if (blind or everywhere) and not issues:
-        where = ", ".join(f"‘{name}’" for name in blind) + " 게시판"
-        if len(blind) > 3 or (everywhere and isinstance(unread, dict) and len(unread) != 1):
-            where = "여러 게시판"
+        named = 1 <= len(blind) <= 3
+        where = ", ".join(f"‘{name}’" for name in blind) + " 게시판" if named else "여러 게시판"
         issues.append(
             f"{where}에서 공지 본문을 이어서 읽지 못해 마감과 대상 없이 보내고 있습니다. "
             "학교가 공지 페이지를 바꿨거나 막았는지 브라우저와 견줘 보세요"

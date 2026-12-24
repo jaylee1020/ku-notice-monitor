@@ -137,8 +137,8 @@ def _other_major(text: str, major: str) -> str | None:
     names = _normalize_major(major)[0].split(", ")
     if denied and len(names) > 1:
         # "아니, 복전은 경제"는 앞에서 적은 복수전공을 고치는 말이다. 어느 쪽이 복수전공이었는지 짐작하지 않는다.
-        first = _pieces(major)[0]
-        labelled = "주전공" in major or re.search(r"(?:복수|부|다|이중|2)전공|복전", first)
+        first, *rest = _pieces(major)
+        labelled = any("주전공" in piece for piece in rest) or re.search(r"(?:복수|부|다|이중|2)전공|복전", first)
         if len(names) > 2 or labelled or len(_majors_in(first)) > 1:
             return ""
         major = names[0]

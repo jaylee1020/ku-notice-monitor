@@ -283,7 +283,9 @@ def test_unclear_correction_asks_for_every_major_again(chat, first):
     assert "학과: 컴퓨터공학부, 경제학과\n" in chat.send("컴공, 복수전공 경제") + "\n"
 
 
-@pytest.mark.parametrize("first", ["컴공, 복수전공 경영", "컴공(복전 경영)", "컴공, 경영"])
+@pytest.mark.parametrize(
+    "first", ["컴공, 복수전공 경영", "컴공(복전 경영)", "컴공, 경영", "주전공은 컴공, 복수전공은 경영"]
+)
 def test_clear_correction_replaces_only_the_second_major(chat, first):
     chat.send(first)
     assert "학과: 컴퓨터공학부, 경제학과\n" in chat.send("아니, 복전은 경제") + "\n"
