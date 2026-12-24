@@ -31,12 +31,22 @@ WHO = {
         "재학생(휴학/졸업/수료생 제외)",
         "재학생, 휴·졸업생 불가",
         "재학생(휴·졸업생 제외)",
+        "재학생(4학년 우대)",
+        "재학생, 3학년 이상 우대",
     ],
     "1234예졸": ["재·졸업생", "재학/졸업생"],
-    "4예졸": ["졸업(예정)자", "졸업생(예정자 포함)", "4학년 및 졸업생", "졸업생 및 4학년", "4학년/졸업생"],
+    "4예졸": ["4학년 및 졸업 후 2년 이내 미취업자", "졸업(예정)자", "졸업생(예정자 포함)", "졸업생 및 4학년"],
     "4예": ["졸업 예정자", "예비 졸업생", "2027년 2월 졸업(예정)자", "4학년(졸업 예정자)"],
-    "34예": ["3∙4학년 재학생", "3・4학년 재학생", "3학년 이상 재학생"],
+    "34예졸": ["3~4학년, 일반인", "3학년, 4학년, 졸업생"],
+    "34예": [
+        "본교 재학생(3~4학년, 졸업예정자)",
+        "3~4학년, 석·박사 재학생",
+        "3∙4학년 재학생",
+        "3・4학년 재학생",
+        "3학년 이상 재학생",
+    ],
     "휴234예": ["2~4학년 재·휴학생", "2학년 이상 재(휴)학생"],
+    "휴3": ["재학생 중 3학년 또는 휴학생"],
     "휴34예": ["3~4학년 및 휴학생"],
 }
 
@@ -63,7 +73,7 @@ def test_a_notice_for_the_staff_goes_to_no_student(said):
     assert readers(f"대상: {said}") == ""
 
 
-@pytest.mark.parametrize("said", ["교직원 및 재학생", "학부생·대학원생·교직원", "학생 및 교직원 누구나"])
+@pytest.mark.parametrize("said", ["교직원 및 재학생", "교직원\n- 재학생", "학부생·대학원생·교직원", "학생 및 교직원 누구나"])
 def test_a_notice_for_staff_and_students_goes_to_students(said):
     assert readers(f"대상: {said}").startswith("1")
 
@@ -99,11 +109,23 @@ def departments(line: str) -> str:
         ("문과대·공과대 재학생", "컴전영"),
         ("컴퓨터공학부/전기전자공학부 학생", "컴전"),
         ("영어영문학과 재학생(타 학과 신청 불가)", "영"),
+        ("컴퓨터공학부 재학생 중 성적 우수자 우선 선발", "컴"),
+        ("공과대학 재학생 중 봉사 경험자 우대", "컴전"),
+        ("공과대학 컴퓨터공학부 제외 재학생", "전영경수"),
     ],
 )
 @pytest.mark.parametrize("line", ["모집대상: {}", "지원자격\n- {}"])
 def test_departments_that_may_apply(said, expected, line):
     assert departments(line.format(said)) == expected
+
+
+def test_a_college_that_is_being_renamed_can_be_left_out():
+    body = "대상: 재학생(융합과학기술원 제외)"
+    notice = Notice("238:1", "겨울 봉사단 모집 안내", "학생생활", "2026-10-20", "https://www.konkuk.ac.kr/1", body)
+    person = {"year": "3학년", "status": "재학", "interests": ["봉사"], "bio": "", "year_of": 2026}
+    for name, expected in (("시스템생명공학과", False), ("철학과", True)):
+        student = person | {"major": name, "college": majors.find(name).college}
+        assert bool(match(student, notice, Facts(""))) == expected
 
 
 def test_a_sentence_names_the_departments_or_the_host():

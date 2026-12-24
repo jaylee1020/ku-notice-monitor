@@ -118,10 +118,11 @@ _MINOR_LABEL_RE = re.compile(
     r"강의\s*평가|설문|신고|정정|철회|포기|취소|변경|(?:수강|신청|과목|전공)\s*변경|모집\s*(?:가[.)]|\(?1\)|①)"
 )
 _UNDO_RE = re.compile(r"(?:환불|반환|취소|철회|포기|이의)\s?\Z")
-# "강의평가 시행 안내 / 기간: 4. 5. ~ 4. 11."처럼 이름 없이 적은 기간. 모집 글의 "기간"은 활동 기간일 때가 많다.
+# "강의평가 시행 안내 / 기간: 4. 5. ~ 4. 11."처럼 이름 없이 적은 기간.
+# "근로장학생 신청 안내"의 "기간"은 일하는 기간이다.
 _BARE_TITLE_RE = re.compile(
-    r"^(?!.*(?:모집|선발|참가|참여|채용|캠프|특강|교육|실습|시험|운영|이용|대여|점검|공사|행사|주간))"
-    r".*(?:신청|접수|제출|납부|등록|평가|설문|조사|투표|신고|응모|공모)"
+    r"^(?!.*(?:모집|선발|채용|캠프|특강|교육(?!\s?만족)|실습|시험|운영|이용|행사))"
+    r".*(?:강의\s?평가|설문|조사|투표|응모|공모|수강\s?(?:신청|정정|변경|포기|철회))"
 )
 _BARE_LABEL_RE = re.compile(r"(?<![가-힣] )(?<![가-힣])(?:기간|참여\s?기간|응답\s?기간)\s*[:：]\s*")
 _STRONG_LABEL_RE = re.compile(r"기간|기한|마감|종료")
@@ -407,10 +408,12 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
         if len(between) > (40 if grades else 24 if strong else 14) or _OTHER_RE.search(between):
             continue
         # "취소기간", "설문기간", "환불 신청기간"은 신청 날짜가 따로 없을 때만 마감으로 본다.
+        bare = label.re is _BARE_LABEL_RE
         minor = (
-            label.re is _BARE_LABEL_RE
+            bare
             or _MINOR_LABEL_RE.match(label[0])
             or _UNDO_RE.search(body, max(0, label.start() - 6), label.start())
+            or re.match(r"(?:취소|철회)\s*[:：]", between)
         )
         if grades and (group := _by_grade(body, dates, after)):
             ranked.append((2 if minor else 0, label.start(), after, group))
@@ -422,17 +425,23 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
         if opens and not re.search(r"기한|마감|종료", label[0]):
             continue
         if strong or ((after.spanned or after.until) and not event(after)):
-            ranked.append((2 if minor else 0 if strong else 1, label.start(), after, []))
+            ranked.append((3 if bare else 2 if minor else 0 if strong else 1, label.start(), after, []))
     best, group = min(ranked, key=lambda r: r[:2])[2:] if ranked else (None, [])
     if group:
         return BY_GRADE, group
     if best and re.search(r"휴학.*복학|복학.*휴학", title):
         # "휴학 신청: ~ 9. 28. / 복학 신청: ~ 9. 3." 늦은 날만 보여 주면 복학할 학생이 놓친다.
-        kinds = [r[2] for r in ranked if re.search(r"[휴복]\s?학\s?\Z", body[max(0, r[1] - 4) : r[1]])]
-        best = min([best, *kinds], key=lambda found: found.day)
+        # 군휴학이나 신청 취소의 날짜는 누구에게나 맞는 마감이 아니다.
+        plain = re.compile(r"(?:^|[^가-힣]|일반\s?)[휴복]\s?학\s?\Z")
+        kinds = [r[2] for r in ranked if r[0] < 2 and plain.search(body[max(0, r[1] - 8) : r[1]])]
+        best = min(kinds or [best], key=lambda found: found.day)
 
     # 3. 그 밖의 "12월 31일까지"
-    last = best or next((d for d in dates if d.until and not event(d)), None)
+    until = next((d for d in dates if d.until and not event(d)), None)
+    if best and until and min(ranked, key=lambda r: r[:2])[0] == 3:
+        # 이름 없는 "기간:"보다 "12. 28.까지 회신"이 이르면 그쪽이다.
+        best = min(best, until, key=lambda found: found.day)
+    last = best or until
     if last and not best and _LATER_RE.search(_line(body, last)) and any(_openings(body, base)):
         # 신청은 여는 때만 적혀 있고, 이 날짜는 뽑힌 뒤에 할 일이다.
         last = None
