@@ -125,6 +125,11 @@ _BARE_TITLE_RE = re.compile(
     r".*(?:강의\s?평가|설문|조사|투표|응모|공모|수강\s?(?:신청|정정|변경|포기|철회))"
 )
 _BARE_LABEL_RE = re.compile(r"(?<![가-힣] )(?<![가-힣])(?:기간|참여\s?기간|응답\s?기간)\s*[:：]\s*")
+# 공모전 글의 "전시 안내 / 기간: …"은 응모 기간이 아니다.
+_OTHER_HEADING_RE = re.compile(
+    r"^(?!.*(?:설문|조사|평가|응모|공모|투표|수강|신청|접수)).*"
+    r"(?:전시|상영|공연|시상|경품|상품|수령|지급|배부|발급|심사|발표|활동|근무|캠프|행사|견학|체험|워크숍|교육|실습|강의)"
+)
 _STRONG_LABEL_RE = re.compile(r"기간|기한|마감|종료")
 # 제목의 "(~12/28 연장)", "(12/28 마감)", "[마감 12/28]"
 _TITLE_END_RE = re.compile(r"\s*(?:마감|연장)?\s*(?:$|[)\]☆★])")
@@ -387,6 +392,13 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
     def first_come(found: _Found) -> bool:
         return bool(re.match(r"[^\S\n]*\(?선착순(?!\s*마감)", body[found.end :]))
 
+    def headed(label: re.Match[str]) -> bool:
+        """이름 없는 "기간:"이 전시나 시상의 제목 아래 있는가."""
+        for line in reversed(body[max(0, label.start() - 200) : label.start()].split("\n")):
+            if re.search("[가-힣]{2}", line) and ":" not in line:
+                return bool(_OTHER_HEADING_RE.search(line)) and not re.search(r"[다요][.!]?\s*$", line)
+        return False
+
     # 2. 본문: 신청·접수를 뜻하는 말 바로 뒤의 날짜
     dates = [d for d in _dates(body, base) if possible(d)]
     ranked: list[tuple[int, int, _Found, list[_Found]]] = []
@@ -394,7 +406,7 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
     if _CHANGE_TITLE_RE.search(title):
         labels += _CHANGE_LABEL_RE.finditer(body)
     if _BARE_TITLE_RE.search(title):
-        labels += _BARE_LABEL_RE.finditer(body)
+        labels += [each for each in _BARE_LABEL_RE.finditer(body) if not headed(each)]
     for label in labels:
         after = next((d for d in dates if d.start >= label.end() - 1), None)
         if after is None:

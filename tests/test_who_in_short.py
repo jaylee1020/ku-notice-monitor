@@ -142,6 +142,60 @@ def test_people_who_are_only_favoured_do_not_shut_out_the_rest(line):
         assert set(readers("대상: " + line.format("재학생", name))) >= set("1234예"), name
 
 
+@pytest.mark.parametrize("mark", [", ", "·", " 및 "])
+@pytest.mark.parametrize("line", ["재학생({} 우대)", "재학생 ※ {} 우대", "재학생(단, {} 우선 선발)", "{} 우대, 재학생"])
+def test_a_list_of_favoured_people_does_not_shut_out_the_rest(line, mark):
+    for said in (*permutations(("1학년", "3학년", "4학년", "졸업예정자", "휴학생"), 2), ("2학년", "3학년", "4학년")):
+        if mark == ", " and line.startswith("{"):
+            continue  # "3학년, 휴학생 우대, 재학생"은 어디까지 우대하는지 알 수 없다.
+        assert set(readers("대상: " + line.format(mark.join(said)))) >= set("1234예"), said
+
+
+@pytest.mark.parametrize(
+    "said,expected",
+    [
+        ("재학생 우선 선발, 휴학생 지원 가능", "1휴234예"),
+        ("재학생 우선 선발, 1학년 지원 가능", "1234예"),
+        ("재학생 우선, 휴학생도 가능", "1휴234예"),
+        ("4학년 우선 선발, 3학년도 신청 가능", "34예"),
+        ("1~2학년 및 졸업생 (3학년 재학생도 지원 가능)", "1휴23졸"),
+        ("1~2학년 및 휴학생, 3학년도 신청 가능", "1휴23"),
+        ("졸업생 (3학년도 지원 가능)", "3졸"),
+        ("재학생(3학년 재학생 포함)", "1234예"),
+        ("재학생 ※ 졸업생도 참여 가능", "1234예졸"),
+        ("재학생\n- 휴학생도 신청할 수 있음", "1휴234예"),
+        ("재학생 (휴학생 및 졸업생도 지원 가능)", "1휴234예졸"),
+        ("재학생\n- 휴학생도 신청할 수 없음", "1234예"),
+        ("1~2학년\n- 3~4학년 재학생도 지원 가능", "1휴234예"),
+        ("학부생 및 대학원생(3학년 이상)", "34예"),
+        ("재학생, 대학원생 (단, 2학년 이상)", "234예"),
+        ("재학생 및 졸업생 ※ 3학년 이상", "34예졸"),
+        ("3~4학년\n- 1학년·3학년 가산점 부여", "134예"),
+    ],
+)
+def test_people_who_are_welcome_too(said, expected):
+    """"우대"와 "~도 가능"은 앞에 적은 사람에 더해 부르는 말이다."""
+    assert readers(f"대상: {said}") == expected
+
+
+@pytest.mark.parametrize("school", ["대학원", "일반대학원", "대학원 석사과정", "석·박사과정"])
+@pytest.mark.parametrize("mark", [" 및 ", ", ", "·"])
+def test_a_list_after_the_graduate_school_is_about_its_students(school, mark):
+    for said in permutations(("신입생", "재학생", "휴학생", "수료생"), 2):
+        assert set(readers(f"대상: {school} {mark.join(said)}")) <= {"졸"}, said
+    assert readers(f"대상: 3~4학년{mark}{school} 재학생") == "34예"
+    assert readers(f"대상: {school} 휴학생{mark}학부 재학생") == "1234예"
+
+
+@pytest.mark.parametrize(
+    "title", ["신입생 환영 오리엔테이션 봉사 안내", "[신입생 환영] 봉사 안내", "신입생을 환영합니다! 봉사 안내"]
+)
+def test_a_welcome_event_is_for_newcomers(title):
+    notice = Notice("238:1", title, "학생생활", "2026-02-25", "https://www.konkuk.ac.kr/1", "")
+    sophomore = {"major": "철학과", "college": "문과대학", "interests": ["봉사"], "bio": "", "year_of": 2025}
+    assert not match(sophomore | {"year": "2학년", "status": "재학"}, notice, Facts(""))
+
+
 @pytest.mark.parametrize("said", ["3, 4학년 재학생, 휴학생", "재학생 및 휴학생, 3학년 이상"])
 def test_the_grade_applies_to_students_on_leave_too(said):
     assert readers(f"대상: {said}") == "34예"
@@ -206,6 +260,20 @@ def test_a_college_that_is_being_renamed_can_be_left_out():
     for name, expected in (("시스템생명공학과", False), ("철학과", True)):
         student = person | {"major": name, "college": majors.find(name).college}
         assert bool(match(student, notice, Facts(""))) == expected
+
+
+@pytest.mark.parametrize("who", ["대상: 재학생", "지원자격\n- 재학생 및 휴학생", "모집대상: 본교 학생 누구나", ""])
+@pytest.mark.parametrize(
+    "past",
+    ["지난해 경영학과 학생을 대상으로 시범 운영했습니다.", "작년에는 경영학과 재학생을 대상으로 진행했습니다."],
+)
+def test_a_department_in_last_years_story_is_not_a_limit(who, past):
+    assert departments(f"{who}\n{past}") == departments(f"{past}\n{who}") == "컴전영경수"
+
+
+def test_and_is_not_a_department():
+    assert departments("대상: 영어교육과 상담에 관심 있는 학생") == "컴전영경수"
+    assert departments("대상: 영어교육과, 음악교육과 학생") == ""
 
 
 def test_a_sentence_names_the_departments_or_the_host():

@@ -266,8 +266,16 @@ def test_training_every_student_must_take_does_not_depend_on_interests():
         "기숙사생 소방안전 의무교육 안내",
     ):
         assert readers(post(title, must), "철학과", "봉사") == []
-    optional = "법정 의무교육이 아닙니다. 희망자만 신청하세요."
-    assert readers(post("온라인 폭력예방교육 안내", optional), "철학과", "봉사") == []
+    for optional in (
+        "법정 의무교육이 아닙니다. 희망자만 신청하세요.",
+        "필수 이수 아님, 희망자만",
+        "반드시 이수할 필요는 없습니다.",
+        "이수하지 않아도 됩니다.",
+        "교직원은 반드시 이수",
+    ):
+        assert readers(post("온라인 폭력예방교육 안내", optional), "철학과", "봉사") == []
+    both = "교직원은 6월까지 반드시 이수\n재학생은 7월까지 반드시 이수"
+    assert readers(post("온라인 폭력예방교육 안내", both), "철학과", "봉사") == STUDYING
 
 
 @pytest.mark.parametrize(

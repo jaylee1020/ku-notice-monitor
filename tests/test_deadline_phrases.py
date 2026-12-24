@@ -447,6 +447,15 @@ def test_a_period_without_a_name_of_its_own(title, body, shown):
     assert find_deadline(title, body, "2026-12-15") == shown
 
 
+@pytest.mark.parametrize("title", ["사진 공모전 응모 안내", "설문조사 참여자 안내"])
+@pytest.mark.parametrize("heading", ["전시 안내", "2. 경품 수령", "시상식", "수상작 전시회\n- 장소: 도서관 갤러리"])
+def test_a_period_under_another_heading_is_not_the_deadline(title, heading):
+    other = f"{heading}\n- 기간: 1. 11. ~ 1. 16."
+    assert find_deadline(title, other, "2026-12-15") == ""
+    first = "1. 응모 안내\n경품이 있으니 많은 참여 바랍니다.\n- 기간: 12. 22. ~ 12. 28.\n"
+    assert find_deadline(title, first + other, "2026-12-15") == "12월 28일(월)"
+
+
 def test_an_interview_hour_is_not_a_deadline_but_the_hours_of_sign_up_are():
     assert find_deadline("", "면접평가 일시: 12. 28.(월) 14:00부터 16:00까지", "2026-12-20") == ""
     for what in ("신청일시", "접수 일시", "설문조사 일시", "투표 일시"):
