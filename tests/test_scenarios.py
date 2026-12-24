@@ -107,7 +107,10 @@ class School:
         self.http = MagicMock()
         self.posts: dict[int, list[dict]] = {}
         self.broken: set[int] = set()
+        self.error: type[Exception] = TimeoutError
         self.page_failures: dict[int, int] = {}
+        self.body_waits: dict[str, int] = {}
+        self.unread_pages: dict[str, int] = {}
         self.calls: list[str] = []
 
     def write(self, board: int, title: str, body: str = "", days_ago: int = 0) -> None:
@@ -123,7 +126,7 @@ class School:
         parts = urlsplit(url)
         board = int(re.findall(r"/bbs/[\w-]+/(\d+)/", parts.path)[0])
         if board in self.broken:
-            raise TimeoutError
+            raise self.error
         posts = sorted(self.posts.get(board, []), key=lambda p: -p["seq"])
         view = re.search(r"/(\d+)/artclView", parts.path)
         if view:

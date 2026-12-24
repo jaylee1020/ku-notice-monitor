@@ -201,3 +201,42 @@ def test_operations_tool_starts_quickly_and_alone():
     """cron이 30분마다 부른다. 봇 코드를 함께 읽어도 따로 떨어져 실행돼야 한다."""
     done = subprocess.run([sys.executable, "scripts/ops.py", "--help"], cwd=ROOT, capture_output=True, text=True)
     assert done.returncode == 0 and "health" in done.stdout
+
+
+def test_health_names_the_school_firewall(tmp_path):
+    """막힌 까닭을 모르면 운영자는 멀쩡한 네트워크와 게시판 주소만 들여다본다."""
+    path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
+    connect(str(path)).close()
+
+    def issues(ok: int, blocked: int, other: int, hours: int = 1) -> list[str]:
+        since = time.time() - hours * 3600
+        down = blocked + other
+        boards = [{"id": i, "name": f"게시판{i}", "since": since, "blocked": i < blocked} for i in range(down)]
+        write_heartbeat(beat, {"boards_ok": ok, "boards_failed": down, "failing_boards": boards})
+        return health_check(path, heartbeat_path=beat)["issues"]
+
+    assert "정보인프라팀" in issues(0, 44, 0)[0]
+    assert "네트워크" in issues(0, 2, 42)[0]
+    assert issues(24, 20, 0) == []
+    late = issues(24, 18, 2, hours=30)
+    assert len(late) == 3 and "18개" in late[-1] and "방화벽" in late[-1]
+
+
+def test_health_notices_that_notices_have_lost_their_text(tmp_path):
+    """학교가 공지 페이지 모양을 바꾸면 게시판은 모두 멀쩡한데 마감 없는 알림만 나간다."""
+    path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
+    connect(str(path)).close()
+
+    def issues(unread: dict[str, int], in_a_row: int = 0) -> list[str]:
+        fields = {"unread_pages": unread, "unread_in_a_row": in_a_row}
+        write_heartbeat(beat, {"boards_ok": 44, "boards_failed": 0, **fields})
+        return health_check(path, heartbeat_path=beat)["issues"]
+
+    assert issues({"철학과": 2, "경영학과": 1}) == []
+    assert "‘경영학과’ 게시판에서" in issues({"철학과": 2, "경영학과": 3})[0]
+    assert "여러 게시판에서" in issues({f"학과{i}": 3 for i in range(5)})[0]
+    assert "‘경영학과’ 게시판에서" in issues({"경영학과": 5}, in_a_row=5)[0]
+    assert "‘경영학과’ 등 여러 게시판에서" in issues({"경영학과": 3, "철학과": 2, "사학과": 2}, in_a_row=7)[0]
+    # 한 게시판에 한 건씩이어도 이어서 다섯 건이면 학교 전체의 문제다.
+    assert issues({f"학과{i}": 1 for i in range(6)}, in_a_row=4) == []
+    assert "여러 게시판에서" in issues({f"학과{i}": 1 for i in range(6)}, in_a_row=6)[0]

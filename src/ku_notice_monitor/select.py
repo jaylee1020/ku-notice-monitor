@@ -1285,7 +1285,12 @@ def _is_major_board(key: str, name: str | None) -> bool:
     return key.partition(":")[0] in _MAJOR_BOARDS and name not in majors.COLLEGES
 
 
-def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") -> set[int]:
+_COLLEGE_COPY_DAYS = 3
+
+
+def _repost_recipients(
+    db: sqlite3.Connection, n: Notice, deadline: str = "", one_college: bool = False
+) -> set[int]:
     """Chats that already have this notice from another board, or from a re-upload.
 
     Departments copy university notices under a slightly different title, often as one image.
@@ -1321,7 +1326,12 @@ def _repost_recipients(db: sqlite3.Connection, n: Notice, deadline: str = "") ->
             same = _same_text(body, other)
         else:
             # 학과마다 올리는 "수강신청 안내"는 제목이 같아도 서로 다른 글이다. 한쪽은 공통 게시판이어야 한다.
-            shared = not (_is_major_board(key, row["board"]) and _is_major_board(base, n.board))
+            # 단과대만 등록한 학생은 어느 학과 소속도 아니다.
+            # 며칠 사이에 올라왔고 둘 다 그림뿐이면 옮겨 올린 단과대 소식으로 본다.
+            days = timedelta(days=_COLLEGE_COPY_DAYS)
+            close = (day - days).isoformat() <= row["published"][:10] <= (day + days).isoformat()
+            pictures = one_college and close and max(len(body), len(other)) < _REPOST_MIN_BODY
+            shared = pictures or not (_is_major_board(key, row["board"]) and _is_major_board(base, n.board))
             same = len(title) >= _REPOST_MIN_TITLE and shared and key.partition(":")[0] != base.partition(":")[0]
         if same and base != n.key:
             # 고친 글은, 받은 글을 끝까지 견줘 고친 내용이 이미 있을 때만 다시 보내지 않는다.
@@ -1458,12 +1468,18 @@ def publish(
         changes: dict[int, str] = {}
         stored = db.execute(f"select {VERSION} from posts p where id=?", (post_id,)).fetchone()
         already = _repost_recipients(db, n, f.deadline)
+        copied: set[int] | None = None
         for row in users:
             chat = int(row["chat"])
             earlier = waiting.get(chat, [])
             if chat in already or (not earlier and (only_waiting or row["state"] != "active")):
                 continue
             p = _load_profile(row["profile"])
+            if str(p.get("major") or "") in majors.COLLEGES:
+                if copied is None:
+                    copied = _repost_recipients(db, n, f.deadline, one_college=True)
+                if chat in copied:
+                    continue
             if verdicts is not None and chat in verdicts:
                 send, ai_reason = verdicts[chat]
                 reason = (ai_reason or match(p, n, f) or "프로필과 관련된 공지예요.") if send else ""

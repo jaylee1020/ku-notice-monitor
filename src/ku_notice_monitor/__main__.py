@@ -18,7 +18,7 @@ import certifi
 from . import grade
 from .brief import clip
 from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cursor_stale, touch_crawl_cursor
-from .crawl import Reader, catalog, collect
+from .crawl import Blocked, Reader, catalog, collect
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
@@ -167,10 +167,16 @@ def format_digest(mode: str, items: list[dict], today: date | None = None) -> tu
         pub = str(row["published"] or "") or "날짜 미상"
         dl = str(row["deadline"] or "").strip()
         meta = f"{board} · {pub}" + (f" · 마감 {dl[:40]}{time_left(dl, pub, today)}" if dl else "")
-        summary = clip(" / ".join(str(row["summary"] or "").splitlines()), 140)
+        whole = str(row["summary"] or "")
+        plain = without_note(whole)
+        # 바뀐 점이 길어도 그 뒤의 요약을 밀어내지 않게 따로 줄인다.
+        change = clip(whole.removesuffix(plain), 320)
+        summary = clip(" / ".join(plain.splitlines()), 140)
         reason = str(row["reason"] or "").strip()[:100]
         url = str(row["url"] or "")
         lines = [f"{len(selected) + 1}. {title}", meta]
+        if change:
+            lines.append(change)
         if summary and summary != title:
             lines.append(summary)
         if reason:
@@ -429,6 +435,7 @@ async def run(db: sqlite3.Connection) -> None:
             chat = {"ok": 0, "failed": 0, "code": 0}
             heard = dict(chat)
             failing: dict[int, float] = {}
+            walled: set[int] = set()
             protected_boards: set[int] = set()
             if catchup_enabled() and is_cursor_stale(db):
                 protected_boards.update(board["id"] for board in boards)
@@ -458,11 +465,13 @@ async def run(db: sqlite3.Connection) -> None:
                             await collect(db, reader, board, catchup=guard)
                             protected_boards.discard(board["id"])
                             failing.pop(board["id"], None)
+                            walled.discard(board["id"])
                             boards_ok += 1
                         except Exception as error:
                             # Also an unexpected parser error: one board must not end the whole process.
                             boards_failed += 1
                             failing.setdefault(board["id"], time.time())
+                            (walled.add if isinstance(error, Blocked) else walled.discard)(board["id"])
                             logger.warning(
                                 "수집 보류",
                                 extra={"board_id": board["id"], "error": type(error).__name__},
@@ -502,10 +511,21 @@ async def run(db: sqlite3.Connection) -> None:
                             "boards_ok": boards_ok,
                             "boards_failed": boards_failed,
                             "failing_boards": [
-                                {"id": b["id"], "name": b.get("name", ""), "since": round(failing[b["id"]])}
+                                {
+                                    "id": b["id"],
+                                    "name": b.get("name", ""),
+                                    "since": round(failing[b["id"]]),
+                                    "blocked": b["id"] in walled,
+                                }
                                 for b in boards
                                 if b["id"] in failing
                             ],
+                            "unread_in_a_row": reader.unread_pages.get("", 0),
+                            "unread_pages": {
+                                b.get("name", ""): reader.unread_pages[str(b["id"])]
+                                for b in boards
+                                if reader.unread_pages.get(str(b["id"]))
+                            },
                             "crawl_duration_sec": duration,
                             "chat": heard,
                             **metrics,

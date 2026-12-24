@@ -29,6 +29,17 @@ STALE_DAYS = 30
 MAX_REVISIONS = 2
 MAX_VERSIONS = 10
 MAX_BODY_BYTES = 2_000_000
+_BLOCK_PAGE = ("웹 공격 차단 페이지", "웹 방화벽에 의해 차단")
+# One notice can trip a rule. Three pages in a row mean that the host refuses the bot.
+_BLOCKS_BEFORE_REST = 3
+_BLOCK_REST_SEC = 1800
+_BLOCK_REST_MAX_SEC = 6 * 3600
+# Visits that wait for an unreadable notice page before the notice goes out with what the list shows.
+_BODY_RETRIES = 2
+# The same for all notices of a board together, so that a queue of unreadable pages does not wait for days.
+_BOARD_WAITS = 4
+# A longer Crawl-delay would hold up every other board.
+_LONGEST_PAUSE_SEC = 60
 KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
@@ -208,6 +219,27 @@ def parse(b: dict, data: bytes) -> list[Notice]:
     return list(result.values())
 
 
+class Missing(OSError):
+    """The page is gone. Asking again will not help."""
+
+
+class Unasked(TimeoutError):
+    """The host is resting after failures, so the page was not requested at all."""
+
+
+class Blocked(OSError):
+    """The university firewall answered in place of the site. Asking again soon only prolongs that."""
+
+
+class StillBlocked(Blocked, Unasked):
+    """The host is resting because of the firewall."""
+
+
+def _is_block_page(data: bytes) -> bool:
+    # It arrives as an ordinary 200, so it reads as a changed list or as a robots.txt that allows everything.
+    return len(data) < 5000 and any(words in _decode(data) for words in _BLOCK_PAGE)
+
+
 class Reader:
     def __init__(self, http: aiohttp.ClientSession):
         self.http = http
@@ -215,6 +247,9 @@ class Reader:
         self.next: dict[str, float] = {}
         self.failures: dict[str, int] = {}
         self.page_failures: dict[int, int] = {}
+        self.blocked: dict[str, int] = {}
+        self.body_waits: dict[str, int] = {}
+        self.unread_pages: dict[str, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -231,8 +266,12 @@ class Reader:
             if not self.rules[host][1].can_fetch(AGENT, url):
                 raise PermissionError(f"robots.txt 수집 차단 ({safe_host}: {parsed.path})")
         wait = self.next.get(host, 0) - time.monotonic()
-        if wait > 10:
-            raise TimeoutError(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
+        if wait > 10 and self.blocked.get(host):
+            raise StillBlocked(f"학교 웹 방화벽이 봇을 막아 쉬는 중 ({safe_host}: {wait / 60:.0f}분 남음)")
+        if wait > 10 and self.failures.get(host):
+            raise Unasked(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
+        if wait > _LONGEST_PAUSE_SEC:
+            raise TimeoutError(f"요청 간격이 너무 김 ({safe_host}: {wait:.1f}s)")
         if wait > 0:
             await asyncio.sleep(wait)
         delay = 1 if robots else self.rules[host][1].crawl_delay(AGENT) or 1
@@ -243,12 +282,13 @@ class Reader:
                     self.failures[host] = 0
                     return b"", "", ""
                 if r.status == 304 and not robots:
+                    self.failures[host] = self.blocked[host] = 0
                     return None, "", ""
                 if r.status != 200:
                     retry = r.headers.get("Retry-After", "")
                     if isinstance(retry, str) and retry.isdigit():
                         self.next[host] = max(self.next[host], time.monotonic() + int(retry))
-                    raise OSError(f"HTTP {r.status} ({safe_host})")
+                    raise (Missing if r.status in (404, 410) else OSError)(f"HTTP {r.status} ({safe_host})")
                 content_length = r.headers.get("Content-Length", "")
                 if isinstance(content_length, str) and content_length.strip().isdigit():
                     if int(content_length.strip()) > MAX_BODY_BYTES:
@@ -258,9 +298,19 @@ class Reader:
                     buf.extend(chunk)
                     if len(buf) > MAX_BODY_BYTES:
                         raise ValueError(f"응답 크기 초과 ({safe_host}: >{MAX_BODY_BYTES} bytes)")
+                if _is_block_page(bytes(buf)):
+                    self.blocked[host] = self.blocked.get(host, 0) + 1
+                    if self.blocked[host] >= _BLOCKS_BEFORE_REST:
+                        rest = _BLOCK_REST_SEC * 2 ** min(10, self.blocked[host] - _BLOCKS_BEFORE_REST)
+                        self.next[host] = time.monotonic() + min(_BLOCK_REST_MAX_SEC, rest)
+                    raise Blocked(f"학교 웹 방화벽이 봇을 막음 ({safe_host})")
                 self.failures[host] = 0
+                if not robots:
+                    self.blocked[host] = 0  # The firewall may let robots.txt through and still block the boards.
                 return bytes(buf), r.headers.get("ETag", ""), r.headers.get("Last-Modified", "")
-        except (OSError, aiohttp.ClientError):
+        except (OSError, aiohttp.ClientError) as error:
+            if not isinstance(error, Blocked):
+                self.blocked[host] = 0  # An outage is not the firewall. The operator must look elsewhere.
             self.failures[host] = min(10, self.failures.get(host, 0) + 1)
             self.next[host] = max(self.next[host], time.monotonic() + 2 ** self.failures[host])
             raise
@@ -277,21 +327,49 @@ def _block_text(content: Tag) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _count_text(reader: Reader, board: str, found: bool) -> None:
+    """Pages in a row without their text: on this board, and on all boards together (the empty key)."""
+    for key in (board, ""):
+        reader.unread_pages[key] = 0 if found else reader.unread_pages.get(key, 0) + 1
+
+
 async def _enrich_body(reader: Reader, n: Notice) -> None:
+    """Read the whole text. Raise if it is better to come back for this notice at the next visit."""
     # RSS often cuts the text before the eligibility line.
     if n.body and not n.cut:
         return
+    board = n.key.partition(":")[0]
     try:
         detail, _, _ = await reader.fetch(n.url, {})
-    except (aiohttp.ClientError, OSError, ValueError, PermissionError, TimeoutError):
-        # One unavailable or blocked detail page must not starve the entire board.
+    except (PermissionError, ValueError):
+        return  # It will not be readable later either.
+    except Missing:
+        # One deleted notice is nothing. Many in a row mean that the links have moved.
+        _count_text(reader, board, False)
         return
+    except (aiohttp.ClientError, OSError, TimeoutError) as error:
+        # Without its text a notice has no deadline and no eligibility, and it is never read again.
+        # Notices are recorded oldest first, so stopping here loses none. A page that keeps failing must not
+        # hold the board back, but a page that was not even requested tells nothing.
+        if isinstance(error, Unasked):
+            raise
+        waits = reader.body_waits
+        if waits.get(n.key, 0) < _BODY_RETRIES and waits.get(board, 0) < _BOARD_WAITS:
+            waits[n.key], waits[board] = waits.get(n.key, 0) + 1, waits.get(board, 0) + 1
+            raise
+        waits.pop(n.key, None)
+        _count_text(reader, board, False)
+        return
+    for key in (n.key, board):
+        reader.body_waits.pop(key, None)
     if not detail:
         return
     soup = BeautifulSoup(_decode(detail), "html.parser")
     for tag in soup.select("script, style, noscript"):
         tag.decompose()
     content = soup.select_one(_DETAIL_SELECTORS)
+    # A new page design would leave every notice without its text, and nothing else would show it.
+    _count_text(reader, board, bool(content))
     if content:
         full = _block_text(content)
         if len("".join(full.split())) >= len("".join(n.body.split())):
@@ -500,6 +578,7 @@ async def collect(
         facts = await _facts(db, reader, n)
         verdicts = await judge_notice(db, reader.http, n, facts)
         publish(db, n, facts, fingerprint=fp, verdicts=verdicts)
+    reader.body_waits.pop(str(b["id"]), None)
     with db:
         db.execute("insert or replace into cache values(?,?,?)", (url, etag, modified))
         if complete:

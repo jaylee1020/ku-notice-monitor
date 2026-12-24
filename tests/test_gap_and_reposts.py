@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -22,6 +22,7 @@ from ku_notice_monitor.messages import card, time_left
 from ku_notice_monitor.revise import what_changed
 from ku_notice_monitor.select import Notice, local_facts, publish
 from ku_notice_monitor.store import connect
+from scripts import evaluate
 
 LONG = (
     "신청 대상: 재학생. 장학금 100만원 지급. 신청 방법: 위인전 시스템에서 온라인으로 신청합니다. "
@@ -397,18 +398,22 @@ def test_a_long_wait_for_telegram_is_not_reported_as_healthy(db, tmp_path, monke
     assert [(c["ok"], c["failed"]) for c in seen[1:]] == [(0, 1)] * 3
 
 
-def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("error,blocked", [(TimeoutError, False), (crawl.Blocked, True)])
+def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch, error, blocked):
     beat = tmp_path / "beat.json"
     monkeypatch.setenv("HEARTBEAT_PATH", str(beat))
     school = School()
     school.write(235, "공지")
     school.write(775, "공지")
     school.broken.add(775)
+    school.error = error
     seen = []
 
     async def wait(stop: asyncio.Event, timeout: float) -> bool:
         if timeout >= 60:
-            seen.append(json.loads(beat.read_text(encoding="utf-8"))["failing_boards"])
+            written = json.loads(beat.read_text(encoding="utf-8"))
+            seen.append(written["failing_boards"])
+            assert written["unread_pages"] == {}
             school.broken.clear()
             if len(seen) == 2:
                 stop.set()
@@ -427,7 +432,7 @@ def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch):
         patch.object(runtime, "_wait_or_stop", wait),
     ):
         asyncio.run(asyncio.wait_for(runtime.run(db), timeout=5))
-    assert [[b["name"] for b in boards] for boards in seen] == [["컴퓨터공학부"], []]
+    assert [[(b["name"], b["blocked"]) for b in boards] for boards in seen] == [[("컴퓨터공학부", blocked)], []]
 
 
 def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
@@ -436,6 +441,10 @@ def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
         assert phone.buttons()
 
 
+LISTED = "- 재학생 신청 가능\n- 휴학생 신청 가능\n- 졸업생 문의\n서류는 10월 1일까지 내세요."
+POLITE = "- 재학생도 신청 가능합니다\n- 휴학생도 신청 가능합니다\n담당 부서는 학생처\n통장 사본도 제출하세요"
+FAR = "신청 자격: 2026학년도 1학기에 등록을 마친 "
+TAIL = "포털에서 신청하세요. 서류는 학과 사무실에서 확인하고 학생처에서 다시 확인해요."
 INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14시\n" + "행사 설명을 적은 긴 글이에요. " * 12
 
 
@@ -454,11 +463,124 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (INFO, "행사 취소\n" + INFO, "취소"),
         (INFO, INFO.replace("장소: 학생회관 201호\n", ""), "빠졌어요"),
         ("", INFO, "원문에서 확인"),
+        # 받을 수 있는 사람이 바뀌면 짧아도 알린다. 조사만 바뀐 것은 알리지 않는다.
+        (INFO, INFO.replace("재학생", "재학생 및 휴학생"), "재학생 및 휴학생"),
+        (INFO, INFO.replace("재학생", "휴학생"), "휴학생"),
+        (INFO.replace("재학생", "재학생, 휴학생"), INFO, "“대상: 재학생”"),
+        (INFO.replace("재학생", "재학생은"), INFO.replace("재학생", "재학생이"), ""),
+        # 인사말, 조사, 마침표만 바뀐 것은 알리지 않는다.
+        (INFO, INFO + "많은 관심과 참여 바랍니다. 이상입니다.", ""),
+        (INFO + "https://www.konkuk.ac.kr/artclView.do", INFO + "https://www.konkuk.ac.kr/artclView.do.", ""),
+        (INFO + "학생은 하루 전에 오세요", INFO + "학생이 하루 전에 오세요", ""),
+        (INFO + "신청은 상시로 받아요", INFO + "신청이 상시로 받아요", ""),
+        (INFO, INFO.replace("행사 설명", "행사의 설명", 1), ""),
+        ("많은 참여 바랍니다\n" + INFO, "많은 관심과 참여 부탁드립니다\n" + INFO, ""),
+        ("방법: 누리집에서 신청하세요\n" + INFO, "방법: 누리집에서 신청해 주세요\n" + INFO, ""),
+        ("대상: 관심 있는 학생입니다\n" + INFO, "대상: 관심 있는 학생이에요\n" + INFO, ""),
+        ("봉사는 3시간 이상입니다\n" + INFO, "봉사는 3시간 이상이에요\n" + INFO, ""),
+        ("신청할 수 있어요\n" + INFO, "신청할 수 있습니다\n" + INFO, ""),
+        # 말끝 가운데서 잘린 글과 다 읽은 글을 견줄 때
+        ("학교 앞 까페에서 해요\n" + INFO + "포털에서 신청하", "학교 앞 카페에서 해요\n" + INFO + TAIL, ""),
+        ("학교 앞에 위치한 카페\n" + INFO, "학교 앞에 위치한 까페\n" + INFO, ""),
+        # 바뀌지 않은 숫자나 대상 옆에서 조사와 기호만 바뀐 것도 알리지 않는다.
+        (INFO.replace("201호", "201호에서"), INFO, ""),
+        (INFO, INFO.replace("201호", "201호에서"), ""),
+        (INFO, INFO.replace("대상: 재학생", "● 대상 재학생"), ""),
+        (INFO, INFO.replace("28일 14시", "28일, 14시"), ""),
+        # 비슷한 줄 가운데 하나가 빠지면 빠진 줄을 적는다.
+        (LISTED, LISTED.replace("- 휴학생 신청 가능\n", ""), "빠졌어요: “- 휴학생 신청 가능”"),
+        (LISTED.replace("- 휴학생 신청 가능\n", ""), LISTED, "“- 휴학생 신청 가능”"),
+        # 한두 글자만 달라도 뜻이 바뀐다.
+        ("봉사 3시간 이상 참여\n" + INFO, "봉사 3시간 이하 참여\n" + INFO, "3시간 이하"),
+        ("4학기 이상 이수\n" + INFO, "4학기 이하 이수\n" + INFO, "4학기 이하"),
+        ("평점은 3.0입니다\n" + INFO, "평점은 3.0 이상입니다\n" + INFO, "3.0 이상입니다"),
+        ("봉사는 3시간 이상입니다\n" + INFO, "봉사는 3시간입니다\n" + INFO, "3시간입니다"),
+        ("신청하면 됩니다\n" + INFO, "신청하면 안 됩니다\n" + INFO, "안 됩니다"),
+        ("평점 B 이상\n" + INFO, "평점 C 이상\n" + INFO, "평점 C 이상"),
+        ("남학생 기숙사\n" + INFO, "여학생 기숙사\n" + INFO, "여학생"),
+        (FAR + "공대생\n" + INFO, FAR + "이공대생\n" + INFO, "이공대생"),
+        ("평점 B+ 받은 학생\n" + INFO, "평점 B 받은 학생\n" + INFO, "평점 B 받은"),
+        ("대상: 공대생\n" + INFO, "대상: 이공대생\n" + INFO, "이공대생"),
+        ("장소 학생회관\n" + INFO, "장소 상허관\n" + INFO, "상허관"),
+        ("장소\n공학관\n" + INFO, "장소\n신공학관\n" + INFO, "신공학관"),
+        ("장소: 14:00 공학관\n" + INFO, "장소: 14:00 신공학관\n" + INFO, "신공학관"),
+        # 짧아도 뜻이 뒤집힌 수정은 알린다.
+        (INFO, INFO.replace("적은 긴", "적지 않은 긴"), "않은"),
+        (LISTED, LISTED.replace("휴학생 신청 가능", "휴학생 신청 불가능"), "불가능"),
+        (LISTED, LISTED.replace("10월 1일", "10월 11일"), "10월 11일"),
+        (INFO, INFO.replace("학생회관", "상허관"), "상허관"),
+        (INFO, INFO.replace("학생회관", "신학생회관"), "신학생회관"),
+        ("제출 서류: 신청서\n" + INFO, "제출 서류: 신청서, 신분증 사본\n" + INFO, "신분증 사본"),
+        (INFO.replace("학생회관", "법학도서관"), INFO.replace("학생회관", "도서관"), "도서관"),
+        (INFO, INFO.replace("학생회관 201호", "상허연구관 강의실"), "상허연구관 강의실"),
+        (INFO.replace("14시", "오전 10시"), INFO.replace("14시", "오후 10시"), "오후 10시"),
+        (INFO + "참가비는 무료", INFO + "참가비는 유료", "유료"),
+        (INFO, INFO.replace("재학생", "재학생과 교직원"), "교직원"),
+        (POLITE, POLITE.replace("- 휴학생도 신청 가능합니다\n", ""), "빠졌어요: “- 휴학생도 신청 가능합니다”"),
+        (POLITE, POLITE.replace("\n통장 사본도 제출하세요", ""), "빠졌어요: “통장 사본도 제출하세요”"),
+        # 중요한 말이 빠지고 다른 말이 붙었으면 빠진 말도 적는다.
+        (
+            INFO.replace("장소", "졸업예정자도 신청 가능\n장소"),
+            INFO.replace("긴 글이에요. ", "긴 글이에요. 많은 관심 바랍니다. ", 1),
+            "졸업예정자도 신청 가능",
+        ),
     ],
 )
 def test_what_changed_in_the_body(old, new, expected):
     change = what_changed("행사 안내", old, "행사 안내", new, "2026-12-15")
     assert expected in change if expected else change == ""
+
+
+def test_change_note_says_what_the_number_is_about():
+    def note(old: str, new: str) -> str:
+        return what_changed("안내", old, "안내", new, "2026-12-15")
+
+    office = "신청방법: 포털에서 신청\n문의: 학생복지팀 3번 창구"
+    assert "“문의: 학생복지팀 5번 창구로 변경”" in note(office, office.replace("3번 창구", "5번 창구로 변경"))
+    pay = "장학금액: 학기당 100만 원을 두 번에 나누어 지급하며 성적에 따라 달라질 수 있음"
+    body = f"선발인원: 3명\n{pay}\n성적: 직전 학기 15학점 이상"
+    both = note(body, body.replace("3명", "4명").replace("15학점", "12학점"))
+    assert "선발인원: 4명" in both and "12학점 이상" in both
+    long = body.replace("나누어 지급하며", "나누지 않고 한꺼번에 학생 본인 계좌로 지급하며").replace("3명", "4명")
+    assert "선발인원: 4명" in note(body, long)
+    # 가까운 두 곳을 보여 줄 때 같은 말을 되풀이하지 않는다.
+    when = "신청: 10월 1일, 장소는 학생회관 본관 301호"
+    assert note(when, when.replace("1일", "5일").replace("301", "302")).count("장소는") == 1
+    # 바뀌지 않은 옆의 숫자 때문에 말투만 고친 곳이 먼저 나오면 안 된다.
+    room = "장소는 학생회관 301호 앞이에요\n일정은 12월 중순 예정이에요\n서류는 온라인으로 받아요"
+    fixed = room.replace("앞이에요", "앞입니다").replace("예정이에요", "예정입니다")
+    moved = fixed.replace("온라인으로 받아요", "학생복지처 창구로 직접 가져와야 해요")
+    assert "학생복지처 창구로 직접" in note(room, moved)
+    # 문장 전체를 다듬었어도 바뀐 날짜가 줄임표에 가려지면 안 된다.
+    old = "본 행사는 학생들의 진로 탐색을 돕기 위해 마련된 자리로서 많은 학생들의 참여를 바라며 관심 있는 학생은 "
+    new = "이 행사는 학생의 진로 탐색을 도우려고 마련한 자리이니 많은 학생이 참여하기를 바라고 관심 있는 학생의 "
+    old, new = old + "접수는 1월 5일", new + "접수는 1월 9일"
+    assert "9일" in note(old, new)
+    old = "제출 서류는 신청서이며 접수처에 내면 되고 서류 마감 시간은 10월 1일까지"
+    new = "제출 서류는 신청서와 함께 재학증명서와 성적증명서와 가족관계증명서와 등록금 고지서도 내야 하며 "
+    new += "서류 마감 시간은 10월 5일까지"
+    assert "5일까지" in note(old, new)
+
+
+def test_change_note_does_not_drop_a_new_place_for_two_new_numbers():
+    old = "장소: 학생회관\n신청 안내를 읽어 주세요\n전화 450-1111\n담당 부서는 아래와 같아요\n선발 3명\n간식 있음"
+    new = old.replace("학생회관", "상허관").replace("1111", "2222").replace("3명", "4명")
+    change = what_changed("안내", old, "안내", new, "2026-12-15")
+    assert all(word in change for word in ("상허관", "2222", "4명"))
+
+
+def test_change_note_never_ends_in_an_empty_quote():
+    link = "자세한 내용은 https://www.konkuk.ac.kr/konkuk/1111/artclView.do?layout=" + "category" * 8 + "&page=1 참고"
+    edited = link.replace("1111", "2222").replace("page=1", "page=7")
+    change = what_changed("안내", link, "안내", edited, "2026-12-15")
+    assert "2222" in change and "page=7" in change and "“”" not in change
+
+
+def test_digest_keeps_the_summary_after_a_long_change_note():
+    note = "본문이 바뀌었어요: " + ", ".join(f"“{'가나다 ' * 18}{i}번 창구”" for i in range(2))
+    row = {"title": "[수정] 안내", "board": "장학", "summary": f"✏️ {note}\n대상: 재학생", "url": "https://x"}
+    text = runtime.format_digest("daily", [{"published": "", "deadline": "", "reason": "", **row}])[0]["text"]
+    assert "1번 창구" in text and "\n대상: 재학생\n" in text
 
 
 def test_a_changed_title_shows_the_old_one():
@@ -477,3 +599,106 @@ def test_endless_edits_stop_at_a_limit(phone):
         got += phone.receive()
     assert len(got) == 1 + crawl.MAX_REVISIONS
     assert phone.db.execute("select count(*) from posts where key like '%#rev:%'").fetchone()[0] <= crawl.MAX_VERSIONS
+
+
+class NoPages(School):
+    """목록은 열리지만 글은 열리지 않는 학교 서버."""
+
+    down = True
+
+    async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes, str, str]:
+        if self.down and "artclView" in url:
+            self.calls.append(url)
+            raise self.error
+        return await super().fetch(url, headers, robots)
+
+
+def listed_board() -> int:
+    """목록에 본문이 없는 게시판."""
+    return next(i for i, b in BOARDS.items() if b["parser"] == "k2web_list" and b["college"] == "대학 공통")
+
+
+def test_notice_waits_for_its_text_while_the_page_is_down(phone):
+    """예전에는 글이 한 번만 안 열려도 마감도 대상도 모르는 알림이 나가고, 다시 읽지 않았다."""
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    due = TODAY + timedelta(days=9)
+    for kind in ("성적", "근로"):
+        school.write(board, f"{kind} 장학생 모집", f"대상: 재학생\n신청 마감: {due:%Y. %m. %d}.까지")
+    for _ in range(2):
+        school.visit(phone.db, board)
+        assert phone.receive() == []
+    school.down = False
+    school.visit(phone.db, board)
+    cards = phone.receive()
+    assert len(cards) == 2 and all("D-9" in card for card in cards)
+
+
+def test_one_deleted_page_does_not_use_up_the_patience_for_later_notices(phone):
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    school.write(board, "성적 장학생 모집", "대상: 재학생")
+    for _ in range(3):
+        school.visit(phone.db, board)
+    assert len(phone.receive()) == 1
+    school.write(board, "근로 장학생 모집", "대상: 재학생")
+    school.visit(phone.db, board)
+    assert phone.receive() == []
+    school.down = False
+    school.visit(phone.db, board)
+    assert "대상: 재학생" in phone.receive()[0]
+
+
+def test_pages_that_were_not_requested_never_count_as_unreadable(phone):
+    """막힌 서버가 쉬는 동안 남은 공지를 본문 없이 내보내지 않는다."""
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    school.write(board, "성적 장학생 모집", "대상: 재학생")
+    school.error = crawl.StillBlocked
+    for _ in range(5):
+        with contextlib.suppress(crawl.Blocked):
+            school.visit(phone.db, board)
+        assert phone.receive() == []
+
+
+def test_unreadable_page_does_not_hold_the_board_back_forever(phone):
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    for i in range(30):
+        school.write(board, f"성적 장학생 모집 {i}호", "대상: 재학생")
+    for _ in range(4):
+        school.visit(phone.db, board)
+    assert len(phone.receive()) < 30
+    school.visit(phone.db, board)
+    assert len(phone.receive()) >= 28
+
+
+def test_a_broken_page_does_not_cost_the_next_notice_its_own_retry(phone):
+    """앞 공지를 포기하는 바로 그때 뒤 공지가 한 번 안 열려도, 뒤 공지는 따로 기다린다."""
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    school.write(board, "성적 장학생 모집", "대상: 재학생")
+    school.write(board, "근로 장학생 모집", "대상: 재학생")
+    for _ in range(3):
+        school.visit(phone.db, board)
+    assert ["성적" in card for card in phone.receive()] == [True]
+    school.down = False
+    school.visit(phone.db, board)
+    assert ["근로" in card and "대상: 재학생" in card for card in phone.receive()] == [True]
+
+
+def test_edits_of_real_notices_are_told_by_their_meaning():
+    """실제 공지마다 대상을 넓히면 알리고, 띄어쓰기만 고치면 알리지 않는다."""
+    bodies = [(n["title"], n["body"]) for n in evaluate.load("notices.json")["notices"] if len(n["body"]) > 120]
+    widened = [(t, b, b.replace("재학생", "재학생 및 휴학생", 1)) for t, b in bodies if "재학생" in b]
+    assert len(widened) >= 20
+    for title, old, new in widened:
+        assert "휴학생" in what_changed(title, old, title, new, "2026-12-15", old_cut=False, new_cut=False), title
+    for title, body in bodies:
+        spaced = body.replace(" ", "", 3)
+        assert what_changed(title, body, title, spaced, "2026-12-15", old_cut=False, new_cut=False) == "", title
