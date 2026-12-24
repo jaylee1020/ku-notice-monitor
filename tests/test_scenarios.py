@@ -321,6 +321,37 @@ class TestDelivery:
         got = " ".join(phone.receive())
         assert "1학년 장학생" in got and "2학년 장학생" in got and "3학년 장학생" not in got
 
+    def test_must_know_academic_notices_arrive_whatever_the_interests(self, db, school):
+        """철학과는 게시판을 모으지 않는다. 학사공지에서 놓치면 다른 곳에서 알 길이 없다."""
+        people = {
+            "신입생": Phone(db, 1),
+            "휴학생": Phone(db, 2),
+            "졸업 예정자": Phone(db, 3),
+        }
+        for phone, answers in zip(
+            people.values(), (("1학년", "재학"), ("2학년", "휴학"), ("4학년", "졸업예정")), strict=True
+        ):
+            phone.join("철학과", *answers, "봉사")
+        school.write(234, "이전 학사 공지")
+        school.visit(db, 234)
+        year = TODAY.year - (TODAY.month < 3)
+        school.write(234, f"{year}년 졸업예정자 졸업유예 신청 안내", "신청 대상: 졸업예정자")
+        school.write(234, f"{year}학년도 신입생 기초학력평가 실시 안내", "대상: 신입생")
+        school.write(234, "이번 학기 등록금 납부(등록) 안내", "학사정보시스템에서 고지서를 확인하세요.")
+        school.visit(db, 234)
+        got: dict[str, set[str]] = {}
+        for name, phone in people.items():
+            with db:
+                db.execute("update mail set due=9e9 where chat!=? and sent is null", (phone.uid,))
+                db.execute("update mail set due=0 where chat=? and sent is null", (phone.uid,))
+            text = "\n".join(phone.receive())
+            got[name] = {word for word in ("졸업유예", "기초학력평가", "등록금 납부") if word in text}
+        assert got == {
+            "신입생": {"기초학력평가", "등록금 납부"},
+            "휴학생": {"등록금 납부"},
+            "졸업 예정자": {"졸업유예", "등록금 납부"},
+        }
+
 
 class TestReadability:
     """메시지 가독성"""

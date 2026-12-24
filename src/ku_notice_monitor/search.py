@@ -40,7 +40,7 @@ _PERIOD_WORDS = {
     "이번달": "30일",
 }
 # 며칠 안에 마감하는 공지를 찾는가.
-_CLOSING = {"오늘": 0, "내일": 1, "이번달": 30}
+_CLOSING = {"오늘": 0, "내일": 1, "다음주": 14, "담주": 14, "이번달": 30, "다음달": 60}
 _CLOSING |= dict.fromkeys("이번주 금주 임박 임박한 마감임박 곧 얼마".split(), 7)
 _CLOSING_WORDS = frozenset("안 남은 남은거 되는 하는 인 거 것 까지".split())
 # 무엇을 찾는지 알려 주지 않는 말. 남겨 두면 "공지"라는 글자가 없는 공지가 빠진다.
@@ -214,7 +214,8 @@ def _spoken(words: list[str]) -> tuple[list[str], str, int]:
     """기간을 뜻하는 말과 알맹이 없는 말을 덜어 낸다. "오늘 마감"은 올라온 날이 아니라 마감일을 묻는 말이다."""
     said: list[str] = []
     for word in words:
-        if said and said[-1] == "이번" and re.fullmatch(r"[주달](?:에|에는|은|는|의|까지\w{0,3})?[?!.,~]*", word):
+        joined = re.fullmatch(r"[주달](?:에|에는|은|는|의|까지\w{0,3})?[?!.,~]*", word)
+        if said and said[-1] in ("이번", "다음") and joined:
             said[-1] += word
         else:
             said.append(word)
