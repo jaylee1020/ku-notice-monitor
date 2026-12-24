@@ -227,10 +227,14 @@ def test_health_notices_that_notices_have_lost_their_text(tmp_path):
     path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
     connect(str(path)).close()
 
-    def issues(unread: dict[str, int]) -> list[str]:
-        write_heartbeat(beat, {"boards_ok": 44, "boards_failed": 0, "unread_pages": unread})
+    def issues(unread: dict[str, int], in_a_row: int = 0) -> list[str]:
+        fields = {"unread_pages": unread, "unread_in_a_row": in_a_row}
+        write_heartbeat(beat, {"boards_ok": 44, "boards_failed": 0, **fields})
         return health_check(path, heartbeat_path=beat)["issues"]
 
     assert issues({"철학과": 2, "경영학과": 1}) == []
     assert "‘경영학과’ 게시판에서" in issues({"철학과": 2, "경영학과": 3})[0]
-    assert "게시판 5개에서" in issues({f"학과{i}": 3 for i in range(5)})[0]
+    assert "여러 게시판에서" in issues({f"학과{i}": 3 for i in range(5)})[0]
+    # 한 게시판에 한 건씩이어도 이어서 다섯 건이면 학교 전체의 문제다.
+    assert issues({f"학과{i}": 1 for i in range(6)}, in_a_row=4) == []
+    assert "여러 게시판에서" in issues({f"학과{i}": 1 for i in range(6)}, in_a_row=6)[0]

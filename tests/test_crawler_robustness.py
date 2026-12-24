@@ -411,13 +411,26 @@ def test_a_page_that_was_not_requested_does_not_use_up_a_wait():
         reader.fetch.side_effect = error
         with pytest.raises(error) if raised else contextlib.nullcontext():
             asyncio.run(crawl._enrich_body(reader, n))
-    assert reader.unread_pages == {"234": 1}
+    assert reader.unread_pages == {"234": 1, "": 1}
 
 
-@pytest.mark.parametrize("status", [302, 401, 404, 410])
+@pytest.mark.parametrize("status", [404, 410])
 def test_a_deleted_page_does_not_hold_the_board_back(clock, status):
     http = MagicMock()
     http.get.side_effect = [_resp(404), _resp(status)]
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
-    asyncio.run(crawl._enrich_body(crawl.Reader(http), n))
-    assert n.body == ""
+    reader = crawl.Reader(http)
+    asyncio.run(crawl._enrich_body(reader, n))
+    assert n.body == "" and not reader.unread_pages
+
+
+def test_a_maintenance_redirect_is_waited_out(clock):
+    http = MagicMock()
+    page = b"<div class='view-con'>\xeb\x8c\x80\xec\x83\x81: \xec\x9e\xac\xed\x95\x99\xec\x83\x9d</div>"
+    http.get.side_effect = [_resp(404), _resp(302), _resp(chunks=[page])]
+    n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
+    reader = crawl.Reader(http)
+    with pytest.raises(OSError, match="302"):
+        asyncio.run(crawl._enrich_body(reader, n))
+    asyncio.run(crawl._enrich_body(reader, n))
+    assert n.body == "대상: 재학생"

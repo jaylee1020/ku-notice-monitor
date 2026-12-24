@@ -220,7 +220,7 @@ def parse(b: dict, data: bytes) -> list[Notice]:
 
 
 class Missing(OSError):
-    """The page is gone or needs a login. Asking again will not help."""
+    """The page is gone. Asking again will not help."""
 
 
 class Unasked(TimeoutError):
@@ -288,8 +288,7 @@ class Reader:
                     retry = r.headers.get("Retry-After", "")
                     if isinstance(retry, str) and retry.isdigit():
                         self.next[host] = max(self.next[host], time.monotonic() + int(retry))
-                    gone = 300 <= r.status < 400 or r.status in (401, 404, 410)
-                    raise (Missing if gone else OSError)(f"HTTP {r.status} ({safe_host})")
+                    raise (Missing if r.status in (404, 410) else OSError)(f"HTTP {r.status} ({safe_host})")
                 content_length = r.headers.get("Content-Length", "")
                 if isinstance(content_length, str) and content_length.strip().isdigit():
                     if int(content_length.strip()) > MAX_BODY_BYTES:
@@ -328,6 +327,12 @@ def _block_text(content: Tag) -> str:
     return "\n".join(line for line in lines if line)
 
 
+def _count_text(reader: Reader, board: str, found: bool) -> None:
+    """Pages in a row without their text: on this board, and on all boards together (the empty key)."""
+    for key in (board, ""):
+        reader.unread_pages[key] = 0 if found else reader.unread_pages.get(key, 0) + 1
+
+
 async def _enrich_body(reader: Reader, n: Notice) -> None:
     """Read the whole text. Raise if it is better to come back for this notice at the next visit."""
     # RSS often cuts the text before the eligibility line.
@@ -336,7 +341,7 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
     board = n.key.partition(":")[0]
     try:
         detail, _, _ = await reader.fetch(n.url, {})
-    except (PermissionError, ValueError):
+    except (PermissionError, ValueError, Missing):
         return  # It will not be readable later either.
     except (aiohttp.ClientError, OSError, TimeoutError) as error:
         # Without its text a notice has no deadline and no eligibility, and it is never read again.
@@ -345,12 +350,11 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         if isinstance(error, Unasked):
             raise
         waits = reader.body_waits
-        retry = waits.get(n.key, 0) < _BODY_RETRIES and waits.get(board, 0) < _BOARD_WAITS
-        if retry and not isinstance(error, Missing):
+        if waits.get(n.key, 0) < _BODY_RETRIES and waits.get(board, 0) < _BOARD_WAITS:
             waits[n.key], waits[board] = waits.get(n.key, 0) + 1, waits.get(board, 0) + 1
             raise
         waits.pop(n.key, None)
-        reader.unread_pages[board] = reader.unread_pages.get(board, 0) + 1
+        _count_text(reader, board, False)
         return
     for key in (n.key, board):
         reader.body_waits.pop(key, None)
@@ -361,7 +365,7 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         tag.decompose()
     content = soup.select_one(_DETAIL_SELECTORS)
     # A new page design would leave every notice without its text, and nothing else would show it.
-    reader.unread_pages[board] = 0 if content else reader.unread_pages.get(board, 0) + 1
+    _count_text(reader, board, bool(content))
     if content:
         full = _block_text(content)
         if len("".join(full.split())) >= len("".join(n.body.split())):

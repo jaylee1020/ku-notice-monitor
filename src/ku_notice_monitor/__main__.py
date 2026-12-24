@@ -520,6 +520,7 @@ async def run(db: sqlite3.Connection) -> None:
                                 for b in boards
                                 if b["id"] in failing
                             ],
+                            "unread_in_a_row": reader.unread_pages.get("", 0),
                             "unread_pages": {
                                 b.get("name", ""): reader.unread_pages[str(b["id"])]
                                 for b in boards

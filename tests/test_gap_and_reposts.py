@@ -22,6 +22,7 @@ from ku_notice_monitor.messages import card, time_left
 from ku_notice_monitor.revise import what_changed
 from ku_notice_monitor.select import Notice, local_facts, publish
 from ku_notice_monitor.store import connect
+from scripts import evaluate
 
 LONG = (
     "신청 대상: 재학생. 장학금 100만원 지급. 신청 방법: 위인전 시스템에서 온라인으로 신청합니다. "
@@ -440,6 +441,7 @@ def test_a_long_or_odd_message_never_becomes_a_search_error(phone):
         assert phone.buttons()
 
 
+LISTED = "- 재학생 신청 가능\n- 휴학생 신청 가능\n- 졸업생 문의\n서류는 10월 1일까지 내세요."
 INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14시\n" + "행사 설명을 적은 긴 글이에요. " * 12
 
 
@@ -463,6 +465,18 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (INFO, INFO.replace("재학생", "휴학생"), "휴학생"),
         (INFO.replace("재학생", "재학생, 휴학생"), INFO, "“대상: 재학생”"),
         (INFO.replace("재학생", "재학생은"), INFO.replace("재학생", "재학생이"), ""),
+        # 바뀌지 않은 숫자나 대상 옆에서 조사와 기호만 바뀐 것도 알리지 않는다.
+        (INFO.replace("201호", "201호에서"), INFO, ""),
+        (INFO, INFO.replace("201호", "201호에서"), ""),
+        (INFO, INFO.replace("대상: 재학생", "● 대상 재학생"), ""),
+        (INFO, INFO.replace("28일 14시", "28일, 14시"), ""),
+        # 비슷한 줄 가운데 하나가 빠지면 빠진 줄을 적는다.
+        (LISTED, LISTED.replace("- 휴학생 신청 가능\n", ""), "빠졌어요: “- 휴학생 신청 가능”"),
+        (LISTED.replace("- 휴학생 신청 가능\n", ""), LISTED, "“- 휴학생 신청 가능”"),
+        # 짧아도 뜻이 뒤집힌 수정은 알린다.
+        (INFO, INFO.replace("적은 긴", "적지 않은 긴"), "않은"),
+        (LISTED, LISTED.replace("휴학생 신청 가능", "휴학생 신청 불가능"), "불가능"),
+        (LISTED, LISTED.replace("10월 1일", "10월 11일"), "10월 11일"),
         # 중요한 말이 빠지고 다른 말이 붙었으면 빠진 말도 적는다.
         (
             INFO.replace("장소", "졸업예정자도 신청 가능\n장소"),
@@ -501,6 +515,10 @@ def test_change_note_says_what_the_number_is_about():
     new = "이 행사는 학생의 진로 탐색을 도우려고 마련한 자리이니 많은 학생이 참여하기를 바라고 관심 있는 학생의 "
     old, new = old + "접수는 1월 5일", new + "접수는 1월 9일"
     assert "9일" in note(old, new)
+    old = "제출 서류는 신청서이며 접수처에 내면 되고 서류 마감 시간은 10월 1일까지"
+    new = "제출 서류는 신청서와 함께 재학증명서와 성적증명서와 가족관계증명서와 등록금 고지서도 내야 하며 "
+    new += "서류 마감 시간은 10월 5일까지"
+    assert "5일까지" in note(old, new)
 
 
 def test_digest_keeps_the_summary_after_a_long_change_note():
@@ -617,3 +635,15 @@ def test_a_broken_page_does_not_cost_the_next_notice_its_own_retry(phone):
     school.down = False
     school.visit(phone.db, board)
     assert ["근로" in card and "대상: 재학생" in card for card in phone.receive()] == [True]
+
+
+def test_edits_of_real_notices_are_told_by_their_meaning():
+    """실제 공지마다 대상을 넓히면 알리고, 띄어쓰기만 고치면 알리지 않는다."""
+    bodies = [(n["title"], n["body"]) for n in evaluate.load("notices.json")["notices"] if len(n["body"]) > 120]
+    widened = [(t, b, b.replace("재학생", "재학생 및 휴학생", 1)) for t, b in bodies if "재학생" in b]
+    assert len(widened) >= 20
+    for title, old, new in widened:
+        assert "휴학생" in what_changed(title, old, title, new, "2026-12-15", old_cut=False, new_cut=False), title
+    for title, body in bodies:
+        spaced = body.replace(" ", "", 3)
+        assert what_changed(title, body, title, spaced, "2026-12-15", old_cut=False, new_cut=False) == "", title

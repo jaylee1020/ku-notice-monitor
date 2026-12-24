@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from collections import Counter
 from difflib import SequenceMatcher
 
 from .brief import clip
@@ -14,8 +15,12 @@ _UNREAD = "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해
 _TRIVIAL_LEN = 15
 _NEAR = 12  # 바뀐 두 곳이 이만큼 가까우면 한 덩어리로 보여 준다.
 _QUOTE_LEN = 80
-_WEIGHTY_RE = re.compile(r"\d|취소|마감|연장|연기|중단|종료|불가|제외|가능|추가|변경|정정|대상|필수|않|없|못")
-_WHO_RE = re.compile(r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나")
+_CONTEXT = 8  # 숫자나 낱말 가운데만 바뀌어도 그 말 전체를 견주도록 앞뒤 같은 글자를 이만큼 넣는다.
+_WEIGHTY_RE = re.compile(
+    r"\d+|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
+    r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|"
+    r"온라인|오프라인|비대면|대면|방문|우편|이메일"
+)
 
 
 def _squeeze(text: str) -> tuple[str, list[int]]:
@@ -31,6 +36,10 @@ def _is_cut(text: str, other: str, known: bool | None) -> bool:
     return len(text) <= 310 and (len(text) >= 200 or len(other) > len(text) + 100)
 
 
+def _weight(text: str) -> Counter[str]:
+    return Counter(_WEIGHTY_RE.findall(text))
+
+
 def _words(text: str, places: list[int], first: int, last: int) -> tuple[int, int]:
     """빈칸을 뺀 자리 first~last를 원래 글의 자리로 옮기고 그 낱말의 처음과 끝까지 넓힌다."""
     start, end = places[first], places[last - 1] + 1
@@ -39,10 +48,27 @@ def _words(text: str, places: list[int], first: int, last: int) -> tuple[int, in
     return start, end + tail.start() if tail else len(text)
 
 
-def _who(text: str, places: list[int], first: int, last: int) -> set[str]:
-    """바뀐 자리와 바로 앞말에 적힌 대상. "재학생은"이 "재학생이"가 된 것은 대상이 바뀐 게 아니다."""
-    start, end = _words(text, places, max(0, first - 1), max(last, 1))
-    return set(_WHO_RE.findall(text[start:end]))
+def _slide(text: str, places: list[int], first: int, last: int, left: int, right: int) -> tuple[int, int, bool]:
+    """통째로 넣거나 뺀 말을 낱말 단위에 맞춘다. 마지막 값은 맞췄는지.
+
+    "- 재학생", "- 휴학생"처럼 비슷한 줄이 이어지면 "학생\\n- 휴"가 빠졌다고 나온다. 같은 글자만큼 밀면
+    "- 휴학생"이 된다. left와 right는 양쪽에서 똑같은 글자 수.
+    """
+    low = high = 0
+    while -low < left and text[places[first + low - 1]] == text[places[last + low - 1]]:
+        low -= 1
+    while high < right and text[places[first + high]] == text[places[last + high]]:
+        high += 1
+    fits = []
+    for shift in range(low, high + 1):
+        start, end = places[first + shift], places[last + shift - 1] + 1
+        before, after = text[start - 1 : start] or "\n", text[end : end + 1] or "\n"
+        if before.isspace() and after.isspace():
+            fits.append(((before + after).count("\n"), -abs(shift), shift))
+    if not fits:
+        return first, last, False
+    shift = max(fits)[2]
+    return first + shift, last + shift, True
 
 
 def _in_context(text: str, start: int, end: int) -> tuple[int, int]:
@@ -67,58 +93,53 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
     after = after[: len(before) + (200 if old_cut else 2000)]
-    spans: list[list[int]] = []
-    ranks: list[tuple[bool, bool]] = []
-    dropped: list[tuple[tuple[bool, bool], str]] = []
-    changed = ""
-    audience = False
-    for op, a1, a2, b1, b2 in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+    ops = SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
+    same = [a2 - a1 if op == "equal" else 0 for op, a1, a2, _, _ in ops] + [0]
+    spans: list[tuple[bool, int, int]] = []  # (뜻이 큰지, 새 글에서 보여 줄 자리)
+    dropped: list[tuple[bool, str]] = []
+    amount = 0
+    for i, (op, a1, a2, b1, b2) in enumerate(ops):
         at_end = a2 == len(before) and b2 == len(after)
         if op == "equal" or (at_end and ((op == "insert" and old_cut) or (op == "delete" and new_cut))):
             continue
-        # 짧아도 "재학생"이 "재학생 및 휴학생"이 되면, 지원할 수 없던 사람이 지원할 수 있다.
-        moved = _who(old, old_places, a1, a2) != _who(new, new_places, b1, b2)
-        audience |= moved
-        # 바뀌지 않은 옆 말("301호"의 숫자)은 뜻이 큰지 볼 때 세지 않는다.
-        heavy = moved or bool(_WEIGHTY_RE.search(before[a1:a2] + "\n" + after[b1:b2]))
-        gone = old[old_places[a1] : old_places[a2 - 1] + 1] if a2 > a1 else ""
-        changed += f" {gone}"
-        if b2 == b1:
-            start, end = _words(old, old_places, a1, a2)
-            if old[start:end] == gone:
-                dropped.append(((not heavy, not _WEIGHTY_RE.search(gone)), gone))
+        amount += a2 - a1 + b2 - b1
+        # 앞뒤로 같은 글자를 똑같이 넣고 견준다. "201호에서"가 "201호"가 된 것은 번호가 바뀐 게 아니다.
+        left, right = min(same[i - 1], _CONTEXT), min(same[i + 1], _CONTEXT)
+        heavy = _weight(before[a1 - left : a2 + right]) != _weight(after[b1 - left : b2 + right])
+        if op == "delete":
+            a1, a2, whole = _slide(old, old_places, a1, a2, same[i - 1], same[i + 1])
+            if whole:
+                dropped.append((heavy, old[old_places[a1] : old_places[a2 - 1] + 1]))
                 continue
-            # "재학생, 휴학생"에서 "학생, 휴"가 빠졌다고 하면 알아볼 수 없다. 고쳐진 자리를 보여 준다.
+            # 낱말 가운데가 빠졌으면 고쳐진 자리를 보여 준다.
             b1, b2 = max(0, b1 - 1), max(b2, 1)
-        # 바뀐 글자만 보여 주면 알아볼 수 없으니 그 낱말의 처음과 끝까지 넓힌다.
+        elif op == "insert":
+            b1, b2, _ = _slide(new, new_places, b1, b2, same[i - 1], same[i + 1])
         start, end = _words(new, new_places, b1, b2)
-        changed += f" {new[start:end]}"
-        rank = (not heavy, not _WEIGHTY_RE.search(re.sub(r"\d", "", new[start:end])))
-        near = bool(spans) and start - spans[-1][1] <= _NEAR and "\n" not in new[spans[-1][1] : start]
-        if near and end - spans[-1][0] <= _QUOTE_LEN:
+        near = bool(spans) and start - spans[-1][2] <= _NEAR and "\n" not in new[spans[-1][2] : start]
+        if near and end - spans[-1][1] <= _QUOTE_LEN:
             # "3번 창구"가 "5번 창구로 변경"이 되면 "5번"과 "창구로 변경"을 떼지 않는다.
             # 더 길게 이으면 뒤에 나오는 날짜가 줄임표에 가려진다.
-            spans[-1][1] = max(end, spans[-1][1])
-            ranks[-1] = min(rank, ranks[-1])
+            spans[-1] = (heavy or spans[-1][0], min(start, spans[-1][1]), max(end, spans[-1][2]))
         else:
-            spans.append([start, end])
-            ranks.append(rank)
-    if len(changed.strip()) <= _TRIVIAL_LEN and not audience and not _WEIGHTY_RE.search(changed):
+            spans.append((heavy, start, end))
+    if amount <= _TRIVIAL_LEN and not any(heavy for heavy, *_ in [*spans, *dropped]):
         return ""
-    if not spans:
-        return f"본문에서 빠졌어요: “{clip(max((text for _, text in dropped), key=len), _QUOTE_LEN)}”"
     # 긴 말 하나만 보이면 다른 곳에서 바뀐 날짜나 번호를 놓친다. 뜻이 큰 말을 먼저 두 곳까지 적는다.
-    found = [(rank, start - end, (start, end), "") for rank, (start, end) in zip(ranks, spans, strict=True)]
-    found += [(rank, -len(text), (len(new), len(new)), text) for rank, text in dropped]
+    found = [(not heavy, start - end, start, end, "") for heavy, start, end in spans]
+    found += [(not heavy, -len(text), len(new), len(new), text) for heavy, text in dropped]
     best = sorted(found)[:2]
-    ranges: list[list[int]] = []
-    for start, end in sorted(_in_context(new, *span) for _, _, span, text in best if not text):
-        if ranges and start <= ranges[-1][1]:
-            ranges[-1][1] = max(end, ranges[-1][1])
-        else:
-            ranges.append([start, end])
+    ranges: list[tuple[int, int]] = []
+    for start, end in sorted(_in_context(new, start, end) for _, _, start, end, text in best if not text):
+        if ranges and start < ranges[-1][1]:
+            # 두 곳의 앞뒤 말이 겹치면 한 번만 적는다.
+            if end - ranges[-1][0] <= _QUOTE_LEN:
+                ranges[-1] = (ranges[-1][0], max(end, ranges[-1][1]))
+                continue
+            start = ranges[-1][1]
+        ranges.append((start, end))
     quotes = [f"“{clip(new[start:end], _QUOTE_LEN)}”" for start, end in ranges]
-    lost = [f"“{clip(text, _QUOTE_LEN)}”" for _, _, _, text in best if text]
+    lost = [f"“{clip(text, _QUOTE_LEN)}”" for *_, text in best if text]
     note = f"본문이 바뀌었어요: {', '.join(dict.fromkeys(quotes))}" if quotes else ""
     return ". ".join(filter(None, [note, f"본문에서 빠졌어요: {', '.join(lost)}" if lost else ""]))
 
