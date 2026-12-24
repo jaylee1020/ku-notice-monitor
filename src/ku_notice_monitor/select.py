@@ -177,6 +177,10 @@ _NEGATED = (
     r"(?:(?:신청|지원|참여|참가|수강|선발|접수|대상|임용|참석|근무)\s*(?:이|은|는|에서)?\s*)?"
     r"(?:제외|불가|불허|할\s*수\s*없|될\s*수\s*없)"
 )
+_RISING_RE = re.compile(
+    r"(?<!\d)((?:[1-6]\s*(?:학년\s*)?(?:[~∼～,·ㆍ/-]|및|또는)\s*){0,5}[1-6]\s*학년)\s*(?:1\s*학기\s*)?(?:으로\s*)?"
+    rf"진[급학]\s*예정(?!자?\s*{_NEGATED})"
+)
 # 특정 학과를 가리키지 않는 말. 학과 제한으로 읽으면 "복수전공 희망자", "전학과" 공지가 모두 빠진다.
 _GENERIC_MAJOR_RE = re.compile(
     r"(?:전|전체|모든|각|타|본|본교|해당|소속|관련|개설|희망|지원|주관|참여|동일|유사|일반|대학|대학교|"
@@ -816,6 +820,7 @@ class Audience:
     also_years: frozenset[int]
     cohort: bool
     next_year: bool
+    rising: frozenset[int]
     next_term: bool
     graduate_only: bool
     foreigner_only: bool
@@ -966,6 +971,10 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
         _GRADUATE_TITLE_RE.search(title) and not open_title and not named_undergrad
     )
     basis = _NEXT_YEAR_RE.search(text)
+    # "3학년 1학기 진학 예정자 포함"은 지금 2학년만 더 부른다. 함께 적힌 다른 학년과는 상관없다.
+    rising: set[int] = set()
+    for m in _RISING_RE.finditer(f"{target} ; {also}"):
+        rising |= _parse_years(m[1])[0]
     foreign_target = _FOREIGNER_RE.search(" ; ".join(clauses))
     return Audience(
         majors=frozenset(only),
@@ -981,8 +990,8 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
         # "신입생 및 재학생" lists two groups. A person needs to belong to only one of them.
         cohort="입생" in target and not re.search(r"[1-6]\s*학년(?!\s*도)|[고저]학년", target),
         next_year=bool(basis and school_year and int(basis[1]) == school_year + 1)
-        or "진급예정" in target
-        or bool(re.search(r"[1-6]\s*학년\s*(?:1\s*학기\s*)?(?:으로\s*)?진[급학]\s*예정", f"{target} ; {also}")),
+        or bool(re.search(rf"진급예정(?!자?\s*{_NEGATED})", _RISING_RE.sub(" ", target))),
+        rising=frozenset(rising),
         next_term=bool(re.search(rf"{school_year + 1}\s*(?:학년도|년)?\s*-?\s*1(?:\s*학기|\b)", title)),
         graduate_only=bool(graduate) and not _CEREMONY_RE.search(title),
         foreigner_only=bool(
@@ -1049,7 +1058,7 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
         return refused
     # 겨울에는 "2027학년도 1학기 기준 3학년"처럼 다음 학년으로 모집한다.
     year_now = {year_num, year_num + 1} if year_num is not None and a.next_year else {year_num}
-    year_ok = year_num is None or not a.years or bool(year_now & (a.years | a.also_years))
+    year_ok = year_num is None or not a.years or bool(year_now & (a.years | a.also_years)) or year_num + 1 in a.rising
     state_ok = not status or not a.required_states or bool(statuses & (a.required_states | a.also_states))
     fits = (year_ok or state_ok) if a.cohort and a.years and a.required_states else (year_ok and state_ok)
     if not (fits or a.others):

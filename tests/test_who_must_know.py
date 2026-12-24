@@ -102,6 +102,12 @@ def readers(n: Notice, major: str = "", *interests: str) -> list[tuple[str, str]
             [SOPHOMORE, JUNIOR, SENIOR],
         ),
         ("장학생 선발 안내", "대상: 3학년 재학생 (3학년 2학기 진학 예정자 포함)", [JUNIOR]),
+        ("장학생 선발 안내", "대상: 3학년 이상 (3학년 1학기 진학 예정자 제외)", [JUNIOR, SENIOR, LEAVING]),
+        ("장학생 선발 안내", "대상: 3학년 이상 (진급예정자 제외)", [JUNIOR, SENIOR, LEAVING]),
+        ("장학생 선발 안내", "대상: 2학년 재학생 및 4학년 진급 예정자", [SOPHOMORE, JUNIOR, SENIOR, LEAVING]),
+        ("장학생 선발 안내", "대상: 3~4학년 진급예정자", [*EVERYONE[1:]]),
+        ("장학생 선발 안내", "대상: 2, 3, 4학년 진급예정자", EVERYONE),
+        ("장학생 선발 안내", "대상: 2학년 또는 3학년 진급예정자", [FRESHMAN, SOPHOMORE, JUNIOR, ON_LEAVE]),
         # 졸업생이 와서 이야기하는 자리는 다니는 학생이 듣는다.
         ("졸업생 초청 특강 안내", "", EVERYONE),
         ("졸업생 멘토링 프로그램 참가자 모집", "", EVERYONE),

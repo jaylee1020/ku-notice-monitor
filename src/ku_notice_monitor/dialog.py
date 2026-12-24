@@ -19,10 +19,12 @@ from .onboarding import (
 from .onboarding import _normalize_major as _normalize_major
 from .search import (
     SearchQuery,
+    at_department,
     find,
     help_message,
     parse_query,
     personal_recent,
+    received,
     render_results,
     resolve_period,
     run_search,
@@ -312,16 +314,21 @@ def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, 
     seq = int(state.get("seq", 0)) + 1
     sid = format(seq, "x")
     state["seq"] = seq
-    major = str(_load_json_dict(user["profile"]).get("major") or "").split(",")[0].strip()
-    if found := majors.find(major):
+    major = re.split(r"[,，/]", str(_load_json_dict(user["profile"]).get("major") or ""))[0].strip()
+    mine = majors.find(major) if _MY_MAJOR_RE.match(arg) else None
+    if mine:
         # "우리 과 공지"의 과는 등록한 학과다.
-        arg = _MY_MAJOR_RE.sub(found.name, arg)
+        arg = _MY_MAJOR_RE.sub(mine.name, arg)
     query, error = parse_query(arg, catalog(), datetime.now(KST).date(), sid)
     if error is not None:
         return reply(error, ("다시 검색", "input:search"), ("처음 화면", "/start")), False
     if query is None:
         _save_search_state(db, uid, state)
         return help_message(sid), False
+    if mine:
+        there = at_department(query, mine.name, catalog())
+        # 학과 게시판에 없으면 학과 이름이 적힌 다른 게시판의 공지라도 찾는다.
+        query = there if there and (not there.keywords or run_search(db, there)[1]) else query
     query, rows, total, page, dropped = find(db, query, catalog())
     state["last"] = query.to_dict()
     _save_search_state(db, uid, state)
@@ -664,6 +671,8 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
         return grade.answer(db, uid, profile, text) if registered else welcome()
     if button and text == "personal":
         return personal_recent(db, profile, catalog(), datetime.now(KST).date()) if registered else welcome()
+    if text == "/received" and not button:
+        return received(db, uid, datetime.now(KST).date()) if registered else welcome()
     if button and text == "recent":
         return _search(db, user, "기간:7일")[0]
     if button and text.startswith("srch:"):
