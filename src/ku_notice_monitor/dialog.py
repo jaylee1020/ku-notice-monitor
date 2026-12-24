@@ -108,7 +108,7 @@ def _digest_menu(mode: str, hour: int, day: int, notice: str | None = None) -> d
     if mode in ("daily", "weekly"):
         nxt = datetime.fromtimestamp(next_digest_due(time.time(), mode, hour, day), KST)
         lines.append(f"다음 요약 예정: {nxt:%m/%d} ({WEEKDAYS[nxt.weekday()]}) {nxt:%H:%M}")
-        lines.append("요약 날이나 그 전에 마감하는 공지는 바로 보내요.")
+        lines.append("요약 날이나 그 전에 마감하거나 신청이 열리는 공지는 바로 보내요.")
     lines.append("새 공지가 있을 때만 보내요. 요약을 고르면 아래에서 시간을 바꿀 수 있어요.")
     if notice:
         lines.extend(["", notice])

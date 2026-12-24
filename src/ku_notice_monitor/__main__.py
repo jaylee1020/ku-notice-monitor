@@ -19,6 +19,7 @@ from . import grade
 from .brief import clip
 from .catchup import CatchupSession, catchup_enabled, catchup_stale_hours, is_cursor_stale, touch_crawl_cursor
 from .crawl import Blocked, Reader, catalog, collect
+from .deadline import act_by, days_left, opens_first
 from .dialog import COMMANDS, handle
 from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
@@ -300,8 +301,19 @@ async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
                 body = None
     else:
         fields = ("post", "title", "board", "published", "url", "deadline", "reason")
+        opening, in_time = "", False
+        if early:
+            stored = db.execute("select body from posts where id=?", (row["post"],)).fetchone()["body"] or ""
+            told = (row["deadline"] or "", row["title"], stored, row["published"] or "", local.date())
+            opening = opens_first(*told)
+            left = days_left(act_by(*told), row["published"], local.date())
+            in_time = left is not None and left >= 0
         body = card(
-            **{k: row[k] for k in fields}, summary=_summary(db, dict(row)), today=local.date(), early=early
+            **{k: row[k] for k in fields},
+            summary=_summary(db, dict(row)),
+            today=local.date(),
+            early=in_time,
+            opening=opening,
         )
     if not isinstance(body, dict) or not body.get("text"):
         with db:

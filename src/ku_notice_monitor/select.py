@@ -17,7 +17,7 @@ import aiohttp
 
 from . import interests, majors
 from .brief import brief, quoted
-from .deadline import conflict, find_deadline, tidy
+from .deadline import act_by, conflict, find_deadline, find_opening, is_day, tidy
 from .grade import possible
 from .revise import STORED_LEN, change_since, what_changed
 from .store import KST, delivery_due
@@ -511,7 +511,7 @@ def _grounded(value: str, text: str) -> bool:
 
 
 def local_facts(n: Notice) -> Facts:
-    return Facts(brief(n.title, n.body), find_deadline(n.title, n.body, n.published))
+    return Facts(brief(n.title, n.body, n.published), find_deadline(n.title, n.body, n.published))
 
 
 def has_subscribers(db: sqlite3.Connection) -> bool:
@@ -1481,9 +1481,14 @@ def _repost_recipients(
             continue
         if _title_news(n.title) - _title_news(row["title"]):
             continue
-        if conflict((deadline, n.published), (row["deadline"], row["published"])):
-            continue
         stored = str(db.execute("select body from posts where id=?", (row["id"],)).fetchone()["body"] or "")
+        ours, theirs = deadline, row["deadline"] or ""
+        if not is_day(ours, n.published) and not is_day(theirs, row["published"]):
+            # 마감 없이 여는 때만 있는 두 글은 여는 때를 견준다. 올린 날이 달라도 같은 날짜끼리 보게 지난 것도 센다.
+            ours = find_opening(n.title, n.body, n.published, date.min)
+            theirs = ours and find_opening(row["title"], stored, row["published"], date.min)
+        if conflict((ours, n.published), (theirs, row["published"])):
+            continue
         other = "".join(stored.split())
         if min(len(body), len(other)) >= _REPOST_MIN_BODY:
             same = _same_text(body, other)
@@ -1632,6 +1637,8 @@ def publish(
         stored = db.execute(f"select {VERSION} from posts p where id=?", (post_id,)).fetchone()
         already = _repost_recipients(db, n, f.deadline)
         copied: set[int] | None = None
+        today = datetime.fromtimestamp(now, KST).date()
+        last_day = act_by(f.deadline or "", n.title, n.body, n.published, today)
         for row in users:
             chat = int(row["chat"])
             earlier = waiting.get(chat, [])
@@ -1660,7 +1667,7 @@ def publish(
                     changes[seen["id"]] = change_since(seen, stored)
                 if not changes[seen["id"]]:
                     continue
-            due = delivery_due(now, row, f.deadline or "", n.published)
+            due = delivery_due(now, row, last_day, n.published)
             retry = max((abs(m["due"]) for m in earlier if m["attempts"]), default=0.0)
             if due > 0:
                 # 이미 보낼 차례가 된 공지를 고쳤다고 다음 요약까지 미루지 않는다.

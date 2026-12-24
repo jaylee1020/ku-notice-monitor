@@ -256,18 +256,18 @@ def test_a_correction_is_sent_even_though_the_original_was(phone):
     ],
 )
 def test_brief_picks_facts_and_skips_greetings(body, expected):
-    text = brief("장학생 모집", body)
+    text = brief("장학생 모집", body, "2026-12-20")
     assert all(line in text.split("\n") for line in expected.split("\n"))
     assert "안녕하세요" not in text and "총장상" not in text
 
 
 def test_a_body_with_only_a_link_counts_as_empty():
-    assert brief("해커톤 안내", "온라인 접수: http://contest.example.com") == ""
-    assert brief("설문 안내", "끝.https://www.konkuk.ac.kr/bbs/grad/262/1215392/artclView.do?layout=unknown") == ""
+    assert brief("해커톤 안내", "온라인 접수: http://contest.example.com", "2026-12-20") == ""
+    assert brief("설문 안내", "끝.https://www.konkuk.ac.kr/bbs/grad/262/1215392/artclView.do?layout=unknown", "") == ""
 
 
 def test_brief_is_short_and_only_quotes_the_body():
-    text = brief("장학생 모집", ("대상: 재학생 " + "아주 긴 설명 " * 40 + "\n") * 5)
+    text = brief("장학생 모집", ("대상: 재학생 " + "아주 긴 설명 " * 40 + "\n") * 5, "2026-12-20")
     assert len(text.split("\n")) <= MAX_LINES and all(len(line) <= LINE for line in text.split("\n"))
     assert text.endswith("…")
 

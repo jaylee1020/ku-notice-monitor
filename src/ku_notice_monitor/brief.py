@@ -2,6 +2,8 @@
 
 import re
 
+from .deadline import find_deadline
+
 LINE = 90
 MAX_LINES = 3
 
@@ -23,10 +25,20 @@ _LEAD_RE = re.compile(
     r"^(?:[^\w(\[{<「『‘“'\"《〈【+]+|[ㅇo](?=\s)|\(?\d{1,2}[.)](?!\d)\s*|[가나다라마바사아자차카타파하][.)]\s+)+"
 )
 _TAIL_RE = re.compile(r"\s+(?:[가나다라마바사아자차카타파하]|\d{1,2})[.)]$|\s*[(\[<]$")
+# "~ 1. 16."의 "16."은 다음 항목의 번호가 아니라 날짜다.
+_ENDS_WITH_DATE_RE = re.compile(r"(?:^|[^\d.\s]\s*|\d{4}\s*[.년]\s*)\d{1,2}\s*[.월]\s*\d{1,2}\.$")
+# 날짜 하나로 시작하고 다른 날짜가 없는 값
+_OPENING = r"^\D{0,6}(?:(?:20)?\d\d\s*[.년/-]\s*)?\d{1,2}\s*[./월-]\s*\d{1,2}(?!\d|.*\d\s*[./월]\s*\d)"
 # 이름, 줄 머리, 값에 꼭 있어야 하는 말. 표 머리글이나 "대상(大賞): 이사장상" 같은 값을 거른다.
 _LABELS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = tuple(
     (name, re.compile(rf"^(?:{words})(?:\s*\([^)]{{1,20}}\))?(?:\s*[:：]\s*|\s+|$)(?P<value>.*)$"), re.compile(needs))
     for name, words, needs in (
+        (
+            "신청 시작",
+            r"(?:신청|접수|모집|지원)\s*(?:기간|일시|일정)",
+            rf"{_OPENING}[^~∼～–]*(?:부터|오픈|시작|선착순|이후|[~∼～]\s*(?:$|[가-힣]))(?!.*\d\s*(?::|시(?!간)))",
+        ),
+        ("신청 시작", r"(?:신청|접수|모집|지원)\s*(?:시작|오픈)(?:\s*(?:일시?|시간))?", rf"{_OPENING}.*$"),
         (
             "대상",
             r"(?:(?:지원|신청|참여|참가|모집|선발|교육|추천|응모|이수|접수)\s*)?(?:대상(?:자)?|자격(?:\s*요건)?)",
@@ -82,7 +94,8 @@ def _bare(text: str) -> str:
 
 
 def _lines(title: str, body: str) -> list[str]:
-    text = body.replace("\xa0", " ")
+    # 빈칸이 길게 이어지면 줄을 나누는 데 오래 걸린다. 두 칸은 항목 사이를 뜻하기도 해서 남긴다.
+    text = re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]{2,}", "  ", body.replace("\xa0", " ")))
     for pattern, new in _BREAKS:
         text = pattern.sub(new, text)
     name = _bare(title)
@@ -90,7 +103,8 @@ def _lines(title: str, body: str) -> list[str]:
     core = re.sub(r"^(?:\s*\[[^\]]*\])+\s*|\s*\([^()]*\)\s*$", "", title).strip()
     result = []
     for raw in text.split("\n"):
-        line = _TAIL_RE.sub("", " ".join(_LEAD_RE.sub("", raw.strip()).split()))
+        line = " ".join(_LEAD_RE.sub("", raw.strip()).split())
+        line = line if _ENDS_WITH_DATE_RE.search(line) else _TAIL_RE.sub("", line)
         if core and line.startswith(core):
             line = _LEAD_RE.sub("", line[len(core) :].strip())
         bare = _bare(line)
@@ -100,7 +114,7 @@ def _lines(title: str, body: str) -> list[str]:
     return result
 
 
-def _facts(lines: list[str]) -> list[str]:
+def _facts(lines: list[str]) -> dict[str, str]:
     found: dict[str, str] = {}
     for i, line in enumerate(lines):
         for name, pattern, needs in _LABELS:
@@ -112,17 +126,22 @@ def _facts(lines: list[str]) -> list[str]:
                 value = lines[i + 1]
             # "대상자 발표"나 "장학금 신청 안내"처럼 이름표가 아닌 문장은 콜론이 없다.
             labeled = re.match(r"^[^:：]{2,24}[:：]", line) or not m["value"]
-            whole = not re.search(r"[,(:：]$|(?:후|및|또는|시)$", value)
+            whole = not re.search(r"[,(:：]$|(?:후|및|또는|(?<!상)시)$", value)
             if labeled and whole and needs.search(value) and not _POOR_RE.search(value):
                 found[name] = value
             break
-    return [f"{name}: {found[name]}" for name, *_ in _LABELS if name in found]
+    return found
 
 
-def brief(title: str, body: str) -> str:
+def brief(title: str, body: str, published: str) -> str:
     """세 줄까지. 읽을 본문이 없으면 빈 글자."""
     lines = _lines(title, body)
-    facts = _facts(lines)[:MAX_LINES]
+    found = _facts(lines)
+    # 마감 없이 여는 때만 있는 신청. 마감이 있으면 카드의 마감 줄에 나온다.
+    if "신청 시작" in found and find_deadline(title, body, published):
+        del found["신청 시작"]
+    order = dict.fromkeys(name for name, *_ in _LABELS)
+    facts = [f"{name}: {found[name]}" for name in order if name in found][:MAX_LINES]
     rich = [line for line in lines if not _POOR_RE.search(line)]
     if len(facts) < 2:
         used = _bare(" ".join(facts))

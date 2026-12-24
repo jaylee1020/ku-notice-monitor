@@ -1,5 +1,6 @@
 """Plain-text messages and buttons for private Telegram chats."""
 
+import re
 import sqlite3
 from datetime import date, datetime, timedelta
 
@@ -67,14 +68,20 @@ def card(
     reason: str,
     today: date | None = None,
     early: bool = False,
+    opening: str = "",
 ) -> dict:
-    """early: 요약으로 받는 학생에게 요약보다 먼저 보내는 공지."""
+    """early: 때를 놓치지 않게 요약보다 먼저 보내는 공지. opening: 여는 날에 맞춰 보낼 때 그날."""
     lines = [f"📌 {title[:240]}", f"{board} · {published or '날짜 미상'}"]
+    left = time_left(deadline, published or "", today or datetime.now(KST).date()) if deadline else ""
     if deadline:
-        left = time_left(deadline, published or "", today or datetime.now(KST).date())
         lines.append(f"⏰ 마감 · {deadline[:100]}{left}")
-        if early and "지났어요" not in left:
-            lines.append("마감이 가까워 요약보다 먼저 보내요.")
+    if early and opening:
+        day = re.search(r"(\d+)월 (\d+)일", opening)
+        if not day or not re.search(rf"신청 시작:.*(?<!\d)0?{day[1]}\s*[./월-]\s*0?{day[2]}(?!\d)", summary):
+            lines.append(f"🗓 신청 시작 · {opening}")
+        lines.append("신청이 열리는 날에 맞춰 요약보다 먼저 보내요.")
+    elif early:
+        lines.append("마감이 가까워 요약보다 먼저 보내요.")
     if summary and summary.strip() != title.strip():
         lines.extend(["", summary[:900]])
     else:
@@ -163,7 +170,7 @@ def notification_check(user: sqlite3.Row, registered: bool) -> dict:
     else:
         reason = "설정한 조건에 맞는 새 공지가 있을 때만 보내드려요."
         if user["mode"] in ("daily", "weekly"):
-            reason += " 요약 시각에 모아서 보내고, 요약 날이나 그 전에 마감하는 공지는 바로 보내요."
+            reason += " 요약 시각에 모아서 보내고, 요약 날이나 그 전에 마감하거나 신청이 열리는 공지는 바로 보내요."
         start, end = user["start"], user["end"]
         hour = datetime.now(KST).hour
         if start is not None and end is not None and (hour - start) % 24 < (end - start) % 24:
