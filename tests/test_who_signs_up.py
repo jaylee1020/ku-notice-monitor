@@ -273,6 +273,14 @@ def test_second_major_corrected_in_the_year_answer(chat, typed, major):
     assert f"학과: {major}\n" in chat.send(typed) + "\n"
 
 
+@pytest.mark.parametrize("first", ["복수전공은 경영, 주전공은 컴공", "컴공(복전 경영)", "컴공, 경영, 통계"])
+def test_unclear_correction_asks_for_every_major_again(chat, first):
+    """어느 쪽이 복수전공이었는지 짐작하다가 주전공을 지우면 안 된다."""
+    chat.send(first)
+    assert "[1/5]" in chat.send("아니, 복전은 경제")
+    assert "학과: 컴퓨터공학부, 경제학과\n" in chat.send("컴공, 복수전공 경제") + "\n"
+
+
 def test_label_alone_is_not_a_department(chat):
     assert "학과: 컴퓨터공학부\n" in chat.send("컴공, 복수전공") + "\n"
     assert "학과: 컴퓨터공학부, 경영학과\n" in chat.send("경영, 복수전공") + "\n"

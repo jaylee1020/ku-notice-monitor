@@ -22,7 +22,7 @@ PT = ZoneInfo("America/Los_Angeles")
 REQUIRED_V2_TABLES = frozenset({"people", "posts", "mail", "receipts", "cursor_state"})
 MIN_V2_SCHEMA_VERSION = 200
 BOARD_DOWN_SEC = 86400
-UNREAD_PAGES = 5  # 이어서 이만큼 본문을 못 읽으면 글 하나의 문제가 아니다.
+UNREAD_PAGES = 3  # 한 게시판에서 이어서 이만큼 본문을 못 읽으면 글 하나의 문제가 아니다.
 DEFAULT_MAX_STALE_SEC = 2400
 ALERT_AGAIN_SEC = 86400
 DEFAULT_BACKUP_KEEP = 7
@@ -520,9 +520,11 @@ def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
             hours = int((time.time() - since) // 3600)
             issues.append(f"‘{board.get('name')}’ 게시판을 {hours}시간째 읽지 못했습니다. 주소가 바뀌었는지 확인하세요")
     unread = heartbeat.get("unread_pages")
-    if isinstance(unread, int) and unread >= UNREAD_PAGES and not issues:
+    blind = [name for name, count in unread.items() if count >= UNREAD_PAGES] if isinstance(unread, dict) else []
+    if blind and not issues:
+        where = f"게시판 {len(blind)}개" if len(blind) > 3 else ", ".join(f"‘{name}’" for name in blind) + " 게시판"
         issues.append(
-            f"공지 {unread}건의 본문을 이어서 읽지 못해 마감과 대상 없이 보내고 있습니다. "
+            f"{where}에서 공지 본문을 이어서 읽지 못해 마감과 대상 없이 보내고 있습니다. "
             "학교가 공지 페이지를 바꿨거나 막았는지 브라우저와 견줘 보세요"
         )
     if walled:

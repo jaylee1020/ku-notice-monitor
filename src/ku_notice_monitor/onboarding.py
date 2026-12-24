@@ -119,20 +119,28 @@ def _said_year(text: str, major: str = "") -> str:
     return f"{found[1]}학년" if found else text
 
 
-def _other_major(text: str, major: str) -> str:
-    """앞에서 답한 학과(major)를 고치는 말이면 고친 학과. "컴공 3학년"처럼 다른 말이 섞이면 고치지 않는다."""
+def _other_major(text: str, major: str) -> str | None:
+    """앞에서 답한 학과(major)를 고치는 말이면 고친 학과. "컴공 3학년"처럼 다른 말이 섞이면 고치지 않는다(None).
+
+    어느 학과를 바꾸려는지 알 수 없으면 빈 글자.
+    """
     text, denied = re.subn(r"^(?:아니?|아니요|아뇨)[\s,.]+", "", text)
     words = [w for w in re.split(r"[\s,，/+&()（）\[\]:]+", text) if w]
     second = [bool(_SECOND_RE.fullmatch(w)) for w in words]
     if not words or not all(is_label or majors.parse(w) for w, is_label in zip(words, second, strict=True)):
-        return ""
+        return None
     if not _majors_in(text) - _majors_in(major):
-        return ""
+        return None
     # "복수전공은 경영이에요", "경영 복전"은 주전공을 바꾸는 말이 아니라 보태는 말이다.
     if not major or not (second[0] or 2 * sum(second) >= len(words)):
         return text
-    # "아니, 복전은 경제"는 앞에서 적은 복수전공을 고치는 말이다.
-    return f"{_normalize_major(major)[0].split(', ')[0] if denied else major}, {text}"
+    names = _normalize_major(major)[0].split(", ")
+    if denied and len(names) > 1:
+        # "아니, 복전은 경제"는 앞에서 적은 복수전공을 고치는 말이다. 어느 쪽이 복수전공이었는지 짐작하지 않는다.
+        if len(names) > 2 or re.search(r"전공|복전", major):
+            return ""
+        major = names[0]
+    return f"{major}, {text}"
 
 
 def _said_status(text: str) -> str:
@@ -547,7 +555,11 @@ def setup(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) ->
                 if group := majors.college(text, datetime.now(KST).date()):
                     draft.pop("major")
                     return show(group=group)
-                if other := _other_major(text, str(draft.get("major") or "")):
+                other = _other_major(text, str(draft.get("major") or ""))
+                if other == "":
+                    draft.pop("major")
+                    return show("주전공과 복수전공을 모두 다시 적어 주세요. 예: 컴공, 복수전공 경영")
+                if other:
                     draft["major"] = _decided(other)
                     return show(_major_heard(draft["major"]))
         if field == "status" and not button:

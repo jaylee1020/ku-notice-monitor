@@ -226,6 +226,11 @@ def test_health_notices_that_notices_have_lost_their_text(tmp_path):
     """학교가 공지 페이지 모양을 바꾸면 게시판은 모두 멀쩡한데 마감 없는 알림만 나간다."""
     path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
     connect(str(path)).close()
-    for unread, healthy in ((4, True), (5, False)):
+
+    def issues(unread: dict[str, int]) -> list[str]:
         write_heartbeat(beat, {"boards_ok": 44, "boards_failed": 0, "unread_pages": unread})
-        assert health_check(path, heartbeat_path=beat)["ok"] == healthy
+        return health_check(path, heartbeat_path=beat)["issues"]
+
+    assert issues({"철학과": 2, "경영학과": 1}) == []
+    assert "‘경영학과’ 게시판에서" in issues({"철학과": 2, "경영학과": 3})[0]
+    assert "게시판 5개에서" in issues({f"학과{i}": 3 for i in range(5)})[0]

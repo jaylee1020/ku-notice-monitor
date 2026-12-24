@@ -110,7 +110,7 @@ class School:
         self.error: type[Exception] = TimeoutError
         self.page_failures: dict[int, int] = {}
         self.body_waits: dict[str, int] = {}
-        self.unread_pages = 0
+        self.unread_pages: dict[str, int] = {}
         self.calls: list[str] = []
 
     def write(self, board: int, title: str, body: str = "", days_ago: int = 0) -> None:

@@ -219,6 +219,10 @@ def parse(b: dict, data: bytes) -> list[Notice]:
     return list(result.values())
 
 
+class Missing(OSError):
+    """The page is gone or needs a login. Asking again will not help."""
+
+
 class Unasked(TimeoutError):
     """The host is resting after failures, so the page was not requested at all."""
 
@@ -245,7 +249,7 @@ class Reader:
         self.page_failures: dict[int, int] = {}
         self.blocked: dict[str, int] = {}
         self.body_waits: dict[str, int] = {}
-        self.unread_pages = 0
+        self.unread_pages: dict[str, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -284,7 +288,8 @@ class Reader:
                     retry = r.headers.get("Retry-After", "")
                     if isinstance(retry, str) and retry.isdigit():
                         self.next[host] = max(self.next[host], time.monotonic() + int(retry))
-                    raise OSError(f"HTTP {r.status} ({safe_host})")
+                    gone = 300 <= r.status < 400 or r.status in (401, 404, 410)
+                    raise (Missing if gone else OSError)(f"HTTP {r.status} ({safe_host})")
                 content_length = r.headers.get("Content-Length", "")
                 if isinstance(content_length, str) and content_length.strip().isdigit():
                     if int(content_length.strip()) > MAX_BODY_BYTES:
@@ -340,11 +345,12 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         if isinstance(error, Unasked):
             raise
         waits = reader.body_waits
-        if waits.get(n.key, 0) < _BODY_RETRIES and waits.get(board, 0) < _BOARD_WAITS:
+        retry = waits.get(n.key, 0) < _BODY_RETRIES and waits.get(board, 0) < _BOARD_WAITS
+        if retry and not isinstance(error, Missing):
             waits[n.key], waits[board] = waits.get(n.key, 0) + 1, waits.get(board, 0) + 1
             raise
         waits.pop(n.key, None)
-        reader.unread_pages += 1
+        reader.unread_pages[board] = reader.unread_pages.get(board, 0) + 1
         return
     for key in (n.key, board):
         reader.body_waits.pop(key, None)
@@ -355,7 +361,7 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         tag.decompose()
     content = soup.select_one(_DETAIL_SELECTORS)
     # A new page design would leave every notice without its text, and nothing else would show it.
-    reader.unread_pages = 0 if content else reader.unread_pages + 1
+    reader.unread_pages[board] = 0 if content else reader.unread_pages.get(board, 0) + 1
     if content:
         full = _block_text(content)
         if len("".join(full.split())) >= len("".join(n.body.split())):

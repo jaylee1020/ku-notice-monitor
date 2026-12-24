@@ -1285,6 +1285,9 @@ def _is_major_board(key: str, name: str | None) -> bool:
     return key.partition(":")[0] in _MAJOR_BOARDS and name not in majors.COLLEGES
 
 
+_COLLEGE_COPY_DAYS = 3
+
+
 def _repost_recipients(
     db: sqlite3.Connection, n: Notice, deadline: str = "", one_college: bool = False
 ) -> set[int]:
@@ -1323,8 +1326,11 @@ def _repost_recipients(
             same = _same_text(body, other)
         else:
             # 학과마다 올리는 "수강신청 안내"는 제목이 같아도 서로 다른 글이다. 한쪽은 공통 게시판이어야 한다.
-            # 단과대만 등록한 학생은 어느 학과 소속도 아니다. 둘 다 그림뿐이면 옮겨 올린 단과대 소식으로 본다.
-            pictures = one_college and max(len(body), len(other)) < _REPOST_MIN_BODY
+            # 단과대만 등록한 학생은 어느 학과 소속도 아니다.
+            # 며칠 사이에 올라왔고 둘 다 그림뿐이면 옮겨 올린 단과대 소식으로 본다.
+            days = timedelta(days=_COLLEGE_COPY_DAYS)
+            close = (day - days).isoformat() <= row["published"][:10] <= (day + days).isoformat()
+            pictures = one_college and close and max(len(body), len(other)) < _REPOST_MIN_BODY
             shared = pictures or not (_is_major_board(key, row["board"]) and _is_major_board(base, n.board))
             same = len(title) >= _REPOST_MIN_TITLE and shared and key.partition(":")[0] != base.partition(":")[0]
         if same and base != n.key:

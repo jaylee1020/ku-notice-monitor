@@ -412,7 +412,7 @@ def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch, error, 
         if timeout >= 60:
             written = json.loads(beat.read_text(encoding="utf-8"))
             seen.append(written["failing_boards"])
-            assert written["unread_pages"] == 0
+            assert written["unread_pages"] == {}
             school.broken.clear()
             if len(seen) == 2:
                 stop.set()
@@ -458,6 +458,17 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (INFO, "행사 취소\n" + INFO, "취소"),
         (INFO, INFO.replace("장소: 학생회관 201호\n", ""), "빠졌어요"),
         ("", INFO, "원문에서 확인"),
+        # 받을 수 있는 사람이 바뀌면 짧아도 알린다. 조사만 바뀐 것은 알리지 않는다.
+        (INFO, INFO.replace("재학생", "재학생 및 휴학생"), "재학생 및 휴학생"),
+        (INFO, INFO.replace("재학생", "휴학생"), "휴학생"),
+        (INFO.replace("재학생", "재학생, 휴학생"), INFO, "“대상: 재학생”"),
+        (INFO.replace("재학생", "재학생은"), INFO.replace("재학생", "재학생이"), ""),
+        # 중요한 말이 빠지고 다른 말이 붙었으면 빠진 말도 적는다.
+        (
+            INFO.replace("장소", "졸업예정자도 신청 가능\n장소"),
+            INFO.replace("긴 글이에요. ", "긴 글이에요. 많은 관심 바랍니다. ", 1),
+            "졸업예정자도 신청 가능",
+        ),
     ],
 )
 def test_what_changed_in_the_body(old, new, expected):
@@ -477,6 +488,9 @@ def test_change_note_says_what_the_number_is_about():
     assert "선발인원: 4명" in both and "12학점 이상" in both
     long = body.replace("나누어 지급하며", "나누지 않고 한꺼번에 학생 본인 계좌로 지급하며").replace("3명", "4명")
     assert "선발인원: 4명" in note(body, long)
+    # 가까운 두 곳을 보여 줄 때 같은 말을 되풀이하지 않는다.
+    when = "신청: 10월 1일, 장소는 학생회관 본관 301호"
+    assert note(when, when.replace("1일", "5일").replace("301", "302")).count("장소는") == 1
     # 바뀌지 않은 옆의 숫자 때문에 말투만 고친 곳이 먼저 나오면 안 된다.
     room = "장소는 학생회관 301호 앞이에요\n일정은 12월 중순 예정이에요\n서류는 온라인으로 받아요"
     fixed = room.replace("앞이에요", "앞입니다").replace("예정이에요", "예정입니다")
