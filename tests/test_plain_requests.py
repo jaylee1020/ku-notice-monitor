@@ -83,11 +83,23 @@ def chat():
         ("안 울려요", "지금 테스트 받기"),
         ("알림 소리가 안 나요", "지금 테스트 받기"),
         ("알림 소리가 안 울려요", "지금 테스트 받기"),
+        ("시험기간엔 꺼줘", "일시정지"),
+        ("주말엔 쉬고 싶어", "일시정지"),
+        ("매일 아침 9시에", "✓ 즉시 알림"),
+        ("매일 저녁 7시에 받을래요", "✓ 즉시 알림"),
+        ("받은 공지 목록", "맞춤 공지 보기"),
+        ("지난 알림 다시 보여줘", "맞춤 공지 보기"),
+        ("알림 기록", "맞춤 공지 보기"),
+        ("공지 목록 보여줘", "✓ 7일"),
+        ("새 글 보여줘", "✓ 7일"),
+        ("뭐 있어", "✓ 7일"),
+        ("버튼이 안 눌려", "알림이 안 와요"),
+        ("문의하기", "알림이 안 와요"),
     ],
 )
 def test_requests_open_the_matching_screen(chat, said, expected):
     before = dict(chat.row())
-    assert "공지가 없어요" not in chat.send(said)
+    assert "저장된 공지가 없어요" not in chat.send(said)
     assert expected in chat.buttons(), chat.buttons()
     after = dict(chat.row())
     for field in ("profile", "state", "mode", "draft"):
@@ -128,6 +140,11 @@ def test_requests_open_the_matching_screen(chat, said, expected):
         "취업 빼고 다",
         "취업 추가 모집",
         "수강신청 추가하고 싶은데 방법",
+        "매일 장학금",
+        "시험기간 도서관",
+        "주말",
+        "지난 공지 장학금",
+        "문의 전화",
     ],
 )
 def test_words_that_look_for_notices_are_still_searched(words):
@@ -322,3 +339,153 @@ def test_an_unclear_year_is_asked_again(unclear):
         chat.send("edit", button=True)
         chat.send("컴공")
         assert "[2/5]" in chat.send(unclear)
+
+
+@pytest.mark.parametrize(
+    ("asked", "found"),
+    [
+        # 말끝은 찾을 말이 아니다.
+        ("다전공 신청하고 싶은데", "다전공 신청"),
+        ("다전공 신청하려면 어떻게 해요", "다전공 신청"),
+        ("재입학하려면", "재입학 시행"),
+        ("재입학 관심있어요", "재입학 시행"),
+        ("다전공 신청 어떻게 해야 해요", "다전공 신청"),
+        ("다전공 신청할 수 있을까요", "다전공 신청"),
+        ("다전공 신청 자격이 뭐예요", "다전공 신청"),
+        ("다전공 신청기간 언제인지 알려줘", "다전공 신청"),
+        ("이번주 마감 다전공 신청하고 싶은데", "다전공 신청"),
+        ("다전공 신청 마감됐어?", "다전공 신청"),
+        # 학교는 다르게 부른다.
+        ("복수전공", "다전공 신청"),
+        ("복수전공 신청하고 싶은데", "다전공 신청"),
+        ("졸업식 언제야?", "학위수여식"),
+        ("겨울방학 특강", "동계 특강"),
+        ("교외장학금", "우양재단"),
+        ("마감 언제야", "마감이 가까운 공지"),
+        # 무엇을 찾는지 말하지 않았다.
+        ("이거 신청 어떻게 해", ""),
+        ("어떻게 하는 거예요", ""),
+    ],
+)
+def test_the_way_students_ask_finds_the_notice(chat, asked, found):
+    add(chat.db, "234:21", "1학기 다전공 신청 안내", "학사공지", 2)
+    add(chat.db, "234:22", "제140회 학위수여식 안내", "학사공지", 2)
+    add(chat.db, "234:24", "마감이 가까운 공지", "학사공지", 1)
+    add(chat.db, "234:23", "동계 특강 안내", "학생생활", 2)
+    add(chat.db, "235:21", "[교외] 우양재단 장학금", "장학공지", 2)
+    vague = "다전공 인턴도 신청하고 싶은데 어떻게 해야 할지, 할 수 있을지 막막하다면 신청하세요. 자격이 필요 없습니다."
+    add(chat.db, "238:21", "비전 프로그램 모집", "학생생활", 1, vague)
+    soon = (TODAY + timedelta(days=2)).isoformat()
+    for title in ("1학기 다전공 신청 안내", "마감이 가까운 공지"):
+        chat.db.execute("update posts set deadline=? where title=?", (soon, title))
+    screen = chat.send(asked)
+    first = screen.partition("1. ")[2].partition("\n")[0]
+    assert found in first if found else "찾은 공지가 없어요" in screen
+
+
+def test_winter_is_not_inside_an_activity_plan(chat):
+    add(chat.db, "234:31", "동계 특강 안내", "학생생활", 3)
+    add(chat.db, "234:32", "동아리 활동계획서 제출 안내", "학생생활", 1)
+    add(chat.db, "234:39", "2026학년도동하계 계절학기 안내", "학사공지", 1)
+    for words in ("겨울방학 특강", "겨울방학 특강 뭐 있어"):
+        screen = chat.send(words)
+        assert "동계 특강" in screen and "활동계획서" not in screen, words
+    assert "동하계" in chat.send("여름방학")
+    assert "활동계획서" not in chat.send("겨울방학")
+    assert "활동계획서" in chat.send("활동계획서")
+
+
+def test_a_word_that_looks_like_an_ending_is_still_searched(chat):
+    add(chat.db, "234:33", "돼지 사육 실습생 모집", "학생생활", 3)
+    add(chat.db, "234:34", "토끼 사육 실습생 모집", "학생생활", 1)
+    add(chat.db, "234:35", "찾아가는 취업상담", "학생생활", 3)
+    add(chat.db, "234:36", "취업상담 만족도 조사", "학생생활", 1)
+    add(chat.db, "234:37", "전문가 특강", "학생생활", 3)
+    add(chat.db, "234:38", "전문 자격 특강", "학생생활", 1)
+    assert "토끼" not in chat.send("돼지 실습생")
+    assert "만족도" not in chat.send("찾아가는 취업상담")
+    assert "전문 자격" not in chat.send("전문가 특강 알려줘")
+    # 물은 것("정보", "안내")과 찾을 말이 같은 글자일 수 있다.
+    add(chat.db, "234:47", "정보 전문가 특강", "학생생활", 4)
+    assert "총 1건" in chat.send("정보 전문가 특강 알려줘")
+
+
+@pytest.mark.parametrize(
+    ("asked", "header"),
+    [
+        ("모집 공고 보여줘", "모집 공고 · 전체 기간"),
+        ("신청 마감 언제야", "7일 안에 마감"),
+        ("이번 주 마감 장학금 신청", "장학금 · 7일 안에 마감"),
+        ("지금 신청 가능한 거 뭐 있어", "신청 · 전체 기간"),
+    ],
+)
+def test_the_heading_shows_how_the_words_were_read(chat, asked, header):
+    add(chat.db, "234:43", "신청 모집 공고", "학사공지", 1)
+    add(chat.db, "235:43", "장학금 신청", "장학공지", 1)
+    chat.db.execute("update posts set deadline=?", ((TODAY + timedelta(days=2)).isoformat(),))
+    assert chat.send(asked).startswith(f"🔎 검색 · {header}\n")
+
+
+def test_closed_notices_are_not_the_ones_closing_soon(chat):
+    chat.db.execute("update posts set deadline=? where key='234:1'", ((TODAY + timedelta(days=2)).isoformat(),))
+    for words in ("마감된 공지", "어제 마감된 공지"):
+        assert "수강신청 취소" not in chat.send(words), words
+
+
+def test_the_subject_in_the_title_comes_first(chat):
+    add(chat.db, "234:44", "휴학 및 복학 안내", "학사공지", 5, "포털에서 신청")
+    add(chat.db, "234:45", "전과 시행 안내", "학사공지", 1, "휴학생도 신청할 수 있어요")
+    screen = chat.send("휴학 신청")
+    assert screen.index("휴학 및 복학") < screen.index("전과 시행")
+
+
+def test_the_second_page_keeps_every_word(chat):
+    for number in range(7):
+        add(chat.db, f"235:5{number}", f"[교외] 재단 장학금 {number}차 신청 모집 안내 공고 접수", "장학공지", 2)
+        add(chat.db, f"235:6{number}", f"[교외] 재단 장학금 {number}차 신청 모집 안내 공고", "장학공지", 2)
+    first = chat.send("교외장학금 신청 모집 안내 공고 접수")
+    assert "총 7건" in first
+    assert "총 7건" in chat.tap("다음 ▶")
+
+
+def test_received_notices_are_the_ones_that_were_sent(chat):
+    db = chat.db
+    for number, title in enumerate(("바로 받은 공지", "요약으로 받은 공지", "아직 안 보낸 공지", "남이 받은 공지")):
+        add(db, f"234:4{number}", title, "학사공지", 3)
+    add(db, "catchup:1", "놓친 공지 요약", "", 1)
+    ids = {title: post for post, title in db.execute("select id,title from posts")}
+    me = chat.row()["chat"]
+    mail = [
+        (me, ids["바로 받은 공지"], 200.0, None),
+        (me, ids["놓친 공지 요약"], 100.0, None),
+        (me, ids["요약으로 받은 공지"], None, ids["놓친 공지 요약"]),
+        (me, ids["아직 안 보낸 공지"], None, None),
+        (me + 1, ids["남이 받은 공지"], 300.0, None),
+    ]
+    db.executemany("insert into mail(chat,post,sent,bundled) values(?,?,?,?)", mail)
+    # 보내기 전에 고쳐진 공지. 고쳐진 것만 보냈다.
+    add(db, "234:46", "고치기 전 공지", "학사공지", 3)
+    add(db, "234:46#rev:1", "고친 공지", "학사공지", 3)
+    ids = {title: post for post, title in db.execute("select id,title from posts")}
+    mail = [(me, ids["고친 공지"], 90.0, None), (me, ids["고치기 전 공지"], None, ids["고친 공지"])]
+    db.executemany("insert into mail(chat,post,sent,bundled) values(?,?,?,?)", mail)
+    screen = chat.send("지난 알림 다시 보여줘")
+    assert "공지 3건" in screen and "고치기 전" not in screen
+    assert screen.index("바로 받은 공지") < screen.index("요약으로 받은 공지")
+    assert "아직 안 보낸" not in screen and "남이 받은" not in screen and "놓친 공지" not in screen
+
+
+def test_my_department_means_the_one_i_registered(chat):
+    for words in ("내 학과 공지", "우리 학과 공지", "우리과 공지 보여줘"):
+        screen = chat.send(words)
+        assert "캡스톤디자인" in screen and "재입학" not in screen, words
+    # 내 학과 게시판에서 찾는다. 학과 이름이 적힌 다른 게시판의 공지가 아니다.
+    add(chat.db, "775:2", "동문 장학금 안내", "컴퓨터공학부", 30)
+    add(chat.db, "235:3", "교외 장학금 안내", "장학공지", 1, "컴퓨터공학부, 경영학과 재학생")
+    screen = chat.send("우리 과 장학금")
+    assert "동문 장학금" in screen and "교외 장학금" not in screen
+    chat.db.execute("update people set profile=json_set(profile, '$.major', '컴퓨터공학부/경영학과')")
+    assert "캡스톤디자인" in chat.send("내 학과 공지")
+    # 학과 게시판에 없으면 학과 이름이 적힌 다른 공지라도 보여 준다.
+    add(chat.db, "235:4", "근로장학생 모집", "장학공지", 1, "컴퓨터공학부 재학생")
+    assert "근로장학생" in chat.send("우리 과 근로장학생")
