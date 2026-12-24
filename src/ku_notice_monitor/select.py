@@ -906,6 +906,8 @@ def _in_full(text: str) -> str:
     text = re.sub(graduating, "졸업생·졸업예정자", text)
     text = re.sub(r"졸업\s+예정(?=\s?(?:자|생|인|학생))|예비\s?졸업(?=[자생])", "졸업예정", text)
     text = text.replace("졸업예정생", "졸업예정자")
+    # "1학년 과정을 마친 재학생"은 1학년이 아니다. 몇 학년인지 알 수 없으니 학년으로 막지 않는다.
+    text = re.sub(r"[1-6]학년\s*(?:과정)?(?:을|를)?\s*(?:마친|이수한|수료한)", " ", text)
     # "석·박사 재학생"의 재학생은 학부생이 아니다. "석·박사통합연계과정"은 학부생이 지원하는 제도다.
     text = _SHORT_COLLEGE_RE.sub(lambda m: majors.COLLEGE_ALIASES[m[1]] + (" 학생" if m["student"] else ""), text)
     masters = r"(?<![가-힣·/,])(?:대학원\s?)?(?:석\s?[·ㆍ/,]?\s?박사|석사|박사)\s?(?:과정)?\s?(?:재학|재적|과정)?생"
