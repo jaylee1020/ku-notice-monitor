@@ -59,6 +59,19 @@ def chat():
         ("안녕하세요!", "공지 검색"),
         ("고마워 ㅠㅠ", "공지 검색"),
         ("새 공지 있어?", "검색어 입력"),
+        ("개인정보 지워줘", "구독 해지"),
+        ("제 정보 다 삭제해주세요", "구독 해지"),
+        ("공지 너무 많아", "일시정지"),
+        ("밤에는 보내지마", "일시정지"),
+        ("이런 공지 그만 보내", "제외할 단어 추가"),
+        ("이런 거 안 받을래요", "제외할 단어 추가"),
+        ("왜 이 공지가 왔어?", "한 항목 수정"),
+        ("3학년 됐어", "한 항목 수정"),
+        ("전과했어 경영으로", "한 항목 수정"),
+        ("취업 빼줘", "한 항목 수정"),
+        ("장학금 관심 추가", "한 항목 수정"),
+        ("공모전만 받고 싶어", "한 항목 수정"),
+        ("아이폰인데 알림이 안 울려", "지금 테스트 받기"),
     ],
 )
 def test_requests_open_the_matching_screen(chat, said, expected):
@@ -87,6 +100,16 @@ def test_requests_open_the_matching_screen(chat, said, expected):
         "공지 있나요 장학금",
         "감사위원 모집",
         "쉬는 날",
+        "장학금 추가 모집",
+        "장학금 보내줘",
+        "인턴만",
+        "3학년",
+        "3학년 전공배정",
+        "개인정보 교육",
+        "졸업했는데 증명서 발급",
+        "주말 특강",
+        "이 공지",
+        "공지 많은 게시판",
     ],
 )
 def test_words_that_look_for_notices_are_still_searched(words):
@@ -152,6 +175,9 @@ def test_closing_soon_uses_the_deadline_not_the_posting_day(chat):
     soon = ["오늘까지", "닷새 뒤"]
     for words in ("마감 임박한 공지", "이번 주 마감", "곧 마감되는 공지 알려줘"):
         assert re.findall(r"\d\. (\S+ ?\S*) 장학", chat.send(words)) == soon, words
+    closing("235:15", "열흘 뒤 장학", 10)
+    for words in ("다음 주 마감", "다음주까지 장학"):
+        assert re.findall(r"\d\. (\S+ ?\S*) 장학", chat.send(words)) == [*soon, "열흘 뒤"], words
     chat.send("/search")
     assert re.findall(r"\d\. (\S+ ?\S*) 장학", chat.tap("7일 안에 마감하는 공지")) == soon
 
