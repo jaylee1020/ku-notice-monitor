@@ -415,6 +415,27 @@ def test_undoing_it_grade_by_grade_does_not_hide_the_deadline(label):
     assert find_deadline("수강신청 안내", body.partition("\n")[2], "2026-12-15") == BY_GRADE
 
 
+@pytest.mark.parametrize(
+    "title,body,shown",
+    [
+        ("백일장 작품 공모", "공모기간: 12. 22. ~ 12. 28.\n시상: 총장상", "12월 28일(월)"),
+        ("중간강의평가 시행 안내", "기간: 12. 22. ~ 12. 28.\n대상: 학부생", "12월 28일(월)"),
+        ("학생 만족도 설문조사", "참여 기간: 12. 22. ~ 12. 28.", "12월 28일(월)"),
+        ("서포터즈 모집", "기간: 1. 11. ~ 2. 28.", ""),
+        ("겨울 캠프 신청 안내", "기간: 1. 11. ~ 1. 16.", ""),
+        (
+            "계절학기 예비수강신청 안내",
+            "가. 기간: 12. 22.(화) 10:00 ~ 12. 28.(월) 16:00\n나. 본수강신청: 1. 4. ~ 1. 8.",
+            "12월 28일(월) 16:00",
+        ),
+        ("휴학 및 복학 신청 안내", "휴학 신청: ~ 1. 28. 17:00\n복학 신청: ~ 12. 28. 17:00", "12월 28일(월) 17:00"),
+        ("휴학 및 복학 신청 안내", "가. 복학 신청: ~ 12. 28. 17:00\n나. 휴학 신청: ~ 1. 28.", "12월 28일(월) 17:00"),
+    ],
+)
+def test_a_period_without_a_name_of_its_own(title, body, shown):
+    assert find_deadline(title, body, "2026-12-15") == shown
+
+
 def test_an_interview_hour_is_not_a_deadline_but_the_hours_of_sign_up_are():
     assert find_deadline("", "면접평가 일시: 12. 28.(월) 14:00부터 16:00까지", "2026-12-20") == ""
     for what in ("신청일시", "접수 일시", "설문조사 일시", "투표 일시"):

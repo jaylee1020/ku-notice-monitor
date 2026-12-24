@@ -248,6 +248,16 @@ def test_must_know_academic_notices_do_not_depend_on_interests(title, expected):
     assert readers(post(title), "철학과", "봉사") == expected
 
 
+def test_training_every_student_must_take_does_not_depend_on_interests():
+    must = "재학생은 6월 30일까지 반드시 이수해야 하며, 미이수 시 성적 열람이 제한됩니다."
+    for board in ("일반공지", "학생생활"):
+        assert readers(post("온라인 폭력예방교육 이수 안내", must, board=board), "철학과", "봉사") == STUDYING
+    # 꼭 들어야 한다는 말이 없거나 일부 학생만 듣는 교육은 관심 분야로 고른 학생에게만 간다.
+    assert readers(post("온라인 폭력예방교육 실시 안내", "많은 참여 바랍니다."), "철학과", "봉사") == []
+    assert readers(post("법정 연구실 안전교육 필수이수 안내", must), "철학과", "봉사") == []
+    assert readers(post("교직원 법정의무교육 안내", must), "철학과", "봉사") == []
+
+
 @pytest.mark.parametrize(
     "title,board",
     [

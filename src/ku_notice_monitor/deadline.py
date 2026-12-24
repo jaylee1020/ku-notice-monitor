@@ -92,7 +92,8 @@ _EVENT = (
 _NEWS_RE = re.compile(rf"[^\n]{{0,30}}(?:{_EVENT}|결과|합격|특강|시작)")
 _EVENT_RE = re.compile(rf"(?:{_EVENT}\s*(?:기간|일정|일자)|일시)\s*[\])】>]?\s*[:：]?\s*$")
 _ACTION = (
-    r"(?:신청|접수|모집|지원|제출|납부|응모|등록|추천|참가\s*신청|원서\s*접수|서류\s*접수|조사|투표|예약|시행)"
+    r"(?:신청|접수|모집|지원|제출|납부|응모|공모(?=\s*(?:기간|기한|마감|일정))|등록|추천|참가\s*신청|원서\s*접수|서류\s*접수"
+    r"|조사|투표|예약|시행)"
 )
 # "신청 기간", "서류제출기한", "지원 마감"처럼 바로 뒤에 날짜가 오는 말. "활동 기간"과 "지원기간: 1년"은 아니다.
 _LABEL_RE = re.compile(
@@ -117,6 +118,12 @@ _MINOR_LABEL_RE = re.compile(
     r"강의\s*평가|설문|신고|정정|철회|포기|취소|변경|(?:수강|신청|과목|전공)\s*변경|모집\s*(?:가[.)]|\(?1\)|①)"
 )
 _UNDO_RE = re.compile(r"(?:환불|반환|취소|철회|포기|이의)\s?\Z")
+# "강의평가 시행 안내 / 기간: 4. 5. ~ 4. 11."처럼 이름 없이 적은 기간. 모집 글의 "기간"은 활동 기간일 때가 많다.
+_BARE_TITLE_RE = re.compile(
+    r"^(?!.*(?:모집|선발|참가|참여|채용|캠프|특강|교육|실습|시험|운영|이용|대여|점검|공사|행사|주간))"
+    r".*(?:신청|접수|제출|납부|등록|평가|설문|조사|투표|신고|응모|공모)"
+)
+_BARE_LABEL_RE = re.compile(r"(?<![가-힣] )(?<![가-힣])(?:기간|참여\s?기간|응답\s?기간)\s*[:：]\s*")
 _STRONG_LABEL_RE = re.compile(r"기간|기한|마감|종료")
 # 제목의 "(~12/28 연장)", "(12/28 마감)", "[마감 12/28]"
 _TITLE_END_RE = re.compile(r"\s*(?:마감|연장)?\s*(?:$|[)\]☆★])")
@@ -385,6 +392,11 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
     labels = list(_LABEL_RE.finditer(body))
     if _CHANGE_TITLE_RE.search(title):
         labels += _CHANGE_LABEL_RE.finditer(body)
+    if _BARE_TITLE_RE.search(title):
+        labels += _BARE_LABEL_RE.finditer(body)
+    if "예비" in title:
+        # "예비수강신청 안내"에 함께 적힌 "본수강신청: 5. 31. ~ 6. 4."는 다음 일정이다.
+        labels = [m for m in labels if not re.search(r"본\s?수강\s?\Z", body[max(0, m.start() - 5) : m.start()])]
     for label in labels:
         after = next((d for d in dates if d.start >= label.end() - 1), None)
         if after is None:
@@ -395,7 +407,11 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
         if len(between) > (40 if grades else 24 if strong else 14) or _OTHER_RE.search(between):
             continue
         # "취소기간", "설문기간", "환불 신청기간"은 신청 날짜가 따로 없을 때만 마감으로 본다.
-        minor = _MINOR_LABEL_RE.match(label[0]) or _UNDO_RE.search(body, max(0, label.start() - 6), label.start())
+        minor = (
+            label.re is _BARE_LABEL_RE
+            or _MINOR_LABEL_RE.match(label[0])
+            or _UNDO_RE.search(body, max(0, label.start() - 6), label.start())
+        )
         if grades and (group := _by_grade(body, dates, after)):
             ranked.append((2 if minor else 0, label.start(), after, group))
             continue
@@ -410,6 +426,10 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
     best, group = min(ranked, key=lambda r: r[:2])[2:] if ranked else (None, [])
     if group:
         return BY_GRADE, group
+    if best and re.search(r"휴학.*복학|복학.*휴학", title):
+        # "휴학 신청: ~ 9. 28. / 복학 신청: ~ 9. 3." 늦은 날만 보여 주면 복학할 학생이 놓친다.
+        kinds = [r[2] for r in ranked if re.search(r"[휴복]\s?학\s?\Z", body[max(0, r[1] - 4) : r[1]])]
+        best = min([best, *kinds], key=lambda found: found.day)
 
     # 3. 그 밖의 "12월 31일까지"
     last = best or next((d for d in dates if d.until and not event(d)), None)

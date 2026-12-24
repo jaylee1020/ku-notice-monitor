@@ -289,7 +289,7 @@ MAJORS: tuple[Major, ...] = (
     ),
 )
 COLLEGES = frozenset(c for m in MAJORS for c in m.colleges)
-_COLLEGE_NAMES = {
+COLLEGE_ALIASES = {
     **{short: c for c in COLLEGES for short in (c, c.replace("대학", "대"))},
     "공대": "공과대학",
     "사회대": "사회과학대학",
@@ -330,13 +330,13 @@ def named(word: str) -> Major | None:
 
 
 def college_named(word: str) -> str:
-    return _COLLEGE_NAMES.get(_key(word), "")
+    return COLLEGE_ALIASES.get(_key(word), "")
 
 
 def college(answer: str, today: date) -> str:
     """"공대생이에요", "사범대학 3학년"처럼 단과대만 말했으면 그 이름. 고를 학과가 있는 단과대만 본다."""
     said = re.sub(r"(?:[1-6]학년)?(?:재학생|학생|재학중|생)?(?:입니다|이?에요|예요|이요|요)?[.!~]*$", "", _key(answer))
-    name = _COLLEGE_NAMES.get(said, "")
+    name = COLLEGE_ALIASES.get(said, "")
     now = {college for _, college in offered(today)}
     if name not in now:
         # 3월부터 "생명대"는 융합생명과학대학이다.
