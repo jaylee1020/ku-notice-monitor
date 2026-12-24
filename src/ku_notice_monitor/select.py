@@ -202,11 +202,23 @@ _BLOCK_END_RE = re.compile(
     r"제출\s*서류|선발\s*(?:일정|절차|방법|기준)|장학\s*(?:내용|금액)|혜택|문의"
 )
 _AIMED_AT_RE = re.compile(r"([^\n.]{2,40}?)(?:을|를)?\s*대상으로")
+# 제목의 "신입생 대상 수강신청 안내"
+_TITLE_FOR_RE = re.compile(r"([^\n:：;\[\]]{2,40}?)\s*대상(?![가-힣:：]|\s*및)")
 _LIMIT_RE = re.compile(r"(?:지원|신청|참여|선발)\s*(?:제한|제외)\s*(?:대상|자)?\s*[:：]\s*([^\n※]{1,80})")
 _QUOTA_RE = re.compile(r"(?:선발|모집)\s*인원[^\n]{0,60}?(?:[1-6]학년\s*(?:각\s*)?\d+\s*명[^\n]{0,8}?)+")
 _PERSON = (
     r"(?:졸업예정(?:자)?|(?:졸업)?유예(?:학생|자|생)|졸업(?:생|자)|수료(?:생|자)|재학생|휴학(?:생|자)|복학(?:생|자)|"
     r"신입생|편입생|대학원생|[1-6]학년(?:생)?(?!\s*도))"
+)
+# 조기졸업을 하려는 학생. 프로필로는 알 수 없고, "졸업예정자"나 "졸업자"로 읽으면 엉뚱한 사람을 막는다.
+_EARLY = r"조기\s*졸업\s*(?:대상|예정|신청|희망)?\s*(?:자|생)"
+_EARLY_EXCLUDED_RE = re.compile(
+    rf"(?:{_PERSON}\s*(?:[,·ㆍ/]|및|또는)\s*)*{_EARLY}(?:\s*(?:[,·ㆍ/]|및|또는)\s*(?:{_EARLY}|{_PERSON}))*\s*{_NEGATED}"
+)
+# 프로필로 알 수 없는 사람. "1학년 및 전과 희망자"처럼 함께 부르면 학년만으로 막지 못한다.
+_UNKNOWN_PERSON = r"(?:전과|재입학|다전공|복수\s*전공|부전공|교환)\s*(?:희망\s*자|희망\s*학생|학생|생)"
+_WITH_UNKNOWN_RE = re.compile(
+    rf"{_PERSON}\s*(?:및|또는)\s*{_UNKNOWN_PERSON}(?!\s*{_NEGATED})|{_UNKNOWN_PERSON}\s*(?:및|또는)\s*{_PERSON}(?!\s*{_NEGATED})"
 )
 _PERSON_LIST_RE = re.compile(rf"({_PERSON}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON})+)\s*{_NEGATED}")
 _SEMESTER = (
@@ -225,9 +237,12 @@ _NOISE_RE = re.compile(
 _SCHOOL_YEAR_RE = re.compile(
     r"(?:초등(?:학교|학생)?|(?:중|고등|중고등)(?:학교|학생))\s*(?:[1-6](?:학년)?\s*[~∼～,·-]\s*)*[1-6]\s*학년"
 )
-_GRADUATE_RE = re.compile(r"대학원(?:생|\s*(?:재학|재적|신입|입학|과정|연구))|석사|박사")
-# "대학원 ○○ 계약학과 신입생". "대학원생 및 학부 신입생"의 신입생은 학부 1학년이다.
-_GRADUATE_ENTRANT = r"(대학원(?!생)(?:(?!학부|및)[^;,·/\n]){0,40}?)신입생"
+# "석사과정 진학 희망자"는 아직 학부생이다.
+_GRADUATE_RE = re.compile(
+    r"대학원(?:생|\s*(?:재학|재적|신입|입학|과정|연구))|(?:석사|박사)(?![^,.;\n]{0,6}(?:진학|희망|관심))"
+)
+# "대학원 ○○ 계약학과 신입생". "대학원생 및 학부 신입생"의 신입생은 학부 1학년이다. "융합학부"의 학부는 이름이다.
+_GRADUATE_ENTRANT = r"(대학원(?!생)(?:(?!(?<![가-힣])학부)[^;\n]){0,40}?)신입생"
 # 본문이 대상을 따로 적어도 제목만으로 대학원생의 일임을 알 수 있는 글.
 _GRADUATE_TITLE_RE = re.compile(
     r"^(?!.*졸업\s*논문).*학위\s*(?:청구\s*)?논문|대학원\s*(?:지도\s*교수|복지\s*장학)|"
@@ -257,12 +272,19 @@ _CEREMONY_RE = re.compile(r"학위\s*수여\s*식|졸업식")
 _SCHOOL_BOARDS = {"학사공지", "일반공지"}
 _TO_DO_RE = re.compile(r"안내|신청|접수|조회|제출|발급|일정|배포|배부")
 _LEAVING_RE = re.compile(r"(?<!조기)(?<!조기\s)졸업(?!생|\s*(?:작품|전시|연주|후|이후))|학위\s*수여|취득\s*학점\s*확인")
+# 신입생을 맞이하고 도울 사람을 찾는 글과 졸업생이 와서 이야기하는 자리. 그 사람들에게 하는 말이 아니다.
+_NOT_THE_READER_RE = re.compile(
+    r"신입생(?=[^,.;:\n]{0,15}?"
+    r"(?:멘토(?!링)|튜터(?!링)|도우미|스태프|스탭|서포터즈|기획단|집행부|운영진|준비\s*위원|봉사자|맞이))"
+    r"|졸업생(?=(?:(?!대상)[^,.;:\n]){0,12}?(?:초청|멘토|선배|인터뷰|강연|특강|만남))"
+)
 _NEWCOMER_RE = re.compile(
     r"(?:신\s*[,·ㆍ/(]?\s*편?\s*\)?\s*입\s*(?:생|학생)|새내기)"
     r"(?!\s*(?:추가\s*)?(?:모집|선발|충원|입학\s*전형))"
 )
 _TUITION_RE = re.compile(
-    r"^(?!.*(?:계절|심의|위원|확인서|증명|영수증|환불|반환)).*(?:등록금|수업료)[^,]{0,12}?(?:납부|고지|등록)"
+    r"^(?!.*(?:계절|심의)).*(?:등록금|수업료)[^,]{0,12}?(?:납부|고지|등록)(?!\s*(?:확인|증명|영수증|내역))"
+    r"|미등록.{0,8}제적|미등록자"
 )
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
 _REPOST_WINDOW_DAYS = 30
@@ -736,7 +758,7 @@ def _parse_statuses(target: str, *, required: bool = False) -> tuple[set[str], s
     """Return (allowed, excluded). With required=True, ignore words that are not a condition on the
     reader: students still enrolled are the ones who file a "휴학 신청", and "재학증명서" is a document."""
     excluded: set[str] = set()
-    on_leave, enrolled = "휴학(?:생|자)?", "재학(?:생)?"
+    on_leave, enrolled, deferred = "휴학(?:생|자)?", "재학(?:생)?", "졸업유예"
     if required:
         action = (
             r"(?:\s*[,·ㆍ/및]\s*[가-힣]*[휴복]학)*\s*"
@@ -744,8 +766,9 @@ def _parse_statuses(target: str, *, required: bool = False) -> tuple[set[str], s
         )
         on_leave = rf"휴학(?:생|자|(?!{action}))"
         enrolled = r"재학(?:생|(?!\s*증명))"
+        deferred = rf"졸업유예(?!{action})"
     token_pat = (
-        r"(?:학부\s*)?(?:졸업예정(?:자)?|(?:졸업)?유예(?:자|학생|생)|졸업유예|졸업(?:생|자)|"
+        rf"(?:학부\s*)?(?:졸업예정(?:자)?|(?:졸업)?유예(?:자|학생|생)|{deferred}|졸업(?:생|자)|"
         rf"수료(?:생|자)|복학(?:예정)?(?:생|자)|{enrolled}|{on_leave})"
     )
 
@@ -819,9 +842,17 @@ def _plain_people(text: str, school_year: int, *, title: bool = False) -> str:
     """대상을 가리키는 말처럼 보이지만 아닌 말을 읽기 전에 풀어 둔다."""
     text = re.sub(r"새내기|신입\s*학생", "신입생", text)
     text = re.sub(r"신\s*\(\s*편\s*\)\s*입", "신편입", text)
-    # "조기졸업대상자 제외"는 졸업예정자를 막지 않는다. 조기졸업 여부는 프로필로 알 수 없다.
-    text = re.sub(rf"조기\s*졸업\s*(?:대상|예정|신청|희망)?\s*(?:자|생)\s*{_NEGATED}", " ", text)
-    text = re.sub(r"조기\s*졸업\s*대상\s*자", "조기졸업할 학생", text)
+    text = _NOT_THE_READER_RE.sub(" ", text)
+
+    # "조기졸업예정자 및 휴학생 제외"는 휴학생만 막는다.
+    def without_early(m: re.Match[str]) -> str:
+        rest = re.findall(_PERSON, re.sub(_EARLY, " ", m[0]))
+        return f"{', '.join(rest)} 제외" if rest else " "
+
+    text = _EARLY_EXCLUDED_RE.sub(without_early, text)
+    # "대상: 2~4학년 재학생, 휴학생 신청 불가"의 재학생은 대상이다.
+    text = re.sub(rf"((?:학년|[:：])\s*재학생)\s*,\s*(?=휴학(?:생|자)\s*{_NEGATED})", r"\1 ; ", text)
+    text = re.sub(r"조기\s*졸업\s*(?:대상|신청|희망)?\s*(?:자|생)", "조기졸업할 학생", text)
     # "졸업대상자"의 "대상"은 공지의 대상이 아니고, "미졸업자"는 졸업생이 아니다. 둘 다 졸업을 앞둔 학생이다.
     # 본문에서는 "대상: 졸업대상자"만 조건으로 읽는다. "졸업대상자의 경우 유의"는 모두에게 하는 말이다.
     asked = "" if title else r"(대상(?:자|학생)?\s*[:：][^\n.;:]{0,20}?)"
@@ -830,13 +861,14 @@ def _plain_people(text: str, school_year: int, *, title: bool = False) -> str:
     text = re.sub(r"(?:프로그램|교육|캠프|특강|연수|강좌|아카데미)\s*수료(?:생|자)", " ", text)
 
     text = re.sub(r"신입생\s*부터\s*([2-6])\s*학년", r"1~\1학년", text)
+    text = re.sub(rf"신입생\s*부터\s*(?:{_PERSON}|고학년|전\s*학년)\s*까지", "1~4학년", text)
 
-    # "2017학년도 신입생부터 적용"은 그때 들어와 지금 졸업할 학생의 이야기다. "신입생부터 재학생까지"는 아니다.
+    # "2017학년도 신입생부터 적용"은 그때 들어와 지금 졸업할 학생의 이야기다.
     def entered(m: re.Match[str]) -> str:
         return " " if m["since"] or (m["year"] and int(m["year"]) < school_year) else m[0]
 
     return re.sub(
-        r"(?:(?P<year>20\d\d)\s*학년도\s*(?:[^\s;.,]{1,8}\s+){0,2}?)?(?:신입|신편입|편입|입학)생(?P<since>\s*부터(?!.{0,15}까지))?",
+        r"(?:(?P<year>20\d\d)\s*학년도\s*(?:[^\s;.,]{1,8}\s+){0,2}?)?(?:신입|신편입|편입|입학)생(?P<since>\s*부터)?",
         entered,
         text,
     )
@@ -859,6 +891,10 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
     if not stated:
         clauses += [m[1] for m in _AIMED_AT_RE.finditer(text) if re.search(_PERSON + "|유학생|대학원", m[1])]
     blocks = [] if stated else [_BLOCK_END_RE.split(m[1])[0] for m in _AUDIENCE_BLOCK_RE.finditer(text)]
+    if not stated and not re.search(_PERSON + "|학부생", " ".join((*clauses, *blocks))):
+        aimed = _TITLE_FOR_RE.search(title_said)
+        if aimed and re.search(_PERSON, aimed[1]) and "재학생" not in aimed[1]:
+            clauses.append(aimed[1])
     graded = re.search(r"[1-6]\s*학년(?!\s*도)", " ".join((*clauses, *blocks)))
     if not stated and not graded and (quota := _QUOTA_RE.search(text)):
         clauses.append(" ".join(re.findall(r"[1-6]학년", quota[0])))
@@ -896,6 +932,8 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
     years, excluded_years = _parse_years(re.sub(_GRADUATE_ENTRANT, r"\1", target))
     states, _ = _parse_statuses(target)
     required, excluded_states = _parse_statuses(target, required=True)
+    if _WITH_UNKNOWN_RE.search(target):
+        years, required = set(), set()
     limits = clean(" ; ".join(f"{m[1].strip()} 제외" for m in _LIMIT_RE.finditer(text)))
     limits += " ; " + " ; ".join(clean(m[0]) for m in _PERSON_LIST_RE.finditer(_NOISE_RE.sub(" ", text)))
     excluded_years |= _parse_years(limits)[1]
@@ -903,9 +941,14 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
 
     # 제목의 "행정학부"는 학부생이라는 말이 아니다.
     open_title = _UNDERGRAD_RE.search(re.sub(_MAJOR_NAME, " ", title))
-    named_undergrad = _UNDERGRAD_RE.search(target) or re.search(r"[1-6]\s*학년(?!\s*도)|졸업예정", target)
-    graduate = (_GRADUATE_RE.search(target) and not _UNDERGRAD_RE.search(target)) or (
-        _GRADUATE_TITLE_RE.search(title) and not open_title and not named_undergrad
+    stated_target = target if clauses or blocks else ""
+    # "학위논문 제출, 대상: 4학년"은 학부 졸업논문이다. 제목이 대학원이라고 하면 졸업예정자도 대학원생이다.
+    named_undergrad = _UNDERGRAD_RE.search(stated_target) or (
+        re.search(r"[1-6]\s*학년(?!\s*도)|졸업예정", target) and not re.search(r"대학원|석사|박사", title)
+    )
+    graduate = not open_title and (
+        (_GRADUATE_RE.search(target) and not _UNDERGRAD_RE.search(stated_target))
+        or (_GRADUATE_TITLE_RE.search(title) and not named_undergrad)
     )
     basis = _NEXT_YEAR_RE.search(text)
     foreign_target = _FOREIGNER_RE.search(" ; ".join(clauses))
@@ -1046,6 +1089,8 @@ def _must_know(n: Notice, f: Facts, year_num: int | None, status: str) -> str:
         return "졸업을 앞둔 학생이 챙겨야 하는 공지예요."
     if year_num == 1 and 1 in a.years and _NEWCOMER_RE.search(title):
         return "신입생이 챙겨야 하는 공지예요."
+    if status == "휴학" and re.search(r"휴학|복학|제적", title):
+        return "휴학 중인 학생이 챙겨야 하는 공지예요."
     if status in ("재학", "휴학") or (status == "졸업예정" and not a.next_term):
         if _TUITION_RE.search(title):
             return "등록금 납부처럼 놓치면 안 되는 학사 공지예요."
