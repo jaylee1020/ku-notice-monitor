@@ -42,8 +42,6 @@ def _pad_right(text: str, target_width: int) -> str:
 
 def _norm_boards(raw: object) -> list[int]:
     loaded = _load_json(raw, [])
-    if not isinstance(loaded, list):
-        return []
     return [int(b) for b in loaded if isinstance(b, int) or (isinstance(b, str) and b.isdigit())]
 
 
@@ -176,8 +174,7 @@ def verify_migration(old_path: Path, new_path: Path) -> dict[str, Any]:
             expected_prof, expected_quiet, expected_mode, expected_hour = _expected_profile_and_settings(
                 u_row, colleges, has_quiet=has_quiet, has_digest=has_digest
             )
-            actual_prof_raw = _load_json(p_row["profile"], {})
-            actual_prof = actual_prof_raw if isinstance(actual_prof_raw, dict) else {}
+            actual_prof = _load_json(p_row["profile"], {})
 
             # Compare core profile fields (excluding boards, checked separately below)
             diff_fields: list[str] = []
@@ -207,7 +204,6 @@ def verify_migration(old_path: Path, new_path: Path) -> dict[str, Any]:
             raw_boards = _load_json(u_row["boards"], [])
             if (
                 isinstance(actual_boards_raw, list)
-                and isinstance(raw_boards, list)
                 and len(raw_boards) == len(expected_boards)
                 and actual_boards_raw == actual_boards == expected_boards
                 and isinstance(json.loads(u_row["boards"]), list)

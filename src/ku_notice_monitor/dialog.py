@@ -30,7 +30,7 @@ from .search import (
     run_search,
 )
 from .select import has_term
-from .store import KST, hurry, next_digest_due
+from .store import KST, _table_names, hurry, next_digest_due
 
 COMMANDS = {
     "start": "처음 시작하거나 이어서 설정하기",
@@ -581,7 +581,7 @@ def respond(db: sqlite3.Connection, user: sqlite3.Row, text: str, button: bool) 
     if (text == "/stop" and not button) or (button and text == "stop:yes"):
         # A migrated DB also holds the original tables. Re-importing after
         # deletion would restore the personal data from the offline snapshot.
-        tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+        tables = _table_names(db)
         if "users" in tables:
             if "deliveries" in tables:
                 if "outbox" in tables:

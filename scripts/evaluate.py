@@ -63,7 +63,6 @@ def load(name: str) -> dict:
 def sign_up(major: str, year: str, status: str, interests: list[str]) -> tuple[dict, str]:
     """텔레그램에서 하듯 다섯 질문에 답해 저장된 프로필과 마지막 답장을 돌려준다."""
     db = connect(":memory:")
-    reply = ""
 
     def send(text: str, button: bool = False) -> str:
         chat = {"id": 7, "type": "private"}

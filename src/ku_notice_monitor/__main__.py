@@ -10,7 +10,6 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import NoReturn
-from zoneinfo import ZoneInfo
 
 import aiohttp
 import certifi
@@ -25,7 +24,7 @@ from .messages import BOT_ABOUT, BOT_DESCRIPTION, card, time_left
 from .ops import prune_runtime_tables, setup_logging, starting_since, write_heartbeat
 from .revise import change_since, with_note, without_note
 from .select import VERSION, last_seen, previous_version, skipped
-from .store import connect, hurry
+from .store import KST, connect, hurry
 
 logger = logging.getLogger("ku_notice_monitor")
 _PRUNE_INTERVAL_SEC = 86400.0
@@ -156,7 +155,7 @@ MAX_DIGEST_LEN = 4000
 
 
 def format_digest(mode: str, items: list[dict], today: date | None = None) -> tuple[dict, list[dict]]:
-    today = today or datetime.now(ZoneInfo("Asia/Seoul")).date()
+    today = today or datetime.now(KST).date()
     prefix = "📬 이번 주 건대 맞춤 공지" if mode == "weekly" else "📬 오늘의 건대 맞춤 공지"
     reserve_header = len(f"{prefix} ({len(items)}건 · 이어서)") + 2
     selected: list[dict] = []
@@ -229,7 +228,7 @@ def _summary(db: sqlite3.Connection, mail: dict) -> str:
 
 async def drain(db: sqlite3.Connection, api: Telegram) -> bool:
     now = time.time()
-    local = datetime.fromtimestamp(now, ZoneInfo("Asia/Seoul"))
+    local = datetime.fromtimestamp(now, KST)
     hour = local.hour
     row = db.execute(
         """select m.chat,m.post,m.reason,m.attempts,m.payload,m.due,u.mode,

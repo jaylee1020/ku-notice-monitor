@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-KST = ZoneInfo("Asia/Seoul")
+from .store import KST, _table_names
+
 PT = ZoneInfo("America/Los_Angeles")
 REQUIRED_V2_TABLES = frozenset({"people", "posts", "mail", "receipts", "cursor_state"})
 MIN_V2_SCHEMA_VERSION = 200
@@ -84,9 +85,7 @@ def _redact_value(value: Any) -> Any:
         return redact_secrets(value)
     if isinstance(value, dict):
         return {str(k): _redact_value(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(v) for v in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_redact_value(v) for v in value]
     return value
 
@@ -193,10 +192,6 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
-
-
-def _table_names(db: sqlite3.Connection) -> set[str]:
-    return {str(row[0]) for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 def _backup_sort_key(path: Path, stem: str) -> tuple[int, str, int]:

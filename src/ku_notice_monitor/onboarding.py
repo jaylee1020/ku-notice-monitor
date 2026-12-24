@@ -10,17 +10,11 @@ from .brief import quoted
 from .crawl import catalog
 from .grade import school_year
 from .messages import delivery_status, reply, welcome
-from .store import KST
+from .store import KST, _load_json
 
 
 def _load_json_dict(raw: object) -> dict:
-    if not isinstance(raw, str) or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except ValueError:
-        return {}
+    return _load_json(raw, {})
 
 
 def _has_profile_info(p: dict) -> bool:

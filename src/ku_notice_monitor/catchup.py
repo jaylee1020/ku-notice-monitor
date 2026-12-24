@@ -42,9 +42,6 @@ def catchup_window_hours() -> float:
 
 
 def catchup_stale_hours() -> float:
-    raw = os.getenv("CATCHUP_STALE_HOURS")
-    if raw is None or not raw.strip():
-        return catchup_window_hours()
     return _parse_pos_float("CATCHUP_STALE_HOURS", catchup_window_hours())
 
 
