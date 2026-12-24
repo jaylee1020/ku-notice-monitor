@@ -341,8 +341,12 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
     board = n.key.partition(":")[0]
     try:
         detail, _, _ = await reader.fetch(n.url, {})
-    except (PermissionError, ValueError, Missing):
+    except (PermissionError, ValueError):
         return  # It will not be readable later either.
+    except Missing:
+        # One deleted notice is nothing. Many in a row mean that the links have moved.
+        _count_text(reader, board, False)
+        return
     except (aiohttp.ClientError, OSError, TimeoutError) as error:
         # Without its text a notice has no deadline and no eligibility, and it is never read again.
         # Notices are recorded oldest first, so stopping here loses none. A page that keeps failing must not

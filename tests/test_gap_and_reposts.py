@@ -477,6 +477,11 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (INFO, INFO.replace("적은 긴", "적지 않은 긴"), "않은"),
         (LISTED, LISTED.replace("휴학생 신청 가능", "휴학생 신청 불가능"), "불가능"),
         (LISTED, LISTED.replace("10월 1일", "10월 11일"), "10월 11일"),
+        (INFO, INFO.replace("학생회관", "상허관"), "상허관"),
+        (INFO, INFO.replace("학생회관 201호", "상허연구관 강의실"), "상허연구관 강의실"),
+        (INFO.replace("14시", "오전 10시"), INFO.replace("14시", "오후 10시"), "오후 10시"),
+        (INFO + "참가비는 무료", INFO + "참가비는 유료", "유료"),
+        (INFO, INFO.replace("재학생", "재학생과 교직원"), "교직원"),
         # 중요한 말이 빠지고 다른 말이 붙었으면 빠진 말도 적는다.
         (
             INFO.replace("장소", "졸업예정자도 신청 가능\n장소"),
@@ -519,6 +524,13 @@ def test_change_note_says_what_the_number_is_about():
     new = "제출 서류는 신청서와 함께 재학증명서와 성적증명서와 가족관계증명서와 등록금 고지서도 내야 하며 "
     new += "서류 마감 시간은 10월 5일까지"
     assert "5일까지" in note(old, new)
+
+
+def test_change_note_never_ends_in_an_empty_quote():
+    link = "자세한 내용은 https://www.konkuk.ac.kr/bbs/konkuk/1111/artclView.do?layout=" + "category" * 8 + "&page=1 참고"
+    edited = link.replace("1111", "2222").replace("page=1", "page=7")
+    change = what_changed("안내", link, "안내", edited, "2026-12-15")
+    assert change and "“”" not in change
 
 
 def test_digest_keeps_the_summary_after_a_long_change_note():

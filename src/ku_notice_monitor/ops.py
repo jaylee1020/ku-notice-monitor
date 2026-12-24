@@ -526,7 +526,7 @@ def _crawl_issues(heartbeat: dict[str, object], max_stale: int) -> list[str]:
     everywhere = isinstance(in_a_row, int) and in_a_row >= UNREAD_IN_A_ROW
     if (blind or everywhere) and not issues:
         where = ", ".join(f"‘{name}’" for name in blind) + " 게시판"
-        if everywhere or len(blind) > 3:
+        if len(blind) > 3 or (everywhere and isinstance(unread, dict) and len(unread) != 1):
             where = "여러 게시판"
         issues.append(
             f"{where}에서 공지 본문을 이어서 읽지 못해 마감과 대상 없이 보내고 있습니다. "

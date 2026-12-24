@@ -19,8 +19,11 @@ _CONTEXT = 8  # 숫자나 낱말 가운데만 바뀌어도 그 말 전체를 견
 _WEIGHTY_RE = re.compile(
     r"\d+|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
     r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|"
-    r"온라인|오프라인|비대면|대면|방문|우편|이메일"
+    r"온라인|오프라인|비대면|대면|방문|우편|이메일|"
+    r"오전|오후|[월화수목금토일]요일|이상|이하|이내|미만|초과|교직원|무료|유료"
 )
+_PLACE_RE = re.compile(r"(?:장소|위치|제출처|접수처|집결지?)\W?.{0,20}$")
+_ENDINGS_RE = re.compile(r"\W*(?:에서|으로|에|로|은|는|이|가|을|를|임|입니다|이며|예정)*\W*")
 
 
 def _squeeze(text: str) -> tuple[str, list[int]]:
@@ -102,10 +105,13 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         at_end = a2 == len(before) and b2 == len(after)
         if op == "equal" or (at_end and ((op == "insert" and old_cut) or (op == "delete" and new_cut))):
             continue
-        amount += a2 - a1 + b2 - b1
         # 앞뒤로 같은 글자를 똑같이 넣고 견준다. "201호에서"가 "201호"가 된 것은 번호가 바뀐 게 아니다.
         left, right = min(same[i - 1], _CONTEXT), min(same[i + 1], _CONTEXT)
         heavy = _weight(before[a1 - left : a2 + right]) != _weight(after[b1 - left : b2 + right])
+        if op == "replace" and _PLACE_RE.search(before[max(0, a1 - 30) : a1]):
+            # "공학관"이 "상허관"이 되면 두 글자 차이라도 다른 곳으로 간다.
+            heavy |= not all(_ENDINGS_RE.fullmatch(part) for part in (before[a1:a2], after[b1:b2]))
+        amount += a2 - a1
         if op == "delete":
             a1, a2, whole = _slide(old, old_places, a1, a2, same[i - 1], same[i + 1])
             if whole:
@@ -116,6 +122,7 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         elif op == "insert":
             b1, b2, _ = _slide(new, new_places, b1, b2, same[i - 1], same[i + 1])
         start, end = _words(new, new_places, b1, b2)
+        amount += end - start
         near = bool(spans) and start - spans[-1][2] <= _NEAR and "\n" not in new[spans[-1][2] : start]
         if near and end - spans[-1][1] <= _QUOTE_LEN:
             # "3번 창구"가 "5번 창구로 변경"이 되면 "5번"과 "창구로 변경"을 떼지 않는다.
@@ -133,10 +140,12 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     for start, end in sorted(_in_context(new, start, end) for _, _, start, end, text in best if not text):
         if ranges and start < ranges[-1][1]:
             # 두 곳의 앞뒤 말이 겹치면 한 번만 적는다.
-            if end - ranges[-1][0] <= _QUOTE_LEN:
-                ranges[-1] = (ranges[-1][0], max(end, ranges[-1][1]))
+            first, last = ranges[-1]
+            if end - first <= _QUOTE_LEN:
+                ranges[-1] = (first, max(end, last))
                 continue
-            start = ranges[-1][1]
+            if last - first <= _QUOTE_LEN:
+                start = last
         ranges.append((start, end))
     quotes = [f"“{clip(new[start:end], _QUOTE_LEN)}”" for start, end in ranges]
     lost = [f"“{clip(text, _QUOTE_LEN)}”" for *_, text in best if text]

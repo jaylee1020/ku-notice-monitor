@@ -421,7 +421,7 @@ def test_a_deleted_page_does_not_hold_the_board_back(clock, status):
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
     reader = crawl.Reader(http)
     asyncio.run(crawl._enrich_body(reader, n))
-    assert n.body == "" and not reader.unread_pages
+    assert n.body == "" and reader.unread_pages["234"] == 1
 
 
 def test_a_maintenance_redirect_is_waited_out(clock):
