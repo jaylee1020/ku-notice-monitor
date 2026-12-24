@@ -170,7 +170,7 @@ def format_digest(mode: str, items: list[dict], today: date | None = None) -> tu
         whole = str(row["summary"] or "")
         plain = without_note(whole)
         # 바뀐 점이 길어도 그 뒤의 요약을 밀어내지 않게 따로 줄인다.
-        change = clip(whole.removesuffix(plain), 280)
+        change = clip(whole.removesuffix(plain), 320)
         summary = clip(" / ".join(plain.splitlines()), 140)
         reason = str(row["reason"] or "").strip()[:100]
         url = str(row["url"] or "")

@@ -16,24 +16,24 @@ _TRIVIAL_LEN = 3  # 말끝, 조사, 기호를 빼고 이보다 많이 바뀌면 
 _NEAR = 12  # 바뀐 두 곳이 이만큼 가까우면 한 덩어리로 보여 준다.
 _QUOTE_LEN = 80
 _CONTEXT = 8  # 숫자나 낱말 가운데만 바뀌어도 그 말 전체를 견주도록 앞뒤 같은 글자를 이만큼 넣는다.
-_CUT_TAIL = 12  # 잘린 글은 끝이 인사말 중간일 수 있다. 끝의 이만큼이 다른 글에도 있으면 바뀐 게 아니다.
+_CUT_TAIL = 12  # 잘린 글의 끝 이만큼을 다른 글에서 찾아, 두 글을 같은 자리까지만 견준다.
 # 이 말이 바뀌면 한 글자 차이라도 알린다.
 _WEIGHTY_RE = re.compile(
-    r"\d+|[A-F][+0]|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
-    r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|교직원|"
+    r"\d+(?:\s*[천만억])?|(?<![A-Za-z])[A-F][+0]?(?![A-Za-z])|(?<![가-힣])안(?=\s)|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
+    r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|교직원|남학생|여학생|"
     r"온라인|오프라인|비대면|대면|방문|우편|이메일|"
-    r"오전|오후|[월화수목금토일]요일|이상(?!입니다)|이하|이내|미만|초과|무료|유료"
+    r"오전|오후|[월화수목금토일]요일|(?<![.!?\n])(?<![.!?\n]\s)이상|이하|이내|미만|초과|무료|유료"
 )
 # 이 항목에 적힌 말도 그렇다. "공학관"과 "신공학관"은 다른 곳이다.
 _FIELD_RE = re.compile(
-    r"(?:장소|위치(?![한하])|제출처|접수처|집결지?|서류|준비물|방법|자격|대상)(?![가-힣]{2})[\s\S]{0,20}$"
+    r"(?:장소|위치(?![한하])|제출처|접수처|집결지?|서류|준비물|방법|자격|대상)(?![가-힣]{2})(?:[^\n]{0,60}|\s*\n[^\n]{0,20})$"
 )
 # 바뀌어도 뜻이 같은 인사말과 말끝.
 _MANNER_RE = re.compile(
-    r"안녕하(?:세요|십니까)|감사합니다|고맙습니다|이상입니다|"
+    r"안녕하(?:세요|십니까)|감사합니다|고맙습니다|(?<![\w)%+] )(?<![\w)%+])이상입니다|"
     r"(?:많은\s*)?(?:(?:관심|참여|신청|이용|양해)\s*)?(?:[과와]\s*(?:관심|참여)\s*)?(?:[을를]\s*)?"
     r"(?:부탁\s?드립니다|부탁\s?드려요|바랍니다)|"
-    r"(?<=[가-힣])(?:입니다|이에요|이예요|예요|합니다|해요|하세요|하십시오|됩니다|돼요|"
+    r"(?<=[가-힣])(?:입니다|이에요|이예요|예요|합니다|해요|하세요|하십시오|됩니다|돼요|습니다|어요|아요|립니다|려요|"
     r"해\s?주세요|하시기\s?바랍니다|해\s?주시기\s?바랍니다)(?![가-힣])"
 )
 _PARTICLE_RE = re.compile(r"에서|으로|이며|에|로|은|는|이|가|을|를|의|과|와|임")
@@ -78,8 +78,15 @@ def _words(text: str, places: list[int], first: int, last: int) -> tuple[int, in
     return start, end
 
 
-def _slide(text: str, places: list[int], first: int, last: int, left: int, right: int) -> tuple[int, int, bool]:
-    """통째로 넣거나 뺀 말을 낱말 단위에 맞춘다. 마지막 값은 맞췄는지.
+def _end(text: str, places: list[int], last: int) -> int:
+    """last 앞까지의 끝 자리. 견주지 않은 말끝("합니다")이 이어 붙어 있으면 그 끝까지."""
+    end = places[last - 1] + 1
+    gap = re.match(r"\S*", text[end : places[last] if last < len(places) else len(text)])
+    return end + (gap.end() if gap else 0)
+
+
+def _slide(text: str, places: list[int], first: int, last: int, left: int, right: int) -> tuple[int, int, int]:
+    """통째로 넣거나 뺀 말을 낱말 단위에 맞춘다. 마지막 값은 앞뒤에 있는 줄바꿈 수, 맞추지 못했으면 -1.
 
     "- 재학생", "- 휴학생"처럼 비슷한 줄이 이어지면 "학생\\n- 휴"가 빠졌다고 나온다. 같은 글자만큼 밀면
     "- 휴학생"이 된다. left와 right는 양쪽에서 똑같은 글자 수.
@@ -91,14 +98,14 @@ def _slide(text: str, places: list[int], first: int, last: int, left: int, right
         high += 1
     fits = []
     for shift in range(low, high + 1):
-        start, end = places[first + shift], places[last + shift - 1] + 1
+        start, end = places[first + shift], _end(text, places, last + shift)
         before, after = text[start - 1 : start] or "\n", text[end : end + 1] or "\n"
         if before.isspace() and after.isspace():
             fits.append(((before + after).count("\n"), -abs(shift), shift))
     if not fits:
-        return first, last, False
-    shift = max(fits)[2]
-    return first + shift, last + shift, True
+        return first, last, -1
+    breaks, _, shift = max(fits)
+    return first + shift, last + shift, breaks
 
 
 def _in_context(text: str, start: int, end: int) -> tuple[int, int]:
@@ -113,6 +120,13 @@ def _in_context(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
+def _same_length(cut: str, whole: str) -> int:
+    """잘린 글(cut)의 끝이 다른 글(whole)에서는 어디까지인지. 찾지 못하면 0."""
+    tail = cut[-_CUT_TAIL:]
+    ends = [m.start() + len(tail) for m in re.finditer(f"(?={re.escape(tail)})", whole)]
+    return min(ends, key=lambda end: abs(end - len(cut)), default=0)
+
+
 def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     before, old_places = _squeeze(old)
     after, new_places = _squeeze(new)
@@ -122,7 +136,10 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     # 잘린 글의 뒤쪽은 견주지 않는다. 다 읽은 글이면 끝에 덧붙이거나 뺀 말도 바뀐 점이다.
     if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
-    old_tail, new_tail = old_cut and before[-_CUT_TAIL:] in after, new_cut and after[-_CUT_TAIL:] in before
+    if old_cut and (length := _same_length(before, after)):
+        new = new[: new_places[length - 1] + 1]
+    elif new_cut and (length := _same_length(after, before)):
+        old = old[: old_places[length - 1] + 1]
     before, old_places = _squeeze(old, _MANNER_RE)
     after, new_places = _squeeze(new, _MANNER_RE)
     if not before or not after:
@@ -138,8 +155,6 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         at_end = a2 == len(before) and b2 == len(after)
         if op == "equal" or (at_end and ((op == "insert" and old_cut) or (op == "delete" and new_cut))):
             continue
-        if at_end and ((old_tail and a2 - a1 <= _CUT_TAIL) or (new_tail and b2 - b1 <= _CUT_TAIL)):
-            continue
         letters = _letters(old, old_places, a1, a2) + _letters(new, new_places, b1, b2)
         amount += len(letters)
         # 앞뒤로 같은 글자를 똑같이 넣고 견준다. "201호에서"가 "201호"가 된 것은 번호가 바뀐 게 아니다.
@@ -150,11 +165,12 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         elif letters and _FIELD_RE.search(new[: new_places[b1]] if op == "insert" else old[: old_places[a1]]):
             rank = 1
         if op == "delete":
-            a1, a2, whole = _slide(old, old_places, a1, a2, same[i - 1], same[i + 1])
-            if whole:
-                dropped.append((rank, old[old_places[a1] : old_places[a2 - 1] + 1]))
+            a1, a2, breaks = _slide(old, old_places, a1, a2, same[i - 1], same[i + 1])
+            gone = old[old_places[a1] : _end(old, old_places, a2)]
+            if breaks == 2 or (breaks >= 0 and len(gone) >= 10):
+                dropped.append((rank, gone))
                 continue
-            # 낱말 가운데가 빠졌으면 고쳐진 자리를 보여 준다.
+            # 낱말 하나나 그 일부가 빠졌으면 고쳐진 자리를 보여 줘야 알아본다.
             b1, b2 = max(0, b1 - 1), max(b2, 1)
         elif op == "insert":
             b1, b2, _ = _slide(new, new_places, b1, b2, same[i - 1], same[i + 1])
