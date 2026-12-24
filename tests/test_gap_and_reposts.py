@@ -471,7 +471,10 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         (INFO + "학생은 하루 전에 오세요", INFO + "학생이 하루 전에 오세요", ""),
         (INFO + "신청은 상시로 받아요", INFO + "신청이 상시로 받아요", ""),
         (INFO, INFO.replace("행사 설명", "행사의 설명", 1), ""),
-        (INFO + "문의: 홍길동", INFO + "문의: 김길동", ""),
+        ("많은 참여 바랍니다\n" + INFO, "많은 관심과 참여 부탁드립니다\n" + INFO, ""),
+        ("방법: 누리집에서 신청하세요\n" + INFO, "방법: 누리집에서 신청해 주세요\n" + INFO, ""),
+        ("대상: 관심 있는 학생입니다\n" + INFO, "대상: 관심 있는 학생이에요\n" + INFO, ""),
+        ("학교 앞에 위치한 카페\n" + INFO, "학교 앞에 위치한 까페\n" + INFO, ""),
         # 바뀌지 않은 숫자나 대상 옆에서 조사와 기호만 바뀐 것도 알리지 않는다.
         (INFO.replace("201호", "201호에서"), INFO, ""),
         (INFO, INFO.replace("201호", "201호에서"), ""),
@@ -480,6 +483,14 @@ INFO = "대상: 재학생\n장소: 학생회관 201호\n일시: 12월 28일 14�
         # 비슷한 줄 가운데 하나가 빠지면 빠진 줄을 적는다.
         (LISTED, LISTED.replace("- 휴학생 신청 가능\n", ""), "빠졌어요: “- 휴학생 신청 가능”"),
         (LISTED.replace("- 휴학생 신청 가능\n", ""), LISTED, "“- 휴학생 신청 가능”"),
+        # 한두 글자만 달라도 뜻이 바뀐다.
+        ("봉사 3시간 이상 참여\n" + INFO, "봉사 3시간 이하 참여\n" + INFO, "3시간 이하"),
+        ("4학기 이상 이수\n" + INFO, "4학기 이하 이수\n" + INFO, "4학기 이하"),
+        ("평점 B+ 받은 학생\n" + INFO, "평점 B 받은 학생\n" + INFO, "평점 B 받은"),
+        ("대상: 공대생\n" + INFO, "대상: 이공대생\n" + INFO, "이공대생"),
+        ("장소 학생회관\n" + INFO, "장소 상허관\n" + INFO, "상허관"),
+        ("장소\n공학관\n" + INFO, "장소\n신공학관\n" + INFO, "신공학관"),
+        ("장소: 14:00 공학관\n" + INFO, "장소: 14:00 신공학관\n" + INFO, "신공학관"),
         # 짧아도 뜻이 뒤집힌 수정은 알린다.
         (INFO, INFO.replace("적은 긴", "적지 않은 긴"), "않은"),
         (LISTED, LISTED.replace("휴학생 신청 가능", "휴학생 신청 불가능"), "불가능"),
@@ -534,6 +545,13 @@ def test_change_note_says_what_the_number_is_about():
     new = "제출 서류는 신청서와 함께 재학증명서와 성적증명서와 가족관계증명서와 등록금 고지서도 내야 하며 "
     new += "서류 마감 시간은 10월 5일까지"
     assert "5일까지" in note(old, new)
+
+
+def test_change_note_does_not_drop_a_new_place_for_two_new_numbers():
+    old = "장소: 학생회관\n신청 안내를 읽어 주세요\n전화 450-1111\n담당 부서는 아래와 같아요\n선발 3명\n간식 있음"
+    new = old.replace("학생회관", "상허관").replace("1111", "2222").replace("3명", "4명")
+    change = what_changed("안내", old, "안내", new, "2026-12-15")
+    assert all(word in change for word in ("상허관", "2222", "4명"))
 
 
 def test_change_note_never_ends_in_an_empty_quote():

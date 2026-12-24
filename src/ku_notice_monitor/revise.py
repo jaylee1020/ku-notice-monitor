@@ -12,31 +12,37 @@ STORED_LEN = 2000  # 이만큼만 저장한다.
 _NOTE = "✏️ "
 EDITED = "[수정] "
 _UNREAD = "공지가 고쳐졌어요. 달라진 내용은 원문에서 확인해 주세요."
-_TRIVIAL_LEN = 8  # 인사말과 기호를 빼고 이보다 많이 바뀌면 알린다.
+_TRIVIAL_LEN = 3  # 말끝, 조사, 기호를 빼고 이보다 많이 바뀌면 알린다.
 _NEAR = 12  # 바뀐 두 곳이 이만큼 가까우면 한 덩어리로 보여 준다.
 _QUOTE_LEN = 80
 _CONTEXT = 8  # 숫자나 낱말 가운데만 바뀌어도 그 말 전체를 견주도록 앞뒤 같은 글자를 이만큼 넣는다.
+_CUT_TAIL = 12  # 잘린 글은 끝이 인사말 중간일 수 있다. 끝의 이만큼이 다른 글에도 있으면 바뀐 게 아니다.
+# 이 말이 바뀌면 한 글자 차이라도 알린다.
 _WEIGHTY_RE = re.compile(
-    r"\d+|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
-    r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|"
+    r"\d+|[A-F][+0]|취소|마감|연장|연기|중단|종료|불가능|불가|가능|제외|추가|변경|정정|대상|필수|않|없|못|"
+    r"재학|휴학|복학|졸업|수료|신입|편입|대학원|석사|박사|외국인|유학생|학부생|전교생|누구나|교직원|"
     r"온라인|오프라인|비대면|대면|방문|우편|이메일|"
-    # 빈칸을 뺀 글에서 "학생이 하루"를 "이하"로 읽지 않게 단위 뒤에서만 본다.
-    r"오전|오후|[월화수목금토일]요일|(?<=[\d명점회년급원%개])(?:이상|이하|이내|미만|초과)|교직원|무료|유료"
+    r"오전|오후|[월화수목금토일]요일|이상(?!입니다)|이하|이내|미만|초과|무료|유료"
 )
-# 이 항목에 적힌 말은 짧아도 바뀌면 알린다.
+# 이 항목에 적힌 말도 그렇다. "공학관"과 "신공학관"은 다른 곳이다.
 _FIELD_RE = re.compile(
-    r"(?:장소|위치|제출처|접수처|집결지?|서류|준비물|방법|자격|대상)(?:\s*[:：)\]】]|[는가은이]\s)[^:：\n]{0,25}$"
+    r"(?:장소|위치(?![한하])|제출처|접수처|집결지?|서류|준비물|방법|자격|대상)(?![가-힣]{2})[\s\S]{0,20}$"
 )
-_SMALL_RE = re.compile(
-    r"감사합니다|고맙습니다|이상입니다|안녕하(?:세요|십니까)|"
-    r"(?:많은)?(?:관심|참여|신청|이용)?(?:[과와](?:관심|참여))?[을를]?(?:부탁드립니다|바랍니다)|[\W_]+"
+# 바뀌어도 뜻이 같은 인사말과 말끝.
+_MANNER_RE = re.compile(
+    r"안녕하(?:세요|십니까)|감사합니다|고맙습니다|이상입니다|"
+    r"(?:많은\s*)?(?:(?:관심|참여|신청|이용|양해)\s*)?(?:[과와]\s*(?:관심|참여)\s*)?(?:[을를]\s*)?"
+    r"(?:부탁\s?드립니다|부탁\s?드려요|바랍니다)|"
+    r"(?<=[가-힣])(?:입니다|이에요|이예요|예요|합니다|해요|하세요|하십시오|됩니다|돼요|"
+    r"해\s?주세요|하시기\s?바랍니다|해\s?주시기\s?바랍니다)(?![가-힣])"
 )
-_ENDINGS_RE = re.compile(r"(?:에서|으로|에|로|은|는|이|가|을|를|임|입니다|이며|예정)*")
+_PARTICLE_RE = re.compile(r"에서|으로|이며|에|로|은|는|이|가|을|를|의|과|와|임")
 
 
-def _squeeze(text: str) -> tuple[str, list[int]]:
+def _squeeze(text: str, skip: re.Pattern[str] | None = None) -> tuple[str, list[int]]:
     """RSS와 상세 페이지는 띄어쓰기가 다르다. 빈칸을 빼고 견주고, 보여 줄 때는 원래 자리에서 옮긴다."""
-    places = [i for i, char in enumerate(text) if not char.isspace()]
+    skipped = {i for m in skip.finditer(text) for i in range(*m.span())} if skip else set()
+    places = [i for i, char in enumerate(text) if not char.isspace() and i not in skipped]
     return "".join(text[i] for i in places), places
 
 
@@ -47,8 +53,17 @@ def _is_cut(text: str, other: str, known: bool | None) -> bool:
     return len(text) <= 310 and (len(text) >= 200 or len(other) > len(text) + 100)
 
 
-def _weight(text: str) -> Counter[str]:
-    return Counter(_WEIGHTY_RE.findall(text))
+def _weight(text: str, places: list[int], first: int, last: int) -> Counter[str]:
+    """원래 글에서 센다. 빈칸을 뺀 글에서는 "학생이 하루"가 "이하"로 읽힌다."""
+    return Counter(_WEIGHTY_RE.findall(text[places[first] : places[last - 1] + 1])) if last > first else Counter()
+
+
+def _letters(text: str, places: list[int], first: int, last: int) -> str:
+    """바뀐 말에서 기호와, 낱말 끝에 붙은 조사를 뺀 것."""
+    changed = "".join(text[i] for i in places[first:last])
+    if last > first and _PARTICLE_RE.fullmatch(changed) and not re.match(r"\w", text[places[last - 1] + 1 :]):
+        return ""
+    return re.sub(r"[^\w+]|_", "", changed)
 
 
 def _words(text: str, places: list[int], first: int, last: int) -> tuple[int, int]:
@@ -107,6 +122,11 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     # 잘린 글의 뒤쪽은 견주지 않는다. 다 읽은 글이면 끝에 덧붙이거나 뺀 말도 바뀐 점이다.
     if (old_cut and after.startswith(before)) or (new_cut and before.startswith(after)):
         return ""
+    old_tail, new_tail = old_cut and before[-_CUT_TAIL:] in after, new_cut and after[-_CUT_TAIL:] in before
+    before, old_places = _squeeze(old, _MANNER_RE)
+    after, new_places = _squeeze(new, _MANNER_RE)
+    if not before or not after:
+        return "" if before == after else _UNREAD
     after = after[: len(before) + (200 if old_cut else 2000)]
     ops = SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
     same = [a2 - a1 if op == "equal" else 0 for op, a1, a2, _, _ in ops] + [0]
@@ -118,15 +138,17 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
         at_end = a2 == len(before) and b2 == len(after)
         if op == "equal" or (at_end and ((op == "insert" and old_cut) or (op == "delete" and new_cut))):
             continue
+        if at_end and ((old_tail and a2 - a1 <= _CUT_TAIL) or (new_tail and b2 - b1 <= _CUT_TAIL)):
+            continue
+        letters = _letters(old, old_places, a1, a2) + _letters(new, new_places, b1, b2)
+        amount += len(letters)
         # 앞뒤로 같은 글자를 똑같이 넣고 견준다. "201호에서"가 "201호"가 된 것은 번호가 바뀐 게 아니다.
         left, right = min(same[i - 1], _CONTEXT), min(same[i + 1], _CONTEXT)
-        heavier = _weight(before[a1 - left : a2 + right]) != _weight(after[b1 - left : b2 + right])
-        rank = 0 if heavier else 2
-        parts = [_SMALL_RE.sub("", part) for part in (before[a1:a2], after[b1:b2])]
-        amount += sum(map(len, parts))
-        if _FIELD_RE.search(new[: new_places[b1]] if op == "insert" else old[: old_places[a1]]):
-            # "공학관"이 "신공학관"이 되면 한 글자 차이라도 다른 곳으로 간다.
-            rank = min(rank, 2 if all(_ENDINGS_RE.fullmatch(part) for part in parts) else 1)
+        rank = 2
+        if _weight(old, old_places, a1 - left, a2 + right) != _weight(new, new_places, b1 - left, b2 + right):
+            rank = 0
+        elif letters and _FIELD_RE.search(new[: new_places[b1]] if op == "insert" else old[: old_places[a1]]):
+            rank = 1
         if op == "delete":
             a1, a2, whole = _slide(old, old_places, a1, a2, same[i - 1], same[i + 1])
             if whole:
@@ -146,10 +168,12 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
             spans.append((rank, start, end))
     if amount <= _TRIVIAL_LEN and all(rank == 2 for rank, *_ in [*spans, *dropped]):
         return ""
-    # 긴 말 하나만 보이면 다른 곳에서 바뀐 날짜나 번호를 놓친다. 뜻이 큰 말을 먼저 두 곳까지 적는다.
+    # 긴 말 하나만 보이면 다른 곳에서 바뀐 날짜나 번호를 놓친다. 뜻이 큰 말은 세 곳까지 적는다.
     found = [(rank, start - end, start, end, "") for rank, start, end in spans]
     found += [(rank, -len(text), len(new), len(new), text) for rank, text in dropped]
-    best = sorted(found)[:2]
+    found.sort()
+    big = sum(rank < 2 for rank, *_ in found)
+    best = found[: max(2, min(3, big))]
     ranges: list[tuple[int, int]] = []
     for start, end in sorted(_in_context(new, start, end) for _, _, start, end, text in best if not text):
         if ranges and start < ranges[-1][1]:
@@ -164,7 +188,8 @@ def _body_change(old: str, new: str, old_cut: bool, new_cut: bool) -> str:
     quotes = [f"“{clip(new[start:end], _QUOTE_LEN)}”" for start, end in ranges]
     lost = [f"“{clip(text, _QUOTE_LEN)}”" for *_, text in best if text]
     note = f"본문이 바뀌었어요: {', '.join(dict.fromkeys(quotes))}" if quotes else ""
-    return ". ".join(filter(None, [note, f"본문에서 빠졌어요: {', '.join(lost)}" if lost else ""]))
+    more = f"그 밖에 {big - 3}곳이 더 바뀌었어요" if big > 3 else ""
+    return ". ".join(filter(None, [note, f"본문에서 빠졌어요: {', '.join(lost)}" if lost else "", more]))
 
 
 def _deadlines(title: str, body: str, published: str, other: str, other_cut: bool) -> set[str]:
