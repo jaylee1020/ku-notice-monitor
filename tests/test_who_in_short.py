@@ -1,5 +1,8 @@
 """받을 사람을 줄여 쓴 말. "재·휴학생"을 "휴학생"으로만 읽으면 재학생이 공지를 받지 못한다."""
 
+import time
+from itertools import permutations
+
 import pytest
 
 from ku_notice_monitor import majors
@@ -26,14 +29,28 @@ WHO = {
         "학부생(재·휴학 무관)",
         "재학생 및 휴학생(졸업생 제외)",
     ],
-    "1휴234예졸": ["1학년 과정을 마친 학생", "재·휴·졸업생", "재학(휴학)생 및 졸업생", "재/휴/졸업생"],
+    "1휴234예졸": [
+        "학부생 및 일반인",
+        "학부생 및 졸업생",
+        "대학생 누구나, 휴학생 환영",
+        "1학년 과정을 마친 학생",
+        "재·휴·졸업생",
+        "재학(휴학)생 및 졸업생",
+        "재/휴/졸업생",
+    ],
     "1234예": [
         "재학생(휴학/졸업/수료생 제외)",
         "재학생, 휴·졸업생 불가",
         "재학생(휴·졸업생 제외)",
         "재학생(4학년 우대)",
         "재학생, 3학년 이상 우대",
+        "재학생, 졸업예정자 우대",
+        "신입생 및 재학생",
     ],
+    "1휴23": ["1~3학년 학생, 졸업예정자 제외"],
+    "1휴2": ["1~2학년, 휴학생"],
+    "234예졸": ["재학생, 졸업생 (1학년 제외)"],
+    "234예": ["2~4학년 재학생(4학년 우선 선발)"],
     "1234예졸": ["재·졸업생", "재학/졸업생"],
     "4예졸": ["4학년 및 졸업 후 2년 이내 미취업자", "졸업(예정)자", "졸업생(예정자 포함)", "졸업생 및 4학년"],
     "4예": ["졸업 예정자", "예비 졸업생", "2027년 2월 졸업(예정)자", "4학년(졸업 예정자)"],
@@ -73,7 +90,7 @@ def test_a_notice_for_the_staff_goes_to_no_student(said):
     assert readers(f"대상: {said}") == ""
 
 
-@pytest.mark.parametrize("said", ["교직원 및 재학생", "교직원\n- 재학생", "학부생·대학원생·교직원", "학생 및 교직원 누구나"])
+@pytest.mark.parametrize("said", ["교직원 및 재학생", "교직원\n- 재학생", "학부생·교직원", "학생 및 교직원 누구나"])
 def test_a_notice_for_staff_and_students_goes_to_students(said):
     assert readers(f"대상: {said}").startswith("1")
 
@@ -81,6 +98,65 @@ def test_a_notice_for_staff_and_students_goes_to_students(said):
 @pytest.mark.parametrize("said", ["3~4학년", "1학년", "학부생", "전학년", "신입생"])
 def test_a_notice_for_a_grade_does_not_go_to_graduates(said):
     assert "졸" not in readers(f"대상: {said}")
+
+
+# 부르는 말마다 (꼭 받아야 하는 사람, 받아도 되는 사람)
+GROUPS = {
+    "1학년": ("1", ""),
+    "3학년": ("3", ""),
+    "4학년": ("4예", ""),
+    "3~4학년": ("34예", ""),
+    "학부생": ("1234예", "휴"),
+    "전학년": ("1234예", "휴"),
+    "재학생": ("1234예", ""),
+    "휴학생": ("휴", ""),
+    "졸업예정자": ("4예", ""),
+    "졸업생": ("졸", ""),
+    "대학원생": ("", "졸"),
+}
+
+
+@pytest.mark.parametrize("mark", [" 및 ", "·", "/", " 또는 ", " 그리고 "])
+def test_one_of_the_groups_called_together_is_enough(mark):
+    """학년과 학적을 따로 모아 둘 다 맞는지 보면 "4학년 및 졸업생"에 맞는 사람이 없다."""
+    three = permutations(("3~4학년", "재학생", "휴학생", "졸업생", "대학원생"), 3)
+    for said in (*permutations(GROUPS, 2), *three):
+        must = {who for name in said for who in GROUPS[name][0]}
+        may = {who for name in said for who in GROUPS[name][1]}
+        got = set(readers(f"대상: {mark.join(said)}"))
+        assert must <= got <= must | may, mark.join(said)
+
+
+@pytest.mark.parametrize("line", ["{0}({1} 제외)", "{1}을 제외한 {0}", "{0} ※ {1} 신청 불가", "{0}, 단 {1} 제외"])
+@pytest.mark.parametrize("everyone", ["재학생", "학부생", "전학년"])
+def test_only_the_excluded_people_are_left_out(everyone, line):
+    for name in ("1학년", "3학년", "3~4학년", "휴학생", "졸업생", "대학원생"):
+        must = set("1234예") - set(GROUPS[name][0])
+        got = set(readers("대상: " + line.format(everyone, name)))
+        assert must <= got <= must | (set("휴") - set(GROUPS[name][0])), (everyone, name)
+
+
+@pytest.mark.parametrize("line", ["{0}({1} 우대)", "{0} ※ {1} 우대", "{0}({1} 우선 선발)", "{0}, {1} 환영"])
+def test_people_who_are_only_favoured_do_not_shut_out_the_rest(line):
+    for name in GROUPS:
+        assert set(readers("대상: " + line.format("재학생", name))) >= set("1234예"), name
+
+
+@pytest.mark.parametrize("said", ["3, 4학년 재학생, 휴학생", "재학생 및 휴학생, 3학년 이상"])
+def test_the_grade_applies_to_students_on_leave_too(said):
+    assert readers(f"대상: {said}") == "34예"
+
+
+@pytest.mark.parametrize("said", ["신·편입생, 재학생", "재학생(1차 신청 필수), 신입생, 편입생, 복학생"])
+def test_newcomers_called_with_the_others_do_not_shut_them_out(said):
+    assert set(readers(f"대상: {said}")) >= set("1234예")
+
+
+@pytest.mark.parametrize("piece", ["4학년, ", "1~", "재·", "컴퓨터공학부, ", "컴퓨터공학부", "재학생 및 ", "졸업"])
+def test_a_long_list_of_people_is_read_quickly(piece):
+    started = time.perf_counter()
+    readers("대상: " + piece * (20000 // len(piece)))
+    assert time.perf_counter() - started < 5
 
 
 DEPARTMENTS = ["컴퓨터공학부", "전기전자공학부", "영어영문학과", "경영학과", "수의예과"]
@@ -112,6 +188,10 @@ def departments(line: str) -> str:
         ("컴퓨터공학부 재학생 중 성적 우수자 우선 선발", "컴"),
         ("공과대학 재학생 중 봉사 경험자 우대", "컴전"),
         ("공과대학 컴퓨터공학부 제외 재학생", "전영경수"),
+        ("컴퓨터공학부에서 재학 중인 학생", "컴"),
+        ("재학생 (단, 공과대학 재학생 제외)", "영경수"),
+        ("재학생(컴퓨터공학부 3학년 우대)", "컴전영경수"),
+        ("경영학과 학생(4학년 우대)", "경"),
     ],
 )
 @pytest.mark.parametrize("line", ["모집대상: {}", "지원자격\n- {}"])

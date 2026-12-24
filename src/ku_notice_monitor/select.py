@@ -224,22 +224,28 @@ _UNKNOWN_PERSON = r"(?:전과|재입학|다전공|복수\s*전공|부전공|교�
 _WITH_UNKNOWN_RE = re.compile(
     rf"{_PERSON}\s*(?:및|또는)\s*{_UNKNOWN_PERSON}(?!\s*{_NEGATED})|{_UNKNOWN_PERSON}\s*(?:및|또는)\s*{_PERSON}(?!\s*{_NEGATED})"
 )
-# "4학년 및 졸업생", "3~4학년 또는 휴학생"은 둘 중 하나면 된다. "4학년 재학생"은 둘 다여야 한다.
-_YEAR_OR_STATE_RE = re.compile(
-    r"[1-6]\s*학년(?:생|\s*학생)?(?:\s*(?:이상|이하))?\s*(?:[,·ㆍ/]|및|또는)\s*(?:기\s*)?"
-    rf"(?:졸업(?:생|자|예정자?|유예(?:자|생))|수료(?:생|자)|휴학생)(?!\s*{_NEGATED})"
-    r"|(?:졸업(?:생|자|예정자|유예(?:자|생))|수료(?:생|자))\s*(?:[·ㆍ/]|및|또는)\s*[1-6]\s*학년"
-)
 # 졸업한 사람도 부르는 말
 _GRADUATES_TOO_RE = re.compile(
     r"졸업(?:생|자|\s*(?:후|한|하신))|기\s?졸업|누구나|일반인|시민|동문|미취업|구직자|청년|수료(?:생|자)"
 )
-_STAFF_RE = re.compile(r"[\s:：-]*(?:본교|건국대학교|전체|전)?\s*(?:교직원|교원|직원)\s*(?:만|전체)?\s*")
-# "재학생(4학년 우대)", "휴학생 환영"은 그 사람만 받는다는 뜻이 아니다.
-_PREFERRED_RE = re.compile(
-    rf"(?:[1-6]\s*[~∼～,·ㆍ/-]\s*)*{_PERSON}(?:\s*(?:[·ㆍ/]|및|또는)\s*{_PERSON})*(?:\s*(?:이상|이하))?"
-    r"\s*(?:재학생|학생)?(?:을|를|은|는)?\s*(?:우대|우선(?=\s?(?:선발|배정|[,)]|$))|가점|가산점|환영(?![회식]|\s?행사))"
+_STAFF_RE = re.compile(r"(?:(?:본교|건국대학교|전체|전)\s?)?(?:교직원|교원|직원)\s?(?:만|전체)?")
+# 이어 부른 사람들. "4학년 및 졸업생", "3~4학년 재학생, 졸업생"은 그 가운데 한 무리에만 들면 된다.
+_YEAR_WORD = (
+    r"(?:(?:[1-6]\s?[~∼～,·ㆍ/-]\s?){0,5}(?:[1-6]\s?학년\s?[~∼～-]\s?)?[1-6]\s?학년(?!\s*도)(?:생|\s?(?:이상|이하))?"
+    r"|신입생|신\s?[·ㆍ/,]?\s?편입생|편입생|[고저]학년)"
 )
+_STATE_WORD = (
+    r"(?:졸업예정(?:자|(?!자))|(?:졸업)?유예(?:학생|자|생)|졸업(?:생|자)|수료(?:생|자)|재학생|휴학(?:생|자)|복학(?:생|자)"
+    r"|대학원생|학부생|대학생|전(?:체)?\s?학년|일반인|지역\s?주민)"
+)
+_GROUP = rf"(?:{_YEAR_WORD}(?:\s*(?:의\s)?{_STATE_WORD})?|{_STATE_WORD})"
+_AND_ALSO = r"(?:\s*(?:[,·ㆍ/&]|및|또는|혹은|그리고)\s*|[와과]\s+)"
+_GROUPS_RE = re.compile(rf"{_GROUP}(?:{_AND_ALSO}{_GROUP}){{1,9}}")
+_GROUP_RE = re.compile(rf"({_YEAR_WORD})?\s*(?:의\s)?({_STATE_WORD})?")
+_WITHOUT_RE = re.compile(
+    rf"({_GROUP}(?:{_AND_ALSO}{_GROUP}){{0,5}})\s*(?:을|를)\s*(?:제외한|뺀)\s*([^,;.()\n]{{1,20}})"
+)
+_STUDENTS = frozenset({"재학", "휴학", "졸업예정", "졸업유예", "수료"})
 _PERSON_LIST_RE = re.compile(rf"({_PERSON}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_PERSON}){{1,12}})\s*{_NEGATED}")
 _SEMESTER = (
     r"[1-6]\s*학년\s*[12]\s*학기(?:\s*(?:[~∼～〜,·ㆍ/-]|및|또는|부터)\s*(?:[1-6]\s*학년\s*)?[12]\s*학기)*"
@@ -317,11 +323,13 @@ _COURSE_RE = re.compile(
 )
 # 재학생이 모두 들어야 하는 교육. 글이 스스로 꼭 들어야 한다고 할 때만 관심 분야와 상관없이 보낸다.
 _DUTY_RE = re.compile(
-    r"^(?!.*(?:연구실|실험|교직|교원|조교|강사|예비군|근로|장학생|실습|파견|교환|유학생|외국인|임원|학생회|동아리|입사|모집))"
+    r"^(?!.*(?:연구실|실험|교직|교원|조교|강사|예비군|근로|장학생|실습|파견|교환|유학생|외국인|임원|학생회|동아리|입사|모집"
+    r"|창업|기숙사|생활관|관생|도우미|봉사|교육\s?과정|(?:전공|교양)\s?필수))"
     r".*(?:예방|의무|필수|법정|인권|정보보호)[^,]{0,12}교육"
 )
 _MUST_TAKE_RE = re.compile(
-    r"미\s?이수\s?(?:시|자|하)|(?:반드시|필수로?|의무적으로)\s?이수|(?:필수|의무|법정)\s?(?:이수\s?)?교육|이수하지\s?않"
+    r"미\s?이수\s?(?:시|자|하)|(?:반드시|필수로?|의무로?|의무적으로)\s?이수|(?:필수|의무|법정)\s?이수|이수하지\s?않"
+    r"|(?:재학생|학부생|전체\s?학생)[^\n]{0,20}(?:필수|의무)\s?교육(?!이\s?아)"
 )
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
 _REPOST_WINDOW_DAYS = 30
@@ -697,8 +705,7 @@ def _semesters_to_years(text: str) -> str:
 
 
 def _parse_years(target: str) -> tuple[set[int], set[int]]:
-    if "전학년" in target or "전 학년" in target:
-        return set(), set()
+    everyone = "전학년" in target or "전 학년" in target
     target = _semesters_to_years(target)
 
     excluded: set[int] = set()
@@ -787,8 +794,8 @@ def _parse_years(target: str) -> tuple[set[int], set[int]]:
     if "저학년" in rem:
         explicit.update((1, 2))
 
-    allowed = (bound_years | explicit) if (bound_years and explicit) else (bound_years or explicit)
-    return allowed, excluded
+    # "전학년(1학년 제외)"은 1학년만 막는다.
+    return (set() if everyone else bound_years | explicit), excluded
 
 
 def _parse_statuses(target: str, *, required: bool = False) -> tuple[set[str], set[str]]:
@@ -824,7 +831,7 @@ def _parse_statuses(target: str, *, required: bool = False) -> tuple[set[str], s
     return allowed, excluded
 
 
-_MAJOR_NAME = r"(?:[가-힣A-Za-z]+(?:학과|학부|전공)|(?:일어|수학|체육|음악|영어)교육과(?!정)|수의예과)"
+_MAJOR_NAME = r"(?:[가-힣A-Za-z]{1,20}(?:학과|학부|전공)|(?:일어|수학|체육|음악|영어)교육과(?!정)|수의예과)"
 _COLLEGE_NAME = "(?:" + "|".join(sorted(majors.COLLEGES, key=len, reverse=True)) + ")"
 _COLLEGE_ONLY_RE = re.compile(
     rf"(?<![가-힣])({_COLLEGE_NAME}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_COLLEGE_NAME})*)\s*(?:에\s*)?"
@@ -833,13 +840,18 @@ _COLLEGE_ONLY_RE = re.compile(
 # "재학생(공과대학 학생 제외)", "수의예과를 제외한 재학생". 빼는 말을 먼저 지우지 않으면 그 학과만 받는 글이 된다.
 _NAMED = rf"(?:{_MAJOR_NAME}|{_COLLEGE_NAME})"
 _NOT_NAMED_RE = re.compile(
-    rf"(?:{_COLLEGE_NAME}\s+)?({_NAMED}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_NAMED})*)\s*(?:소속\s*)?(?:재?학생)?(?:을|를)?\s*{_NEGATED}"
+    rf"(?:{_COLLEGE_NAME}\s+)?({_NAMED}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_NAMED}){{0,9}})\s*(?:소속\s*)?(?:재?학생)?(?:을|를)?\s*{_NEGATED}"
 )
-# "컴퓨터공학부 우대", "컴퓨터공학부에서 재학생을 대상으로"의 학과는 받을 사람을 가리지 않는다.
-# "컴퓨터공학부 재학생 중 성적 우수자 우대"는 그 학과만 받는다.
+# "컴퓨터공학부에서 재학생을 대상으로"의 학과는 받을 사람을 가리지 않는다. "컴퓨터공학부에서 재학 중인"은 가린다.
 _NOT_A_LIMIT_RE = re.compile(
-    rf"{_NAMED}(?:(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_NAMED})*\s*(?:소속\s*)?(?:전공자|재?학생|학부생)?(?:을|를|은|는)?\s*"
-    r"(?:우대|우선|가점|가산점|환영)|에서|\s*(?:주관|주최|학생회))"
+    rf"{_NAMED}(?:에서(?!\s*(?:재학(?!생)|이수|수학|공부|수강|전공|소속))|\s*(?:주관|주최|학생회))"
+)
+# "컴퓨터공학부 3학년 우대", "재학생(4학년 우대)", "휴학생 환영"은 그 사람만 받는다는 뜻이 아니다.
+# "컴퓨터공학부 재학생 중 성적 우수자 우대"는 그 학과만 받는다.
+_FAVOURED_RE = re.compile(
+    rf"(?:{_NAMED}(?:\s*(?:[,·ㆍ/]|및|또는)\s*{_NAMED}){{0,9}}\s*(?:소속\s*)?(?:전공자|학생|학부생)?\s*{_GROUP}?"
+    rf"|{_GROUP}(?:\s*(?:[·ㆍ/]|및|또는)\s*{_GROUP}){{0,5}}\s*(?:학생)?)"
+    r"(?:을|를|은|는)?\s*(?:우대|우선(?=\s?(?:선발|배정|[,)]|$))|가점|가산점|환영(?![회식]|\s?행사))"
 )
 _TITLE_COLLEGE_RE = re.compile(rf"\(([^()]*{_COLLEGE_NAME}[^()]*)\)\s*$")
 _ALSO_RE = re.compile(
@@ -863,7 +875,8 @@ class Audience:
     also_states: frozenset[str]
     also_years: frozenset[int]
     cohort: bool
-    either_states: frozenset[str]
+    groups: tuple[tuple[frozenset[int], frozenset[str]], ...]
+    rest_states: frozenset[str]
     students_only: bool
     staff_only: bool
     next_year: bool
@@ -895,7 +908,7 @@ _FINISHING = r"(?:졸업\s*대상\s*(?:자|학생)|미\s*졸업\s*(?:확정\s*)?
 
 # "재·휴학생", "재학(휴학)생", "휴학/졸업/수료생", "재·휴학 무관"처럼 앞말을 줄여 쓴 목록
 _SHORT_LIST_RE = re.compile(
-    r"(?:(?<![가-힣])|(?<=[교부]))(?:(?:재학?|휴학?|복학?|졸업?|수료)\s?[·ㆍ/,&+]\s?)+(?:재학|휴학|복학|졸업|수료)"
+    r"(?:(?<![가-힣])|(?<=[교부]))(?:(?:재학?|휴학?|복학?|졸업?|수료)\s?[·ㆍ/,&+]\s?){1,6}(?:재학|휴학|복학|졸업|수료)"
     r"(?:생|자|(?=\s?(?:여부)?\s?(?:무관|상관|관계\s?없|모두|누구나)))"
 )
 _SHORT_PAIR_RE = re.compile(r"(재|휴|졸)(?:학|업)?\(\s?(휴|재|졸|수료)(?:학|업)?\s?\)\s?(?:학|업)?(?:생|자)")
@@ -921,6 +934,10 @@ def _in_full(text: str) -> str:
     text = re.sub(r"[1-6]학년\s*(?:과정)?(?:을|를)?\s*(?:마친|이수한|수료한)", " ", text)
     # "석·박사 재학생"의 재학생은 학부생이 아니다. "석·박사통합연계과정"은 학부생이 지원하는 제도다.
     text = _SHORT_COLLEGE_RE.sub(lambda m: majors.COLLEGE_ALIASES[m[1]] + (" 학생" if m["student"] else ""), text)
+    # "졸업생을 제외한 재학생"은 뒤에 적은 사람에게 하는 말이다.
+    recent = r"졸업\s?후\s?\d+\s?년\s?(?:이내|미만)(?:인|의)?\s?(?:미취업자|졸업생|자(?![가-힣]))?"
+    text = re.sub(recent, "졸업생", text)
+    text = _WITHOUT_RE.sub(r"\2 ; \1 제외 ; ", text)
     masters = r"(?<![가-힣·/,])(?:대학원\s?)?(?:석\s?[·ㆍ/,]?\s?박사|석사|박사)\s?(?:과정)?\s?(?:재학|재적|과정)?생"
     return re.sub(masters, "대학원생", text)
 
@@ -971,6 +988,50 @@ def _split_people(m: re.Match[str]) -> str:
     return " ; ".join(f"{word} 제외" for word in re.findall(_PERSON, m[1]))
 
 
+def _groups(target: str) -> tuple[list[tuple[frozenset[int], frozenset[str]]], str]:
+    """이어 부른 사람들을 (학년, 학적) 무리로 나눈 것과, 그 말을 뺀 나머지 글. 빈 칸은 가리지 않는다는 뜻이다.
+
+    학년과 학적을 따로 모아 둘 다 맞는지 보면 "4학년 및 졸업생"에 맞는 사람이 없다."""
+    found: list[tuple[frozenset[int], frozenset[str]]] = []
+
+    def read(m: re.Match[str]) -> str:
+        groups = []
+        for said in re.finditer(_GROUP, m[0]):
+            parts = _GROUP_RE.match(said[0])
+            assert parts
+            years = frozenset(_parse_years(parts[1])[0]) if parts[1] else frozenset()
+            word = re.sub(r"\s", "", parts[2] or "")
+            if re.match("학부생|대학생|전", word):
+                states = _STUDENTS
+            else:
+                states = frozenset({"졸업"} if word[:3] in ("일반인", "지역주") else {_norm_status(word)} - {""})
+            groups.append((years, states | {"휴학"} if "복학" in states else states))
+        # "3, 4학년 재학생, 휴학생"의 학년은 휴학생에게도 걸린다.
+        spoken: frozenset[int] = frozenset()
+        for i, (years, states) in enumerate(groups):
+            if years and states and states <= {"재학", "휴학"}:
+                spoken = years
+            elif spoken and not years and states <= {"재학", "휴학"}:
+                groups[i] = (spoken, states)
+        kinds = {(bool(years), bool(states), states == _STUDENTS) for years, states in groups}
+        if len(kinds) < 2 and not any(states == {"대학원생"} for _years, states in groups):
+            # "1학년, 2학년"이나 "재학생 및 휴학생"은 지금처럼 모아서 읽어도 된다.
+            return m[0]
+        listed = frozenset(year for years, states in groups if not states for year in years)
+        enrolled = any(not years and states & {"재학"} for years, states in groups)
+        if listed and enrolled and "입생" not in m[0] and "," in re.sub(_YEAR_WORD, "", m[0]):
+            # "재학생 및 휴학생, 3학년 이상"은 함께 이룬 조건이다.
+            groups = [(listed if states & {"재학", "휴학"} else years, states) for years, states in groups if states]
+        found.extend(groups)
+        return " "
+
+    target = re.sub(rf"{_GROUP}\s*{_NEGATED}", " ; ", target)
+    # "재학생(1차 신청 필수), 신입생, 복학생"
+    target = re.sub(rf"\((?:(?!{_GROUP})[^()\n]){{0,30}}\)(?=\s?(?:[,·ㆍ/]|및|또는))", "", target)
+    rest = _GROUPS_RE.sub(read, target)
+    return found, rest
+
+
 @lru_cache(maxsize=512)
 def _read_audience(title: str, body: str, stated: str, published: str) -> Audience:
     school_year = 0
@@ -984,9 +1045,9 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
 
         coming = re.compile(r"(20\d\d)년\s*(\d{1,2})월\s*졸업(?:자|생)")
         title_said, body, stated = (coming.sub(leaving, part) for part in (title_said, body, stated))
-    title_said = _PREFERRED_RE.sub(" ", _plain_people(title_said, school_year, title=True))
-    text = _PREFERRED_RE.sub(" ", _drop_semesters(f"{title_said} {_plain_people(body, school_year)}"))
-    stated = _PREFERRED_RE.sub(" ", _drop_semesters(_plain_people(stated, school_year, title=True)))
+    title_said = _FAVOURED_RE.sub(" ", _plain_people(title_said, school_year, title=True))
+    text = _FAVOURED_RE.sub(" ", _drop_semesters(f"{title_said} {_plain_people(body, school_year)}"))
+    stated = _FAVOURED_RE.sub(" ", _drop_semesters(_plain_people(stated, school_year, title=True)))
     # ";" keeps separate mentions apart. "재학생" followed by "제외 시 ..." is not "재학생 제외".
     clauses = [stated] if stated else _AUDIENCE_RE.findall(text)
     if not stated:
@@ -1014,6 +1075,8 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
     also = " ".join(m[0] for m in _ALSO_RE.finditer(target))
     target = _ALSO_RE.sub(" ", target)
 
+    # "재학생(공과대학 재학생 제외)"가 빼는 사람은 재학생 모두가 아니다.
+    target = _NOT_NAMED_RE.sub(" ", target)
     excluded_majors: set[str] = set()
     excluded_colleges: set[str] = set()
 
@@ -1035,7 +1098,8 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
     states, _ = _parse_statuses(target)
     required, excluded_states = _parse_statuses(target, required=True)
     limits = clean(" ; ".join(f"{m[1].strip()} 제외" for m in _LIMIT_RE.finditer(text)))
-    limits += " ; " + " ; ".join(clean(m[0]) for m in _PERSON_LIST_RE.finditer(_NOISE_RE.sub(" ", text)))
+    listed = _NOT_NAMED_RE.sub(" ", _NOISE_RE.sub(" ", text))
+    limits += " ; " + " ; ".join(clean(m[0]) for m in _PERSON_LIST_RE.finditer(listed))
     excluded_years |= _parse_years(limits)[1]
     excluded_states |= _parse_statuses(limits, required=True)[1]
 
@@ -1046,9 +1110,11 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
     named_undergrad = _UNDERGRAD_RE.search(asked) or (
         re.search(r"[1-6]\s*학년(?!\s*도)|졸업예정", target) and not re.search(r"대학원|석사|박사", title)
     )
+    groups, rest = _groups(target)
     # "4학년 및 대학원생", "3~4학년, 석사과정생"은 학부생도 부른다.
-    beside = re.search(r"학년(?:생|\s*학생|\s*(?:이상|이하))?\s*(?:[,·ㆍ/]|및|또는|과|와)\s*대학원생", target)
-    graduate = (_GRADUATE_RE.search(target) and not beside and not _UNDERGRAD_RE.search(asked)) or (
+    beside = any(states != {"대학원생"} for _years, states in groups)
+    invited = re.sub(rf"대학원생\s*{_NEGATED}", " ", target)
+    graduate = (_GRADUATE_RE.search(invited) and not beside and not _UNDERGRAD_RE.search(asked)) or (
         _GRADUATE_TITLE_RE.search(title) and not open_title and not named_undergrad
     )
     basis = _NEXT_YEAR_RE.search(text)
@@ -1071,13 +1137,14 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
         also_years=frozenset(_parse_years(also)[0]),
         # "신입생 및 재학생" lists two groups. A person needs to belong to only one of them.
         cohort="입생" in target and not re.search(r"[1-6]\s*학년(?!\s*도)|[고저]학년", target),
-        either_states=frozenset(s for m in _YEAR_OR_STATE_RE.finditer(target) for s in _parse_statuses(m[0])[0]),
+        groups=tuple(groups),
+        rest_states=frozenset(_parse_statuses(rest, required=True)[0]),
         students_only=bool(
             years or excluded_years or ((clauses or blocks) and re.search(r"학부생|전(?:체)?\s?학년", target))
         )
         and not _GRADUATES_TOO_RE.search(f"{target} ; {also}"),
         staff_only=bool(clauses)
-        and all(_STAFF_RE.fullmatch(c) for c in clauses)
+        and all(_STAFF_RE.fullmatch(c.strip(" \t\r:：-")) for c in clauses)
         and not re.search(r"학생|재학|휴학|학년|졸업|수료|입생|대학원|누구나|일반인|시민|청년", text),
         next_year=bool(basis and school_year and int(basis[1]) == school_year + 1)
         or bool(re.search(rf"진급예정(?!자?\s*{_NEGATED})", _RISING_RE.sub(" ", target))),
@@ -1156,10 +1223,17 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     if status == "졸업":
         # 졸업생에게 학년은 뜻이 없다. 학년만 적은 공지는 다니는 학생의 일이다.
         year_ok = not a.students_only
-    if a.either_states and a.years:
+    about = " ".join((raw_major, *(str(t) for t in p.get("interests") or []), str(p.get("bio") or "")))
+    if a.groups and status:
         # "재학생 중 3학년 또는 휴학생"은 3학년 재학생이거나 휴학생이다.
-        others = a.required_states - a.either_states
-        fits = (year_ok and bool(not others or statuses & (others | a.also_states))) or bool(statuses & a.either_states)
+        allowed = statuses | ({"대학원생"} if re.search(r"대학원|석사|박사", about) else set())
+        fits = bool(statuses & a.also_states) or (status == "졸업" and not a.students_only)
+        fits = fits or (a.cohort and bool(statuses & a.rest_states))
+        for years, states in a.groups:
+            in_year = not years or year_num is None or bool(year_now & years) or year_num + 1 in a.rising
+            if status == "졸업" and not states:
+                continue
+            fits = fits or (in_year and bool(allowed & (states or a.rest_states or allowed)))
     elif a.cohort and a.years and a.required_states and status != "졸업":
         fits = year_ok or state_ok
     else:
@@ -1173,7 +1247,6 @@ def _check_eligibility(p: dict, n: Notice, f: Facts) -> tuple[bool, str, set[int
     if status and status in excluded_states:
         return refused
 
-    about = " ".join((raw_major, *(str(t) for t in p.get("interests") or []), str(p.get("bio") or "")))
     if a.graduate_only and year_num in (1, 2, 3, 4) and not re.search(r"대학원|석사|박사", about):
         return refused
     if a.staff_only:

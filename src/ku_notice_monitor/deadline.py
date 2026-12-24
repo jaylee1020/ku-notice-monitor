@@ -395,9 +395,6 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
         labels += _CHANGE_LABEL_RE.finditer(body)
     if _BARE_TITLE_RE.search(title):
         labels += _BARE_LABEL_RE.finditer(body)
-    if "예비" in title:
-        # "예비수강신청 안내"에 함께 적힌 "본수강신청: 5. 31. ~ 6. 4."는 다음 일정이다.
-        labels = [m for m in labels if not re.search(r"본\s?수강\s?\Z", body[max(0, m.start() - 5) : m.start()])]
     for label in labels:
         after = next((d for d in dates if d.start >= label.end() - 1), None)
         if after is None:
@@ -409,6 +406,8 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
             continue
         # "취소기간", "설문기간", "환불 신청기간"은 신청 날짜가 따로 없을 때만 마감으로 본다.
         bare = label.re is _BARE_LABEL_RE
+        # "예비수강신청 안내"에 함께 적힌 "본수강신청: 5. 31. ~ 6. 4."는 다음 일정이다.
+        later = "예비" in title and re.search(r"본\s?수강\s?\Z", body[max(0, label.start() - 5) : label.start()])
         minor = (
             bare
             or _MINOR_LABEL_RE.match(label[0])
@@ -425,11 +424,11 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
         if opens and not re.search(r"기한|마감|종료", label[0]):
             continue
         if strong or ((after.spanned or after.until) and not event(after)):
-            ranked.append((3 if bare else 2 if minor else 0 if strong else 1, label.start(), after, []))
+            ranked.append((4 if later else 3 if bare else 2 if minor else 0 if strong else 1, label.start(), after, []))
     best, group = min(ranked, key=lambda r: r[:2])[2:] if ranked else (None, [])
     if group:
         return BY_GRADE, group
-    if best and re.search(r"휴학.*복학|복학.*휴학", title):
+    if best and re.search(r"휴\s?학?.{0,8}복\s?학|복\s?학?.{0,8}휴\s?학", title):
         # "휴학 신청: ~ 9. 28. / 복학 신청: ~ 9. 3." 늦은 날만 보여 주면 복학할 학생이 놓친다.
         # 군휴학이나 신청 취소의 날짜는 누구에게나 맞는 마감이 아니다.
         plain = re.compile(r"(?:^|[^가-힣]|일반\s?)[휴복]\s?학\s?\Z")
@@ -439,8 +438,9 @@ def _read(title: str, body: str, published: str) -> tuple[str, list[_Found]]:
     # 3. 그 밖의 "12월 31일까지"
     until = next((d for d in dates if d.until and not event(d)), None)
     if best and until and min(ranked, key=lambda r: r[:2])[0] == 3:
-        # 이름 없는 "기간:"보다 "12. 28.까지 회신"이 이르면 그쪽이다.
-        best = min(best, until, key=lambda found: found.day)
+        # 이름 없는 "기간:"보다 "12. 28.까지 회신"이 이르면 그쪽이다. "12. 20.까지 가입한 학생"은 아니다.
+        if re.match(r"[^.\n]{0,20}(?:회신|제출|신청|접수|송부|응답|보내|등록)", body[until.end :]):
+            best = min(best, until, key=lambda found: found.day)
     last = best or until
     if last and not best and _LATER_RE.search(_line(body, last)) and any(_openings(body, base)):
         # 신청은 여는 때만 적혀 있고, 이 날짜는 뽑힌 뒤에 할 일이다.

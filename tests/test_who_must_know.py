@@ -261,8 +261,13 @@ def test_training_every_student_must_take_does_not_depend_on_interests():
         "국가근로장학생 필수교육 이수 안내",
         "해외파견 학생 안전 의무교육 안내",
         "인권교육 강사 모집 안내",
+        "전공필수 교육과정 개편 안내",
+        "예비창업자 필수교육 안내",
+        "기숙사생 소방안전 의무교육 안내",
     ):
         assert readers(post(title, must), "철학과", "봉사") == []
+    optional = "법정 의무교육이 아닙니다. 희망자만 신청하세요."
+    assert readers(post("온라인 폭력예방교육 안내", optional), "철학과", "봉사") == []
 
 
 @pytest.mark.parametrize(
