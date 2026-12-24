@@ -6,7 +6,7 @@ import time
 import pytest
 
 from ku_notice_monitor.brief import brief
-from ku_notice_monitor.deadline import find_deadline, find_opening, tidy
+from ku_notice_monitor.deadline import BY_GRADE, find_deadline, find_opening, tidy
 
 IN_BODY = {
     # 마감이 있다.
@@ -309,9 +309,110 @@ def test_the_day_of_the_event_in_the_title_does_not_hide_the_deadline(title):
     assert find_deadline(title, "신청기간: 12. 20. ~ 12. 24.", "2026-12-20") == "12월 24일(목)"
 
 
+def test_the_closing_hour_in_the_body_is_added_to_the_day_in_the_title():
+    title = "학부생 실습 신청 안내(~12/23(수)까지)"
+    assert find_deadline(title, "신청 기한: 12. 23.(수) 17:00까지", "2026-12-15") == "12월 23일(수) 17:00"
+    assert find_deadline(title, "면담: 12. 21.(월) 17:00까지", "2026-12-15") == "12월 23일(수)"
+    assert find_deadline(title, "", "2026-12-15") == "12월 23일(수)"
+
+
 def test_an_extended_deadline_in_the_title_wins():
     body = "모집기간: 12. 1. ~ 12. 28."
     assert find_deadline("[모집연장] 서포터즈 모집 (~1/5)", body, "2026-12-20") == "2027년 1월 5일(화)"
+
+
+SPAN = "12. 22.(화) 10:00 ~ 12. 28.(월) 17:00"
+
+
+@pytest.mark.parametrize(
+    "label", ["변경기간", "정정기간", "신고기간", "강의평가 기간", "취소기간", "철회 기간", "포기기간", "설문기간"]
+)
+def test_other_things_students_do_by_a_day(label):
+    for text in (f"{label}: {SPAN}", f"1. 목적: 안내\n2. {label}: {SPAN}\n3. 문의: 학사팀", f"{label}\n{SPAN}"):
+        assert find_deadline("수강신청 변경 안내", text, "2026-12-15") == "12월 28일(월) 17:00"
+
+
+@pytest.mark.parametrize("event", ["교육", "활동", "운영시간 변경", "셔틀버스 노선 변경", "공사", "행사"])
+def test_hours_that_change_for_a_while_are_not_a_deadline(event):
+    for text in (f"{event} 기간: {SPAN}", f"1. {event}\n가. 기간: {SPAN}"):
+        assert find_deadline("운영시간 변경 안내", text, "2026-12-15") == ""
+
+
+@pytest.mark.parametrize("item", ["가. 기간", "1) 기간", "(1) 기간", "① 기간"])
+@pytest.mark.parametrize("heading", ["신청", "이수신청서 접수", "지원서 제출", "모집", "신청 절차"])
+def test_the_first_item_under_a_heading_belongs_to_it(heading, item):
+    for gap in ("\n", "   "):
+        text = gap.join(("1. 목적: 진로 탐색", f"2. {heading}", f"{item}: {SPAN}", "나. 방법: 온라인"))
+        assert find_deadline("", text, "2026-12-15") == "12월 28일(월) 17:00"
+    text = f"2. {heading} 일정\n가. 온라인 설명회: 12. 19.(토) 14:00\n나. 장소: 공학관"
+    assert find_deadline("", text, "2026-12-15") == ""
+
+
+@pytest.mark.parametrize("other", ["취소기간", "환불 신청기간", "설문기간", "강의평가 기간", "학점포기 기간"])
+@pytest.mark.parametrize("sign_up", ["신청", "신청기간", "가. 접수"])
+def test_undoing_it_later_is_not_the_deadline(sign_up, other):
+    body = f"{sign_up}: 12. 22. ~ 12. 28.\n{other}: 12. 29. ~ 1. 5."
+    assert find_deadline("특강 신청 안내", body, "2026-12-15") == "12월 28일(월)"
+
+
+def test_the_period_under_a_heading_gives_way_to_a_date_for_signing_up():
+    body = "참가자 모집\n가. 기간: 1. 11. ~ 1. 16.\n나. 신청: 12. 28.까지"
+    assert find_deadline("캠프 안내", body, "2026-12-15") == "12월 28일(월)"
+
+
+@pytest.mark.parametrize(
+    "title,shown",
+    [
+        ("수강신청 변경 안내", "12월 28일(월)"),
+        ("수강신청 확인 및 변경 안내", "12월 28일(월)"),
+        ("다전공 변경 안내", "12월 28일(월)"),
+        ("증명서 신청 시스템 변경 안내", ""),
+        ("셔틀버스 신청 노선 변경 안내", ""),
+        ("전공 강의실 변경 안내", ""),
+    ],
+)
+def test_the_days_of_a_change_are_a_deadline_only_when_students_make_it(title, shown):
+    assert find_deadline(title, "변경기간: 12. 22. ~ 12. 28.", "2026-12-15") == shown
+
+
+@pytest.mark.parametrize("event", ["신입생 캠프", "활동내용: 신입생 안내\n활동기간", "전체 일정", "재학생 멘토링 기간"])
+def test_an_event_for_some_grade_does_not_make_the_deadline_differ_by_grade(event):
+    body = f"모집대상: 재학생\n모집기간: 12. 22. ~ 12. 28.\n{event}: 2. 15. ~ 2. 17."
+    assert find_deadline("서포터즈 모집", body, "2026-12-15") == "12월 28일(월)"
+
+
+@pytest.mark.parametrize("event", ["실습기간", "교육기간", "활동기간", "근무기간"])
+def test_who_may_apply_does_not_make_the_deadline_differ_by_grade(event):
+    for who in ("3~4학년 재학생", "2학년 이상", "3, 4학년"):
+        text = f"모집대상: {who}\n신청기간: {SPAN}\n{event}: 1. 11.(월) ~ 1. 16.(토)"
+        assert find_deadline("현장실습 참여학생 모집", text, "2026-12-15") == "12월 28일(월) 17:00"
+
+
+@pytest.mark.parametrize("marks", [("가. ", "나. "), ("1) ", "2) "), ("- ", "- "), ("", "")])
+@pytest.mark.parametrize("heading", ["수강신청 일정", "1. 신청 기간"])
+def test_each_grade_signs_up_on_its_own_day(heading, marks):
+    for first, second in (("4학년", "3학년"), ("신입생", "1학년"), ("4학년 재학생", "전학년 재학생")):
+        text = f"{heading}\n{marks[0]}{first}: 12. 21.(월) 09:30 ~ 17:00\n{marks[1]}{second}: 12. 22.(화) 09:30 ~ 17:00"
+        assert find_deadline("수강신청 안내", text, "2026-12-15") == BY_GRADE
+
+
+@pytest.mark.parametrize(
+    "first,rest",
+    [("4학년", "전체 학년"), ("4학년", "전체"), ("4학년", "그 외"), ("3, 4학년", "1, 2학년"), ("3·4학년", "1·2학년"),
+     ("졸업예정자", "재학생")],
+)  # fmt: skip
+@pytest.mark.parametrize("days", [("12. 21. ~ 12. 22.", "12. 23. ~ 12. 24."), ("12. 21.까지", "12. 23.까지")])
+@pytest.mark.parametrize("marks", [("가. ", "나. "), ("", "")])
+def test_the_rest_of_the_students_sign_up_on_another_day(first, rest, days, marks):
+    body = f"신청 일정\n{marks[0]}{first}: {days[0]}\n{marks[1]}{rest}: {days[1]}"
+    assert find_deadline("수강신청 안내", body, "2026-12-15") == BY_GRADE
+
+
+@pytest.mark.parametrize("label", ["수강신청 정정기간", "취소기간", "강의평가 기간"])
+def test_undoing_it_grade_by_grade_does_not_hide_the_deadline(label):
+    body = f"수강신청 기간: 12. 22. ~ 12. 28.\n{label}\n4학년: 1. 4. ~ 1. 5.\n전학년: 1. 6. ~ 1. 7."
+    assert find_deadline("수강신청 안내", body, "2026-12-15") == "12월 28일(월)"
+    assert find_deadline("수강신청 안내", body.partition("\n")[2], "2026-12-15") == BY_GRADE
 
 
 def test_an_interview_hour_is_not_a_deadline_but_the_hours_of_sign_up_are():
