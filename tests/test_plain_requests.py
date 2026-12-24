@@ -83,6 +83,15 @@ def chat():
         ("안 울려요", "지금 테스트 받기"),
         ("알림 소리가 안 나요", "지금 테스트 받기"),
         ("알림 소리가 안 울려요", "지금 테스트 받기"),
+        ("시험기간엔 꺼줘", "일시정지"),
+        ("주말엔 쉬고 싶어", "일시정지"),
+        ("매일 아침 9시에", "✓ 즉시 알림"),
+        ("매일 저녁 7시에 받을래요", "✓ 즉시 알림"),
+        ("받은 공지 목록", "전체 공지 보기"),
+        ("지난 알림 다시 보여줘", "전체 공지 보기"),
+        ("알림 기록", "전체 공지 보기"),
+        ("버튼이 안 눌려", "알림이 안 와요"),
+        ("문의하기", "알림이 안 와요"),
     ],
 )
 def test_requests_open_the_matching_screen(chat, said, expected):
@@ -128,6 +137,11 @@ def test_requests_open_the_matching_screen(chat, said, expected):
         "취업 빼고 다",
         "취업 추가 모집",
         "수강신청 추가하고 싶은데 방법",
+        "매일 장학금",
+        "시험기간 도서관",
+        "주말",
+        "지난 공지 장학금",
+        "문의 전화",
     ],
 )
 def test_words_that_look_for_notices_are_still_searched(words):
@@ -322,3 +336,40 @@ def test_an_unclear_year_is_asked_again(unclear):
         chat.send("edit", button=True)
         chat.send("컴공")
         assert "[2/5]" in chat.send(unclear)
+
+
+@pytest.mark.parametrize(
+    ("asked", "found"),
+    [
+        # 말끝은 찾을 말이 아니다.
+        ("다전공 신청하고 싶은데", "다전공 신청"),
+        ("다전공 신청하려면 어떻게 해요", "다전공 신청"),
+        ("재입학하려면", "재입학 시행"),
+        ("재입학 관심있어요", "재입학 시행"),
+        # 학교는 다르게 부른다.
+        ("복수전공", "다전공 신청"),
+        ("복수전공 신청하고 싶은데", "다전공 신청"),
+        ("졸업식 언제야?", "학위수여식"),
+        ("겨울방학 특강", "동계 특강"),
+        ("교외장학금", "우양재단"),
+        # 무엇을 찾는지 말하지 않았다.
+        ("이거 신청 어떻게 해", ""),
+        ("어떻게 하는 거예요", ""),
+    ],
+)
+def test_the_way_students_ask_finds_the_notice(chat, asked, found):
+    add(chat.db, "234:21", "1학기 다전공 신청 안내", "학사공지", 2)
+    add(chat.db, "234:22", "제140회 학위수여식 안내", "학사공지", 2)
+    add(chat.db, "234:23", "동계 특강 안내", "학생생활", 2)
+    add(chat.db, "235:21", "[교외] 우양재단 장학금", "장학공지", 2)
+    vague = "인턴도 하고 싶은데 어떻게 해야 할지 막막하다면 신청하세요."
+    add(chat.db, "238:21", "비전 프로그램 모집", "학생생활", 1, vague)
+    screen = chat.send(asked)
+    assert "비전 프로그램" not in screen
+    assert found in screen if found else "찾은 공지가 없어요" in screen
+
+
+def test_my_department_means_the_one_i_registered(chat):
+    for words in ("내 학과 공지", "우리 학과 공지", "우리과 공지 보여줘"):
+        screen = chat.send(words)
+        assert "캡스톤디자인" in screen and "재입학" not in screen, words

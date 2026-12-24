@@ -4,7 +4,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from . import grade, phrases
+from . import grade, majors, phrases
 from .brief import quoted
 from .crawl import catalog
 from .messages import WEEKDAYS, format_delivery, notification_check, notification_sample, preview, reply, welcome
@@ -302,6 +302,9 @@ def _expired_search(why: str) -> dict:
     return reply(f"{why} 다시 검색해 주세요.", ("다시 검색", "input:search"), ("처음 화면", "/start"))
 
 
+_MY_MAJOR_RE = re.compile(r"^(?:내|우리|저희)\s*(?:학과|학부|전공|과)(?=\s|$)")
+
+
 def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, bool]:
     """The screen, and whether it answers the student: notices, or a period that can be widened."""
     uid = int(user["chat"])
@@ -309,6 +312,10 @@ def _search(db: sqlite3.Connection, user: sqlite3.Row, arg: str) -> tuple[dict, 
     seq = int(state.get("seq", 0)) + 1
     sid = format(seq, "x")
     state["seq"] = seq
+    major = str(_load_json_dict(user["profile"]).get("major") or "").split(",")[0].strip()
+    if found := majors.find(major):
+        # "우리 과 공지"의 과는 등록한 학과다.
+        arg = _MY_MAJOR_RE.sub(found.name, arg)
     query, error = parse_query(arg, catalog(), datetime.now(KST).date(), sid)
     if error is not None:
         return reply(error, ("다시 검색", "input:search"), ("처음 화면", "/start")), False

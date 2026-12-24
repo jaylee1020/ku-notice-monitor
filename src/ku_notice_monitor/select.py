@@ -980,7 +980,9 @@ def _read_audience(title: str, body: str, stated: str, published: str) -> Audien
         also_years=frozenset(_parse_years(also)[0]),
         # "신입생 및 재학생" lists two groups. A person needs to belong to only one of them.
         cohort="입생" in target and not re.search(r"[1-6]\s*학년(?!\s*도)|[고저]학년", target),
-        next_year=bool(basis and school_year and int(basis[1]) == school_year + 1) or "진급예정" in target,
+        next_year=bool(basis and school_year and int(basis[1]) == school_year + 1)
+        or "진급예정" in target
+        or bool(re.search(r"[1-6]\s*학년\s*(?:1\s*학기\s*)?(?:으로\s*)?진[급학]\s*예정", f"{target} ; {also}")),
         next_term=bool(re.search(rf"{school_year + 1}\s*(?:학년도|년)?\s*-?\s*1(?:\s*학기|\b)", title)),
         graduate_only=bool(graduate) and not _CEREMONY_RE.search(title),
         foreigner_only=bool(

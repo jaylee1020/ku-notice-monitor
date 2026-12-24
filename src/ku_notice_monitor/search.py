@@ -50,6 +50,33 @@ _VAGUE = frozenset(
     "언제 언제야 언제까지 언제까지야 언제까지인가요 언제에요 언제예요 언제인가요".split()
 )
 
+# 말끝과 되묻는 말. 공지 본문의 "하고 싶은데 어떻게"와 맞으면 엉뚱한 공지가 나온다.
+_FILLER_RE = re.compile(
+    r"(?:하고)?싶\w*|어떻게\w*|어떡\w*|하려면|하려고|하는법|하는|하고|받고|알고|해|해요|하나요|하면|되나\w*|될까\w*|돼\w*|"
+    r"거예요|거야|이거|그거|이건|자세히|다시|며칠|뭐뭐|관심(?:이|은)?있\w*|있을까\w*|있는지"
+)
+# "신청하려면", "재입학하고"
+_VERB_END_RE = re.compile(
+    r"(?<=[가-힣]{2})(?:하고|하려\w*|하는\w*|하기|하면|하나요|할래\w*|할|한|해야\w*|되는|인데|이요)$"
+)
+# 학생이 부르는 이름과 학교가 공지에 적는 이름
+_SAME = {
+    "복수전공": "다전공",
+    "복전": "다전공",
+    "졸업식": "학위수여식",
+    "군휴학": "휴학",
+    "겨울방학": "동계",
+    "여름방학": "하계",
+    "계절수업": "계절학기",
+    "국장": "국가장학금",
+    "알바": "근로",
+    "토익": "어학성적",
+}
+
+
+def _named(word: str) -> tuple[str, ...]:
+    return (word, _SAME[word]) if word in _SAME else (word,)
+
 
 @dataclass
 class SearchQuery:
@@ -231,9 +258,17 @@ def _spoken(words: list[str]) -> tuple[list[str], str, int]:
             left = [w for w, b, u in zip(said, bare, until, strict=True) if not {b, u} & unsaid]
             return [w for w in left if not w.startswith("마감")], "", within
     period = next((_PERIOD_WORDS[w] for w in bare if w in _PERIOD_WORDS), "")
-    kept = [w for w, b in zip(said, bare, strict=True) if b not in _PERIOD_WORDS and b not in _VAGUE]
+    kept = [
+        w
+        for w, b in zip(said, bare, strict=True)
+        if b not in _PERIOD_WORDS and b not in _VAGUE and not _FILLER_RE.fullmatch(b)
+    ]
     if len(words) < 2 and not period:
         return words, "", -1
+    if len(kept) < len(said) and not period and all(w.strip("?!.,~") in _COMMON for w in kept):
+        if any(_FILLER_RE.fullmatch(b) for b in bare):
+            # "이거 신청 어떻게 해"는 무엇을 찾는지 알 수 없다.
+            return words, "", -1
     if len(kept) < len(said):
         # "장학금은 언제까지야"처럼 말로 물었다. 조사를 떼야 그 말이 든 공지를 다 찾는다.
         kept = [re.sub(r"(?<=\w\w)[은는을를]$", "", w.strip("?!.,~")) for w in kept]
@@ -339,14 +374,16 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
     params: list[object] = []
     text_expr = _TEXT
     for kw in q.keywords:
-        like = f"%{_escape_like(kw.lower())}%"
-        clause = f"{text_expr} LIKE ? ESCAPE '\\'"
-        params.append(like)
-        if len(kw) >= 3 and " " not in kw:
-            # "국가근로" also finds "국가 근로".
-            clause = f"({clause} OR replace({text_expr}, ' ', '') LIKE ? ESCAPE '\\')"
+        either: list[str] = []
+        for name in _named(kw):
+            like = f"%{_escape_like(name.lower())}%"
+            either.append(f"{text_expr} LIKE ? ESCAPE '\\'")
             params.append(like)
-        clauses.append(clause)
+            if len(name) >= 3 and " " not in name:
+                # "국가근로" also finds "국가 근로".
+                either.append(f"replace({text_expr}, ' ', '') LIKE ? ESCAPE '\\'")
+                params.append(like)
+        clauses.append(f"({' OR '.join(either)})")
     if q.boards:
         placeholders = ",".join("?" for _ in q.boards)
         clauses.append(f"board IN ({placeholders})")
@@ -369,8 +406,9 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
     clamped = max(0, min(page, pages - 1))
     # A notice about the words comes before one that only mentions them.
     phrase = f"%{_escape_like(''.join(q.keywords).lower().replace(' ', ''))}%"
-    in_title = " AND ".join(["replace(lower(title), ' ', '') LIKE ? ESCAPE '\\'"] * len(q.keywords)) or "1"
-    words = [f"%{_escape_like(kw.lower().replace(' ', ''))}%" for kw in q.keywords]
+    titled = "replace(lower(title), ' ', '') LIKE ? ESCAPE '\\'"
+    in_title = " AND ".join(f"({' OR '.join([titled] * len(_named(kw)))})" for kw in q.keywords) or "1"
+    words = [f"%{_escape_like(name.lower().replace(' ', ''))}%" for kw in q.keywords for name in _named(kw)]
     # 마감이 가까운 순서. 물음표 순서도 ORDER BY에 나오는 순서와 같아야 한다.
     soonest = "days_left(deadline, published, ?), " if q.closing >= 0 else ""
     order = [datetime.now(KST).date().isoformat()] if soonest else []
@@ -394,32 +432,47 @@ def _navigation() -> list[dict[str, str]]:
 _COMMON = frozenset("신청 모집 안내 공고 방법 추천 관련 대상 기간 일정 확인 선발 접수".split())
 
 
+def _common(word: str) -> bool:
+    return word in _COMMON or bool(_FILLER_RE.fullmatch(word))
+
+
 def forgive(db: sqlite3.Connection, q: SearchQuery, catalog_boards: list[dict]) -> tuple[SearchQuery, list[str]]:
     """Rescue a sentence such as "장학금은 언제까지야?": drop particles and words no notice contains."""
     said = [word.strip("?!.,~ ") or word for word in q.keywords]
-    forms = [list(dict.fromkeys((word, PARTICLE_RE.sub("", word)))) for word in said]
+    forms = [list(dict.fromkeys((word, PARTICLE_RE.sub("", word), _VERB_END_RE.sub("", word)))) for word in said]
+    # "교외장학금"은 "[교외] ○○재단 장학금"도 찾는다.
+    halves = {
+        word: (word[:at], word[at:])
+        for word in said
+        for at in range(2, len(word) - 1)
+        if topic(word[at:]) and not topic(word)
+    }
     # 어떤 말이 함께 나오는지 공지를 한 번만 훑어 알아낸다. 고른 기간과 게시판은 보지 않는다. 넓히면 찾을 수 있어서다.
-    needles = {form: form.lower().replace(" ", "") for each in forms for form in each if form}
+    looked = {form for each in (*forms, *halves.values()) for form in each if form}
+    needles = {name: name.lower().replace(" ", "") for form in looked for name in _named(form)}
     together: set[frozenset[str]] = set()
     for (text,) in db.execute(f"SELECT {_TEXT} FROM posts WHERE {_LATEST} AND {_REAL}"):
         joined = text.replace(" ", "") if any(len(needle) >= 3 for needle in needles.values()) else ""
-        together.add(
-            frozenset(f for f, needle in needles.items() if f.lower() in text or len(needle) >= 3 and needle in joined)
-        )
+        there = {f for f, needle in needles.items() if f.lower() in text or len(needle) >= 3 and needle in joined}
+        together.add(frozenset(form for form in looked if not there.isdisjoint(_named(form))))
     known = frozenset().union(*together)
+    for at in reversed(range(len(said))):
+        parts = halves.get(said[at])
+        if parts and not any(form in known for form in forms[at]) and any(set(parts) <= found for found in together):
+            said[at : at + 1], forms[at : at + 1] = parts, [[part] for part in parts]
     kept = [next((f for f in each if f in known), "") for each in forms]
     dropped = [word for word, form in zip(said, kept, strict=True) if not form]
     for word in dropped:
-        there = _at_department(replace(q, keywords=[*filter(None, kept), word]), word, catalog_boards)
-        if there and run_search(db, replace(there, since=None, until=None, closing=-1))[1]:
-            return there, [w for w in dropped if w != word]
+        major = _at_department(replace(q, keywords=[*filter(None, kept), word]), word, catalog_boards)
+        if major and run_search(db, replace(major, since=None, until=None, closing=-1))[1]:
+            return major, [w for w in dropped if w != word]
     # 말을 모두 담은 공지가 없으면 주제와 긴 말부터 담아 찾을 수 있는 데까지 찾는다.
     chosen: set[str] = set()
-    for form in sorted(filter(None, kept), key=lambda f: (not topic(f), f in _COMMON, -len(f))):
+    for form in sorted(filter(None, kept), key=lambda f: (not topic(f), _common(f), -len(f))):
         if any(chosen | {form} <= found for found in together):
             chosen.add(form)
     dropped += [form for form in kept if form and form not in chosen]
-    if dropped and all(form in _COMMON or len(form) < 2 for form in chosen):
+    if dropped and all(_common(form) or len(form) < 2 for form in chosen):
         return q, []
     return replace(q, keywords=[form for form in kept if form in chosen]), dropped
 
