@@ -206,6 +206,8 @@ def _why_interests(major: str, boards: object = None) -> str:
         return ""
     if not major:
         return "학과를 정하지 않아서 관심 분야로 공지를 찾아요."
+    if not all(majors.find(name.strip()) for name in major.split(",")):
+        return f"{major} 게시판을 찾지 못해서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
     return f"{major} 게시판은 아직 모으지 않아서, 관심 분야가 없으면 보내드릴 공지가 거의 없어요."
 
 
@@ -410,16 +412,20 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
         return asking
     label = FIELDS[single] if single else "내 정보"
     note = _major_note(profile.get("major") or "") if single in (None, "major") else ""
+    extra: list[tuple[str, str]] = []
     if single == "major" and not profile.get("interests"):
         # 학과만 바꾸면 관심 분야를 묻는 화면을 지나지 않는다.
         if why := _why_interests(profile["major"], profile.get("boards")):
-            note, action = f"{why} 관심 분야를 골라 주세요.", ("관심 분야 고르기", "field:interests")
+            more = " 다만 관심 분야를 비워 두면 보내드릴 공지가 거의 없어요. 관심 분야를 골라 주세요."
+            note = f"{note}{more}" if note else f"{why} 관심 분야를 골라 주세요."
+            extra = [("관심 분야 고르기", "field:interests")]
     if single == "interests" and any(t not in interests.TOPICS for t in profile["interests"] or [""]):
         note = _interest_note(profile["interests"])
     if note:
         message += f"\n\n💡 {note}"
     return reply(
         f"✅ {label} 저장 완료\n{message}\n\n{_format_profile_summary(profile, user)}",
+        *extra,
         ("맞춤 공지 보기", "personal"),
         action,
         ("내 정보 수정", "/profile"),

@@ -274,6 +274,7 @@ kubot scripts/check_feeds.py --json https://www.konkuk.ac.kr/bbs/konkuk/234/rssL
 | `409 Conflict`, `health`의 "학생이 보낸 메시지를 받지 못하고 있습니다" | 동일 토큰으로 다른 long polling 프로세스가 실행 중이거나 웹훅이 남아 있음. 중복 프로세스를 종료하고, 웹훅은 `curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/deleteWebhook"`으로 해제한다. 밀린 메시지는 해제한 뒤 그대로 들어온다 |
 | 특정 사용자 `blocked` 전환 | 사용자가 봇을 차단해 Telegram `403`을 수신한 정상 처리 결과. 사용자가 다시 `/start`로 대화를 열면 복구 가능 |
 | `health`에서 heartbeat 지연 | 프로세스 중단 여부, `CRAWL_INTERVAL_SEC` 대비 `--max-stale` 값, 디스크 여유 공간 및 네트워크 지연 확인 |
+| `health`의 "공지 N건의 본문을 이어서 읽지 못해" | 목록은 열리지만 공지 페이지에서 본문을 찾지 못하는 상태. 알림에 마감과 대상이 빠진다. 공지 하나를 브라우저로 열어 정상이면 학교가 페이지 모양을 바꾼 것이므로 `crawl.py`의 `_DETAIL_SELECTORS`를 새 모양에 맞춘다 |
 | `health`의 "학교 웹 방화벽이 봇을 막고 있습니다" | 학교 방화벽이 봇의 서버 주소를 막아 게시판 대신 차단 안내 페이지를 준 상태. 봇은 같은 주소에서 세 번 이어 막히면 30분부터 최대 6시간까지 쉬었다가 한 번씩만 다시 시도하고, 풀리면 밀린 공지를 보낸다(오래 막혔으면 요약으로). **User-Agent나 IP를 바꿔 우회하지 않는다.** 하루가 지나도 풀리지 않으면 정보인프라팀(02-450-3973, infra@konkuk.ac.kr)에 서버 IP와 봇의 용도를 알리고 해제를 요청한다 |
 | 특정 게시판 수집 실패 지속 | `scripts/check_feeds.py --board <ID>`로 목록·형식 변경·robots 정책 여부 확인. 학교가 게시판을 옮겼으면 `boards.yaml`의 주소를 고치고, 없앴으면 `enabled: false`로 끈다. 공지 상세 페이지가 안 열리면 다음 두 번의 방문까지 기다렸다가 목록에 있는 내용만으로 보낸다 |
 | Gemini 응답 중단 | `ops.py stats`로 일일·월간 예약량 확인. `GEMINI_MONTHLY_USD=0` 여부, `429`/`401`/`403` 쿨다운 진입 여부 확인(쿨다운 중에도 로컬 규칙으로 정상 발송됨) |

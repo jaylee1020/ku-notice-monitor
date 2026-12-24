@@ -410,7 +410,9 @@ def test_heartbeat_names_the_boards_that_fail(db, tmp_path, monkeypatch, error, 
 
     async def wait(stop: asyncio.Event, timeout: float) -> bool:
         if timeout >= 60:
-            seen.append(json.loads(beat.read_text(encoding="utf-8"))["failing_boards"])
+            written = json.loads(beat.read_text(encoding="utf-8"))
+            seen.append(written["failing_boards"])
+            assert written["unread_pages"] == 0
             school.broken.clear()
             if len(seen) == 2:
                 stop.set()
@@ -581,6 +583,23 @@ def test_unreadable_page_does_not_hold_the_board_back_forever(phone):
     school.visit(phone.db, board)
     for i in range(30):
         school.write(board, f"성적 장학생 모집 {i}호", "대상: 재학생")
+    for _ in range(4):
+        school.visit(phone.db, board)
+    assert len(phone.receive()) < 30
+    school.visit(phone.db, board)
+    assert len(phone.receive()) >= 28
+
+
+def test_a_broken_page_does_not_cost_the_next_notice_its_own_retry(phone):
+    """앞 공지를 포기하는 바로 그때 뒤 공지가 한 번 안 열려도, 뒤 공지는 따로 기다린다."""
+    school, board = NoPages(), listed_board()
+    school.write(board, "예전 글", days_ago=5)
+    school.visit(phone.db, board)
+    school.write(board, "성적 장학생 모집", "대상: 재학생")
+    school.write(board, "근로 장학생 모집", "대상: 재학생")
     for _ in range(3):
         school.visit(phone.db, board)
-    assert len(phone.receive()) == 30
+    assert ["성적" in card for card in phone.receive()] == [True]
+    school.down = False
+    school.visit(phone.db, board)
+    assert ["근로" in card and "대상: 재학생" in card for card in phone.receive()] == [True]

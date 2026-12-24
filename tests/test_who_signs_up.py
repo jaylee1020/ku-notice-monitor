@@ -135,6 +135,16 @@ def test_changing_only_the_department_also_asks_for_an_interest(chat):
     assert "거의 없어요" not in chat.send("사학과")
 
 
+def test_mistyped_department_without_interests_is_still_reported(chat):
+    for answer in ("컴공", "2학년", "재학", "없어요", "건너뛰기"):
+        chat.send(answer)
+    chat.db.execute("update people set state='paused'")
+    chat.send("field:major", button=True)
+    screen = chat.send("컴퓨더공학과")
+    assert "목록에서 찾지 못해" in screen and "다시 적어 주세요" in screen and "관심 분야를 골라 주세요" in screen
+    assert {"관심 분야 고르기", "다시 받기"} <= set(chat.buttons())
+
+
 def test_keeping_empty_interests_with_a_department_without_a_board(chat):
     for answer in ("컴공", "2학년", "재학", "없어요", "건너뛰기"):
         chat.send(answer)

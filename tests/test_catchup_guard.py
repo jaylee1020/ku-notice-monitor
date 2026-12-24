@@ -148,7 +148,7 @@ def test_catchup_sends_recent_only_and_bundles_older_across_boards(monkeypatch) 
         ],
     )
 
-    reader = AsyncMock(body_waits={})
+    reader = AsyncMock(body_waits={}, unread_pages=0)
     reader.http = MagicMock()
     reader.fetch.side_effect = [
         (rss_data, "e2", ""),
@@ -219,7 +219,7 @@ def test_catchup_disabled_sends_all_individually(monkeypatch) -> None:
             (600, "사흘 전 장학 안내", "Thu, 17 Dec 2026 10:00:00 +0900", "대상: 재학생"),
         ],
     )
-    reader = AsyncMock(body_waits={})
+    reader = AsyncMock(body_waits={}, unread_pages=0)
     reader.http = MagicMock()
     reader.fetch.return_value = (rss_data, "e1", "")
 
@@ -252,7 +252,7 @@ def test_runtime_run_activates_catchup_guard_on_stale_restart(tmp_path, monkeypa
             (699, "오래된 장학 공지 2", "Thu, 17 Dec 2026 10:00:00 +0900", "대상: 재학생"),
         ],
     )
-    fake_reader = AsyncMock(body_waits={})
+    fake_reader = AsyncMock(body_waits={}, unread_pages=0)
     fake_reader.http = MagicMock()
     fake_reader.fetch.return_value = (rss_data, "e9", "")
 

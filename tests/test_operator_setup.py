@@ -220,3 +220,12 @@ def test_health_names_the_school_firewall(tmp_path):
     assert issues(24, 20, 0) == []
     late = issues(24, 18, 2, hours=30)
     assert len(late) == 3 and "18개" in late[-1] and "방화벽" in late[-1]
+
+
+def test_health_notices_that_notices_have_lost_their_text(tmp_path):
+    """학교가 공지 페이지 모양을 바꾸면 게시판은 모두 멀쩡한데 마감 없는 알림만 나간다."""
+    path, beat = tmp_path / "ku.sqlite3", tmp_path / "beat.json"
+    connect(str(path)).close()
+    for unread, healthy in ((4, True), (5, False)):
+        write_heartbeat(beat, {"boards_ok": 44, "boards_failed": 0, "unread_pages": unread})
+        assert health_check(path, heartbeat_path=beat)["ok"] == healthy

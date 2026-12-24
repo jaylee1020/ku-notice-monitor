@@ -34,8 +34,12 @@ _BLOCK_PAGE = ("웹 공격 차단 페이지", "웹 방화벽에 의해 차단")
 _BLOCKS_BEFORE_REST = 3
 _BLOCK_REST_SEC = 1800
 _BLOCK_REST_MAX_SEC = 6 * 3600
-# Visits in a row that wait for unreadable notice pages before notices go out with what the list shows.
+# Visits that wait for an unreadable notice page before the notice goes out with what the list shows.
 _BODY_RETRIES = 2
+# The same for all notices of a board together, so that a queue of unreadable pages does not wait for days.
+_BOARD_WAITS = 4
+# A longer Crawl-delay would hold up every other board.
+_LONGEST_PAUSE_SEC = 60
 KST = ZoneInfo("Asia/Seoul")
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
@@ -241,6 +245,7 @@ class Reader:
         self.page_failures: dict[int, int] = {}
         self.blocked: dict[str, int] = {}
         self.body_waits: dict[str, int] = {}
+        self.unread_pages = 0
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -259,8 +264,10 @@ class Reader:
         wait = self.next.get(host, 0) - time.monotonic()
         if wait > 10 and self.blocked.get(host):
             raise StillBlocked(f"학교 웹 방화벽이 봇을 막아 쉬는 중 ({safe_host}: {wait / 60:.0f}분 남음)")
-        if wait > 10:
+        if wait > 10 and self.failures.get(host):
             raise Unasked(f"요청 대기 시간 초과 ({safe_host}: {wait:.1f}s)")
+        if wait > _LONGEST_PAUSE_SEC:
+            raise TimeoutError(f"요청 간격이 너무 김 ({safe_host}: {wait:.1f}s)")
         if wait > 0:
             await asyncio.sleep(wait)
         delay = 1 if robots else self.rules[host][1].crawl_delay(AGENT) or 1
@@ -330,18 +337,25 @@ async def _enrich_body(reader: Reader, n: Notice) -> None:
         # Without its text a notice has no deadline and no eligibility, and it is never read again.
         # Notices are recorded oldest first, so stopping here loses none. A page that keeps failing must not
         # hold the board back, but a page that was not even requested tells nothing.
-        waited = reader.body_waits.get(board, 0)
-        if waited >= _BODY_RETRIES and not isinstance(error, Unasked):
-            return
-        reader.body_waits[board] = waited + 1
-        raise
-    reader.body_waits.pop(board, None)
+        if isinstance(error, Unasked):
+            raise
+        waits = reader.body_waits
+        if waits.get(n.key, 0) < _BODY_RETRIES and waits.get(board, 0) < _BOARD_WAITS:
+            waits[n.key], waits[board] = waits.get(n.key, 0) + 1, waits.get(board, 0) + 1
+            raise
+        waits.pop(n.key, None)
+        reader.unread_pages += 1
+        return
+    for key in (n.key, board):
+        reader.body_waits.pop(key, None)
     if not detail:
         return
     soup = BeautifulSoup(_decode(detail), "html.parser")
     for tag in soup.select("script, style, noscript"):
         tag.decompose()
     content = soup.select_one(_DETAIL_SELECTORS)
+    # A new page design would leave every notice without its text, and nothing else would show it.
+    reader.unread_pages = 0 if content else reader.unread_pages + 1
     if content:
         full = _block_text(content)
         if len("".join(full.split())) >= len("".join(n.body.split())):
