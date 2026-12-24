@@ -425,7 +425,7 @@ def _finish(db: sqlite3.Connection, user: sqlite3.Row, draft: dict, existing: di
     if single == "interests" and any(t not in interests.TOPICS for t in profile["interests"] or [""]):
         note = _interest_note(profile["interests"])
     if note:
-        message += f"\n\n💡 {note}"
+        message += f"\n\n{note}"
     return reply(
         f"✅ {label} 저장 완료\n{message}\n\n{_format_profile_summary(profile, user)}",
         *extra,

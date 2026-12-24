@@ -154,7 +154,7 @@ def _exclude_menu(excludes: list[str], has_profile: bool, notice: str | None = N
         lines.append("등록된 제외 키워드가 없어요.")
         lines.append("받고 싶지 않은 단어를 추가하면 그 단어가 들어간 공지는 보내지 않아요.")
     if not has_profile:
-        lines.append("\n💡 아직 내 정보가 없어요. /start 로 등록하면 함께 적용돼요.")
+        lines.append("\n아직 내 정보가 없어요. /start 로 등록하면 함께 적용돼요.")
     if notice:
         lines.extend(["", notice])
 
