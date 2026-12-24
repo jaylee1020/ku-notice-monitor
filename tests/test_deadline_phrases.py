@@ -6,7 +6,7 @@ import time
 import pytest
 
 from ku_notice_monitor.brief import brief
-from ku_notice_monitor.deadline import find_deadline, tidy
+from ku_notice_monitor.deadline import find_deadline, find_opening, tidy
 
 IN_BODY = {
     # 마감이 있다.
@@ -314,6 +314,48 @@ def test_an_extended_deadline_in_the_title_wins():
     assert find_deadline("[모집연장] 서포터즈 모집 (~1/5)", body, "2026-12-20") == "2027년 1월 5일(화)"
 
 
+def test_an_interview_hour_is_not_a_deadline_but_the_hours_of_sign_up_are():
+    assert find_deadline("", "면접평가 일시: 12. 28.(월) 14:00부터 16:00까지", "2026-12-20") == ""
+    for what in ("신청일시", "접수 일시", "설문조사 일시", "투표 일시"):
+        assert find_deadline("", f"{what}: 12. 22.(화) ~ 12. 28.(월)", "2026-12-20") == "12월 28일(월)"
+
+
+def test_a_report_due_later_is_not_the_deadline_of_a_first_come_sign_up():
+    later = "활동보고서는 1월 31일까지 제출"
+    assert find_deadline("서포터즈 모집", "신청기간: 12. 22.(화) 10:00부터 선착순\n" + later, "2026-12-20") == ""
+    assert find_deadline("보고서 제출 안내", later, "2026-12-20") == "2027년 1월 31일(일)"
+
+
+@pytest.mark.parametrize(
+    ("line", "opens"),
+    [
+        ("신청은 {}에 시작합니다.", True),
+        ("{}에 신청이 시작됩니다.", True),
+        ("{}부터 구글폼으로 접수합니다.", True),
+        ("▶ 신청방법: 포털 신청 ({}부터)", True),
+        ("신청기간: {} ~ 모집 완료 시", True),
+        ("실습은 {}부터이며 신청은 이메일로 합니다.", False),
+        ("신청 결과는 {}부터 확인할 수 있습니다.", False),
+        ("행사일시: {} 선착순 입장", False),
+        ("{}부터 신청 시스템을 점검합니다.", False),
+        ("교육은 무료이며 {}부터 신청 가능합니다.", True),
+        ("{}부터 신청하면 됩니다.", True),
+        ("{}부터 신청할 수 없습니다.", False),
+        ("{}부터 신청 가능(선착순 마감)", True),
+        ("{}부터 신청을 받으며 정원이 차면 마감합니다.", True),
+        ("{}부터 신청이 마감됩니다.", False),
+        ("{}부터 신청 접수를 종료합니다.", False),
+        ("{}부터 신청하신 분께 순차 지급합니다.", False),
+        ("{}부터 신청 접수된 서류를 검토합니다.", False),
+        ("신청은 이메일, 교육은 {}부터 시작", False),
+        ("신청 기간은 끝났고 결과는 {}부터 확인", False),
+    ],
+)
+def test_the_day_sign_up_opens(line, opens):
+    for day in ("12. 22.(화)", "12월 22일(화) 오전 10시", "12/22 10:00"):
+        assert bool(find_opening("동계 프로그램", line.format(day), "2026-12-20")) == opens
+
+
 @pytest.mark.parametrize(
     "piece",
     ["12. 22.", "12. 22.부터 ", "신청기간: 12. 22. ~ ", "12/22 (", "일 ", "- 가 ", "12. 22." + " " * 200, " ", " \n"],
@@ -323,7 +365,9 @@ def test_a_long_list_of_dates_is_read_quickly(piece):
     text = (piece * 20000)[:20000]
     find_deadline("", text, "2026-12-20")
     tidy(text, "2026-12-20")
-    assert time.perf_counter() - started < 2
+    find_opening("", text, "2026-12-20")
+    brief("", text, "2026-12-20")
+    assert time.perf_counter() - started < 3
 
 
 @pytest.mark.parametrize(

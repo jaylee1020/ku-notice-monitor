@@ -94,7 +94,8 @@ def _bare(text: str) -> str:
 
 
 def _lines(title: str, body: str) -> list[str]:
-    text = body.replace("\xa0", " ")
+    # 빈칸이 길게 이어지면 줄을 나누는 데 오래 걸린다. 두 칸은 항목 사이를 뜻하기도 해서 남긴다.
+    text = re.sub(r"\s*\n\s*", "\n", re.sub(r"[^\S\n]{2,}", "  ", body.replace("\xa0", " ")))
     for pattern, new in _BREAKS:
         text = pattern.sub(new, text)
     name = _bare(title)

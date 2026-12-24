@@ -67,6 +67,8 @@ _REPLY = (
     r"신청|접수|모집|제출|지원|응모|등록|예약|추천|납부|설문|조사|투표|평가|회신|응답|답변|입력|정정|이수|반납"
     r"|수강\s?(?:변경|취소|철회|포기)"
 )
+# "면접평가 일시"는 답을 받는 때가 아니다.
+_ASKED = r"신청|접수|모집|제출|지원|응모|등록|설문(?:\s?조사)?|투표|회신"
 # 날짜 뒤로 같은 절 안. "~까지 참가자를 받으며 행사는 1월에 개최합니다"의 "개최"는 이 날짜의 말이 아니다.
 _CLAUSE = (
     r"(?:(?![.\n]|,\s|\s[-–/]\s|(?<=니다)\s|(?<=세요)\s|(?:[으하되]|이)며\s|(?:하|되|있|받|이)고[\s,]).){0,90}?"
@@ -80,7 +82,7 @@ _HOLDS_RE = re.compile(
 _REPLY_RE = re.compile(rf",?{_CLAUSE}(?:{_REPLY})")
 # "강의평가는 12월 22일부터 28일까지 진행합니다", "설문기간: ~", "장학금 신청은 홈페이지에서 ~까지 진행됩니다"
 _REPLIES_RE = re.compile(
-    rf"(?:{_REPLY}){_GAP}(?:기간|일정)?{_GAP}(?:(?:(?:은|는|이|가|을|를)\s|[:：])(?:(?!니다|\.\s|\n).){{0,40}}|[은는이가]?{_GAP})\Z"
+    rf"(?:(?:{_REPLY}){_GAP}(?:기간|일정)?|(?:{_ASKED}){_GAP}일[시자]){_GAP}(?:(?:(?:은|는|이|가|을|를)\s|[:：])(?:(?!니다|\.\s|\n).){{0,40}}|[은는이가]?{_GAP})\Z"
 )
 _EVENT = (
     r"(?:교육|활동|공사|운영|행사|실습|근무|파견|휴관|시험|전시|이용|사용|개최|봉사|캠프|연수|프로그램|진행|대여|공연|체험"
@@ -246,6 +248,46 @@ def _end_time(start: str, end: str) -> tuple[str, bool]:
     return end, last <= first
 
 
+_OPEN_LABEL_RE = re.compile(
+    r"(?:신청|접수|모집|지원|예약|등록)\s*(?:시작|오픈|개시)(?:\s*(?:일시?|시간))?\s*[:：]?\s*\Z"
+)
+_REPLY_WHEN_RE = re.compile(rf"(?:{_ASKED})\s*일시\s*[:：]?\s*\Z")
+# "12월 11일(금) 10시부터 신청을 받습니다". "~부터 증명서 신청 화면이 바뀝니다", "~부터 신청할 수 없습니다",
+# "~부터 신청하신 분께 지급합니다"는 아니다.
+_TAKES_RE = re.compile(
+    rf"{_CLAUSE}(?:{_REPLY})(?:을|를|이|가|은|는)?\s?(?:$|[.\n)]"
+    r"|(?:받(?![은지])|가능(?!\s?여부)|시작|오픈|개시|접수(?![된한자]|[을를이가]?\s?(?:마감|종료|중단))|하(?![신는지])|할(?=\s?수)|해|합|됩)"
+    r"(?![^.\n]{0,12}(?:없|못|않|불가)))"
+)
+# "12월 11일(금)에 신청이 시작됩니다", "신청은 12월 11일(금)에 시작합니다"
+_STARTS_RE = re.compile(rf"[^\S\n]*(?:\(?선착순|에\s(?:(?:{_REPLY})[을를이가]?\s)?(?:시작|오픈|열))")
+# "신청은 이메일로 받고 교육은 12. 11.(금)부터 시작"은 교육을 시작하는 날이다.
+_OTHER_TOPIC_RE = re.compile(
+    rf"(?:{_EVENT}|결과|발표|합격|지급|입사|배부|점검)[가-힣]{{0,4}}?(?:은|는|을|를|이|가|[:：])\s"
+)
+# "활동보고서는 1월 31일까지 제출"
+_LATER_RE = re.compile(r"보고서|후기|소감문|결과물|정산|영수증")
+
+
+def _line(text: str, found: _Found) -> str:
+    end = text.find("\n", found.end)
+    return text[text.rfind("\n", 0, found.start) + 1 : end if end >= 0 else len(text)]
+
+
+def _openings(text: str, base: date) -> Iterator[_Found]:
+    """신청이 열리는 날들."""
+    for found in _dates(text, base):
+        before, after = text[max(0, found.start - 60) : found.start].removesuffix("("), text[found.end :]
+        alone = not (found.spanned or found.until)
+        if alone and _OPEN_LABEL_RE.search(before):
+            yield found
+        elif found.opens or (alone and _STARTS_RE.match(after)):
+            said = _REPLIES_RE.search(before)
+            asks = (said and not _OTHER_TOPIC_RE.search(said[0])) or _TAKES_RE.match(after)
+            if asks and (not _EVENT_RE.search(before) or _REPLY_WHEN_RE.search(before)):
+                yield found
+
+
 def find_deadline(title: str, body: str, published: str) -> str:
     title, body = _packed(title), _packed(body)
     try:
@@ -317,12 +359,40 @@ def find_deadline(title: str, body: str, published: str) -> str:
 
     # 3. 그 밖의 "12월 31일까지"
     last = best or next((d for d in dates if d.until and not event(d)), None)
+    if last and not best and _LATER_RE.search(_line(body, last)) and any(_openings(body, base)):
+        # 신청은 여는 때만 적혀 있고, 이 날짜는 뽑힌 뒤에 할 일이다.
+        last = None
     if in_title and not (last and last.day < in_title.day):
         return _show(in_title, base)
     if not last or best:
         return _show(last, base) if last else ""
     by_grade = re.search(r"[1-6]\s*학년(?!\s*도)[^.\n]{0,12}$", body[: last.start]) and _differs(dates, last)
     return BY_GRADE if by_grade else _show(last, base)
+
+
+def find_opening(title: str, body: str, published: str, today: date | None = None) -> str:
+    """신청이 열리는 날 가운데 가장 이른 것. 이미 연 것은 뺀다."""
+    base = date.fromisoformat(published[:10]) if re.match(r"\d{4}-\d\d-\d\d", published) else date.today()
+    since = today or base
+    days = [found for text in (_packed(title), _packed(body)) for found in _openings(text, base)]
+    near = [found for found in days if since <= found.day <= base + timedelta(days=240)]
+    return _show(min(near, key=lambda found: found.day), base) if near else ""
+
+
+def opens_first(deadline: str, title: str, body: str, published: str, today: date) -> str:
+    """마감보다 여는 날에 맞춰 알려야 하는 공지의 여는 날. 마감이 없거나 선착순이면 여는 날을 놓치면 끝나기도 한다."""
+    closes = _shown(deadline, published) or _shown(find_deadline(title, body, published), published)
+    if closes and "선착순" not in title + body:
+        return ""
+    opening = find_opening(title, body, published, today)
+    opens = _shown(opening, published)
+    return opening if opens and not (closes and closes[0] <= opens[0]) else ""
+
+
+def act_by(deadline: str, title: str, body: str, published: str, today: date) -> str:
+    """이날보다 늦게 알려 주면 소용이 없는 날."""
+    known = deadline if is_day(deadline, published) else find_deadline(title, body, published)
+    return opens_first(deadline, title, body, published, today) or known
 
 
 _PLAIN_RE = re.compile(
@@ -366,6 +436,11 @@ def _shown(deadline: str | None, published: str | None) -> tuple[date, str] | No
     except ValueError:
         return None
     return day, m[5] or ""
+
+
+def is_day(deadline: str | None, published: str | None) -> bool:
+    """날짜로 읽히는 마감인가. "예산 소진 시까지"나 빈 글자는 아니다."""
+    return _shown(deadline, published) is not None
 
 
 def days_left(deadline: str, published: str, today: date) -> int | None:
