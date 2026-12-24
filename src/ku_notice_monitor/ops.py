@@ -290,8 +290,7 @@ def _validate_v2_backup(backup_path: Path) -> None:
             version = int(ver_row[0]) if ver_row else 0
             if version < MIN_V2_SCHEMA_VERSION:
                 raise ValueError(f"지원하지 않는 스키마 버전: {version}")
-            tables = _table_names(conn)
-            missing = REQUIRED_V2_TABLES - tables
+            missing = REQUIRED_V2_TABLES - _table_names(conn)
             if missing:
                 raise ValueError(f"필수 v2 테이블 누락: {', '.join(sorted(missing))}")
     except sqlite3.Error as exc:
@@ -574,11 +573,10 @@ def health_check(
                 version = int(ver_row[0]) if ver_row else 0
                 if version < MIN_V2_SCHEMA_VERSION:
                     issues.append(f"지원하지 않는 스키마 버전: {version}")
-                tables = _table_names(conn)
-                missing = REQUIRED_V2_TABLES - tables
+                missing = REQUIRED_V2_TABLES - _table_names(conn)
                 if missing:
                     issues.append(f"필수 v2 테이블 누락: {', '.join(sorted(missing))}")
-                if not missing:
+                else:
                     stats = collect_stats(conn)
         except sqlite3.Error as exc:
             issues.append(f"DB 검사 실패: {exc}")

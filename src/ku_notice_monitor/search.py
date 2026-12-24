@@ -1,7 +1,7 @@
 import math
 import re
 import sqlite3
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 
 from . import majors
@@ -102,18 +102,7 @@ class SearchQuery:
     department: str = ""  # 게시판 필터로 바꾼 학과 이름
 
     def to_dict(self) -> dict[str, object]:
-        return {
-            "sid": self.sid,
-            "keywords": list(self.keywords),
-            "boards": list(self.boards) if self.boards is not None else None,
-            "board_label": self.board_label,
-            "period": self.period,
-            "period_label": self.period_label,
-            "since": self.since,
-            "until": self.until,
-            "closing": self.closing,
-            "department": self.department,
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, raw: object) -> "SearchQuery | None":
@@ -159,9 +148,7 @@ def _tokenize(raw: str) -> list[str]:
         next_ws = pos
         while next_ws < n and not raw[next_ws].isspace():
             next_ws += 1
-        part = raw[pos:next_ws].strip()
-        if part:
-            tokens.append(part)
+        tokens.append(raw[pos:next_ws])
         pos = next_ws
     return tokens
 
@@ -413,17 +400,16 @@ def _days_left(deadline: str, published: str, today: str) -> int | None:
 def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[list[sqlite3.Row], int, int]:
     clauses = [_LATEST, _REAL]
     params: list[object] = []
-    text_expr = _TEXT
     for kw in q.keywords:
         either: list[str] = []
         for name in _named(kw):
             like = f"%{_escape_like(name.lower())}%"
-            found_in = f"replace({text_expr}, '{_NOT_SEASON[name]}', '')" if name in _NOT_SEASON else text_expr
+            found_in = f"replace({_TEXT}, '{_NOT_SEASON[name]}', '')" if name in _NOT_SEASON else _TEXT
             either.append(f"{found_in} LIKE ? ESCAPE '\\'")
             params.append(like)
             if len(name) >= 3 and " " not in name:
                 # "국가근로" also finds "국가 근로".
-                either.append(f"replace({text_expr}, ' ', '') LIKE ? ESCAPE '\\'")
+                either.append(f"replace({_TEXT}, ' ', '') LIKE ? ESCAPE '\\'")
                 params.append(like)
         clauses.append(f"({' OR '.join(either)})")
     if q.boards:
@@ -444,7 +430,7 @@ def run_search(db: sqlite3.Connection, q: SearchQuery, page: int = 0) -> tuple[l
     where = " AND ".join(clauses)
     total = int(db.execute(f"SELECT count(*) FROM posts WHERE {where}", params).fetchone()[0])
     shown = min(total, MAX_RESULTS)
-    pages = max(1, math.ceil(shown / PAGE_SIZE)) if shown else 1
+    pages = max(1, math.ceil(shown / PAGE_SIZE))
     clamped = max(0, min(page, pages - 1))
     # A notice about the words comes before one that only mentions them.
     phrase = f"%{_escape_like(''.join(q.keywords).lower().replace(' ', ''))}%"
@@ -582,15 +568,16 @@ def render_results(
     today = datetime.now(KST).date()
 
     if not rows:
-        lines = [header, "", "조건에 맞는 저장된 공지가 없어요."]
         relax: list[dict[str, str]] = []
         if q.period != "all":
             relax.append({"text": "전체 기간으로 검색", "callback_data": f"srch:f:{q.sid}:all"})
         if q.boards:
             relax.append({"text": "모든 게시판으로 검색", "callback_data": f"srch:b:{q.sid}:all"})
-        res: dict[str, object] = {"text": "\n".join(lines), "link_preview_options": {"is_disabled": True}}
-        res["reply_markup"] = {"inline_keyboard": ([relax] if relax else []) + [_navigation()]}
-        return res
+        return {
+            "text": f"{header}\n\n조건에 맞는 저장된 공지가 없어요.",
+            "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": ([relax] if relax else []) + [_navigation()]},
+        }
 
     shown = min(total, MAX_RESULTS)
     pages = max(1, math.ceil(shown / PAGE_SIZE))

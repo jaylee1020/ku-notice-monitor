@@ -570,8 +570,7 @@ async def collect(
             continue
         guard = catchup or (late_guard if n.key in late else None)
         if guard is not None and not guard.is_recent(n):
-            fallback_facts = local_facts(n)
-            publish(db, n, fallback_facts, bundle=True, fingerprint=fp)
+            publish(db, n, local_facts(n), bundle=True, fingerprint=fp)
             continue
         await _enrich_body(reader, n)
         facts = await _facts(db, reader, n)

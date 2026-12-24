@@ -224,9 +224,8 @@ def _major_heard(answer: str) -> str:
 def _format_step_value(p: dict, field: str) -> str:
     if field == "interests":
         items = [str(x).strip() for x in (p.get("interests") or []) if str(x).strip()]
-        return ", ".join(items) if items else "없음"
-    val = str(p.get(field) or "").strip()
-    return val if val else "없음"
+        return ", ".join(items) or "없음"
+    return str(p.get(field) or "").strip() or "없음"
 
 
 def _format_profile_summary(p: dict, user: sqlite3.Row) -> str:
