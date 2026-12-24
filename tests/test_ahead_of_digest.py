@@ -172,6 +172,15 @@ def test_the_same_notice_is_sent_once_whichever_date_was_read(clock, first, seco
     assert student.queued() == 1
 
 
+def test_days_that_differ_by_grade_are_told_before_the_first_one(clock):
+    student = Student("weekly", 9)
+    days = "가. 4학년: 12. {}. 09:30 ~ 17:00\n나. 3학년: 12. {}. 09:30 ~ 17:00"
+    student.post(1, "동계 재단 장학생 신청 안내", "1. 신청 일정\n" + days.format(10, 11))
+    student.post(2, "하계 재단 장학생 신청 안내", "1. 신청 일정\n" + days.format(21, 22))
+    got = student.receive()
+    assert ["동계" in m["text"] and "마감이 가까워" in m["text"] for m in got] == [True]
+
+
 def test_card_says_when_sign_up_opens(clock):
     student = Student("weekly", 9)
     student.post(1, "동계 재단 장학생 모집", "12월 11일(금) 10시부터 신청을 받습니다. 선착순입니다.")

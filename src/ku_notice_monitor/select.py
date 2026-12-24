@@ -291,6 +291,14 @@ _TUITION_RE = re.compile(
     r"(?:납부(?!\s*(?:확인|증명|영수증|내역))|고지|등록(?!금))|미등록.{0,8}제적"
     r"|^(?!.*계절).*[12]\s*학기\s*(?:재학생\s*)?(?:최종|추가|정규)\s*등록"
 )
+# 정규 학기 수강신청과 성적. 계절학기는 듣는 사람만의 일이라 관심 분야로 고른 학생에게 보낸다.
+_COURSE_RE = re.compile(
+    r"^(?=.*(?:학기|학년도|학부|재학생))"
+    r"(?!.*(?:계절|부정|매매|교류|타\s?대학|시스템\s*(?:점검|개편|장애|중단)|서버|도우미|모집|특강|모의|어학|영어|능력\s?시험"
+    r"|토익|토플|toeic|toefl|topik|k-?mooc|(?:평생|미래지식)\s?교육원)).*"
+    r"(?:수강\s*(?:신청|정정|변경|철회|포기)|성적\s*(?:공시|열람|확인(?!\s*서)|조회|이의|정정)|강의\s*평가)",
+    re.IGNORECASE,
+)
 _NEXT_YEAR_RE = re.compile(r"(20\d\d)\s*(?:학년도|년)?\s*(?:[12]\s*학기\s*)?기준")
 _REPOST_WINDOW_DAYS = 30
 # 제목에서 이 말이 새로 보이면 같은 공지라도 새 소식이다.
@@ -1121,6 +1129,9 @@ def _must_know(n: Notice, f: Facts, year_num: int | None, status: str) -> str:
     if status in ("재학", "휴학") or (status == "졸업예정" and not a.next_term):
         if _TUITION_RE.search(title):
             return "등록금 납부처럼 놓치면 안 되는 학사 공지예요."
+        newcomers = _NEWCOMER_RE.search(title) and not re.search(r"재학생|학년(?!도)", title)
+        if status != "휴학" and not newcomers and _COURSE_RE.search(title):
+            return "수강신청이나 성적 확인처럼 놓치면 안 되는 학사 공지예요."
     return ""
 
 

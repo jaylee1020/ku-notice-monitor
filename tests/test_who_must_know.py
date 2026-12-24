@@ -19,6 +19,7 @@ FRESHMAN, SOPHOMORE, JUNIOR, SENIOR = (
 )
 ON_LEAVE, LEAVING = ("2학년", "휴학"), ("4학년", "졸업예정")
 EVERYONE = [FRESHMAN, SOPHOMORE, JUNIOR, SENIOR, ON_LEAVE, LEAVING]
+STUDYING = [FRESHMAN, SOPHOMORE, JUNIOR, SENIOR, LEAVING]
 
 
 def person(major: str, year: str, status: str, *interests: str) -> dict:
@@ -231,6 +232,16 @@ def test_graduate_programmes_open_to_undergraduates_still_arrive(title):
         ("2026학년도 2학기 등록금 납부 및 환불 안내", EVERYONE),
         ("2026학년도 2학기 등록금 납부 및 영수증 출력 안내", EVERYONE),
         ("2026학년도 2학기 재학생 등록금 최종 납부 안내", [FRESHMAN, SOPHOMORE, JUNIOR, SENIOR, LEAVING]),
+        # 정규 학기 수강신청과 성적. 관심 분야에서 "수강신청"을 고르지 않은 학생도 듣는 과목은 있다.
+        ("2026학년도 2학기 수강신청 안내", STUDYING),
+        ("2026학년도 2학기 수강신청 변경(정정) 및 초과과목 신청 안내", STUDYING),
+        ("2026학년도 2학기 학점포기(수강철회) 신청 안내", STUDYING),
+        ("2026학년도 2학기 성적 공시 및 이의신청 안내", STUDYING),
+        ("2026학년도 2학기 학부 강의평가 시행 안내", STUDYING),
+        ("2026학년도 2학기 재학생 및 신입생 수강신청 안내", STUDYING),
+        ("2026학년도 2학기 기말고사 성적 공시 안내", STUDYING),
+        ("2026학년도 2학기 수강신청 및 시스템 이용 안내", STUDYING),
+        ("2027학년도 1학기 수강신청 안내", [FRESHMAN, SOPHOMORE, JUNIOR, SENIOR]),
     ],
 )
 def test_must_know_academic_notices_do_not_depend_on_interests(title, expected):
@@ -267,6 +278,18 @@ def test_students_about_to_leave_do_not_get_next_terms_tuition(title, board):
         ("등록금 반환 계좌 등록 안내", "학사공지"),
         ("도서관 안면인식 미등록자 등록 안내", "일반공지"),
         ("신입생 멘토 모집 안내", "학사공지"),
+        ("2026학년도 동계 계절학기 수강신청 안내", "학사공지"),
+        ("부정 수강신청 금지 안내", "학사공지"),
+        ("수강신청 도우미 학생 모집 안내", "학사공지"),
+        ("2026학년도 2학기 타대학 학점교류 수강신청 안내", "학사공지"),
+        ("2026학년도 2학기 대학원 수강신청 안내", "학사공지"),
+        ("성적확인서 발급 안내", "학사공지"),
+        ("모의토익 성적 확인 안내", "일반공지"),
+        ("2026학년도 2학기 TOEIC 특별시험 성적 확인 안내", "학사공지"),
+        ("2026학년도 2학기 한국어능력시험(TOPIK) 성적 조회 안내", "학사공지"),
+        ("2026학년도 2학기 평생교육원 수강신청 안내", "학사공지"),
+        ("K-MOOC 2학기 수강신청 안내", "학사공지"),
+        ("파이썬 특강 수강신청 안내", "학사공지"),
         ("졸업 후 진로 특강 신청 안내", "학사공지"),
         ("2027학년도 새내기 모집 안내", "학사공지"),
     ],
