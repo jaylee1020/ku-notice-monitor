@@ -8,6 +8,7 @@
 import re
 from dataclasses import dataclass
 from datetime import date
+from functools import lru_cache
 
 # 2027학년도 1학기 학기개시일에 학교가 소속을 일괄로 바꾼다.
 RENAME_DAY = date(2027, 3, 1)
@@ -319,6 +320,7 @@ _DOTTED = {
 }
 
 
+@lru_cache(maxsize=1024)
 def find(text: str) -> Major | None:
     return _BY_KEY.get(_key(text))
 
@@ -353,6 +355,7 @@ def parse(text: str) -> list[Major]:
     return list(dict.fromkeys(m for m in found if m))
 
 
+@lru_cache(maxsize=256)
 def undotted(text: str) -> str:
     """"기계·로봇·자동차공학부"의 가운뎃점을 지운다. 그대로 두면 세 학과를 나열한 말로 읽힌다."""
     for name, pattern in _DOTTED.items():
