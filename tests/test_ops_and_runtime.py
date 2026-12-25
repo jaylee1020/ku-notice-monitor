@@ -8,14 +8,13 @@ import re
 import signal
 import sqlite3
 import stat
-import subprocess
-import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from in_process import run_in_process
 
 from ku_notice_monitor import __main__ as runtime
 from ku_notice_monitor.ops import (
@@ -68,22 +67,6 @@ def _seed_v2_db(path: Path) -> sqlite3.Connection:
         db.execute("INSERT INTO cache(url,etag,modified) VALUES('https://www.konkuk.ac.kr/rss','e1','m1')")
         db.execute("UPDATE cursor_state SET offset=42 WHERE id=1")
     return db
-
-
-def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    merged_env = dict(os.environ)
-    existing_pp = merged_env.get("PYTHONPATH", "")
-    repo_src = str(REPO_ROOT / "src")
-    merged_env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing_pp}" if existing_pp else repo_src
-    if env:
-        merged_env.update(env)
-    return subprocess.run(
-        [sys.executable, str(OPS_SCRIPT), *args],
-        capture_output=True,
-        text=True,
-        env=merged_env,
-        check=False,
-    )
 
 
 def test_logging_setup_formats_and_secret_redaction(monkeypatch, capsys):
@@ -486,48 +469,48 @@ def test_ops_cli_subcommands(tmp_path):
 
     # health (healthy)
     write_heartbeat(hb_path, {"status": "ok", "boards_ok": 44, "boards_failed": 0})
-    r_health = _run_cli("health", "--db", str(db_path), "--json")
+    r_health = run_in_process(OPS_SCRIPT, "health", "--db", str(db_path), "--json")
     assert r_health.returncode == 0
     payload = json.loads(r_health.stdout)
     assert payload["ok"] is True
     assert payload["stats"]["users"]["total"] == 3
 
     # health (missing DB -> exit 1)
-    r_missing = _run_cli("health", "--db", str(tmp_path / "nope.sqlite3"))
+    r_missing = run_in_process(OPS_SCRIPT, "health", "--db", str(tmp_path / "nope.sqlite3"))
     assert r_missing.returncode == 1
 
     # stats (--json and text)
-    r_stats_json = _run_cli("stats", "--db", str(db_path), "--json")
+    r_stats_json = run_in_process(OPS_SCRIPT, "stats", "--db", str(db_path), "--json")
     assert r_stats_json.returncode == 0
     assert json.loads(r_stats_json.stdout)["posts"] == 3
-    r_stats_txt = _run_cli("stats", "--db", str(db_path))
+    r_stats_txt = run_in_process(OPS_SCRIPT, "stats", "--db", str(db_path))
     assert r_stats_txt.returncode == 0
     assert "스키마 버전" in r_stats_txt.stdout
 
     # backup (--dir and --keep)
     bdir = tmp_path / "cli_backups"
-    r_bk = _run_cli("backup", "--db", str(db_path), "--dir", str(bdir), "--keep", "2")
+    r_bk = run_in_process(OPS_SCRIPT, "backup", "--db", str(db_path), "--dir", str(bdir), "--keep", "2")
     assert r_bk.returncode == 0
     backups = list(bdir.glob("cli-*.sqlite3"))
     assert len(backups) == 1
 
     # prune
-    r_prune = _run_cli("prune", "--db", str(db_path), "--judgment-days", "30", "--quota-days", "14")
+    r_prune = run_in_process(OPS_SCRIPT, "prune", "--db", str(db_path), "--judgment-days", "30", "--quota-days", "14")
     assert r_prune.returncode == 0
     assert "judgments 1건" in r_prune.stdout and "user_quota 1건" in r_prune.stdout
 
     # restore (happy path + safety backup)
-    r_res = _run_cli("restore", str(backups[0]), "--db", str(db_path))
+    r_res = run_in_process(OPS_SCRIPT, "restore", str(backups[0]), "--db", str(db_path))
     assert r_res.returncode == 0
     assert "안전 백업 저장" in r_res.stdout and "복구 완료" in r_res.stdout
 
     # restore (no safety backup)
-    r_res2 = _run_cli("restore", str(backups[0]), "--db", str(db_path), "--no-safety-backup")
+    r_res2 = run_in_process(OPS_SCRIPT, "restore", str(backups[0]), "--db", str(db_path), "--no-safety-backup")
     assert r_res2.returncode == 0
     assert "안전 백업" not in r_res2.stdout
 
     # restore (bad backup -> exit 1)
     bad_file = tmp_path / "bad.sqlite3"
     bad_file.write_text("not sqlite", encoding="utf-8")
-    r_bad = _run_cli("restore", str(bad_file), "--db", str(db_path))
+    r_bad = run_in_process(OPS_SCRIPT, "restore", str(bad_file), "--db", str(db_path))
     assert r_bad.returncode == 1

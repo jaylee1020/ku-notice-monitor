@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from in_process import run_in_process
 
 from ku_notice_monitor.store import SCHEMA_VERSION, connect
 
@@ -266,7 +267,7 @@ def test_rehearsal_v1_to_v5_migrate_and_verify(tmp_path: Path, version: int) -> 
     src_files_before = sorted(p.name for p in src_dir.iterdir())
 
     # 1) Run scripts/migrate.py CLI -> must auto-backup first, never touch source, upgrade straight to v201.
-    res = _run_script(MIGRATE_SCRIPT, str(src_db), str(dst_db))
+    res = run_in_process(MIGRATE_SCRIPT, str(src_db), str(dst_db))
     assert res.returncode == 0, res.stderr
     assert "자동 백업 경로:" in res.stdout
     assert "사용자 3명, 중복 제거한 수신 키 3건 복사 완료" in res.stdout
@@ -314,12 +315,12 @@ def test_rehearsal_v1_to_v5_migrate_and_verify(tmp_path: Path, version: int) -> 
 
     # 2) Run scripts/verify_migration.py (table & json) -> read-only, zero diff, exit 0.
     dst_hash_before = _sha256(dst_db)
-    v_table = _run_script(VERIFY_SCRIPT, str(src_db), str(dst_db))
+    v_table = run_in_process(VERIFY_SCRIPT, str(src_db), str(dst_db))
     assert v_table.returncode == 0, v_table.stderr + "\n" + v_table.stdout
     assert "마이그레이션 검증 결과 (읽기 전용)" in v_table.stdout
     assert "실패 0" in v_table.stdout
 
-    v_json = _run_script(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
+    v_json = run_in_process(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
     assert v_json.returncode == 0, v_json.stderr
     payload = json.loads(v_json.stdout)
     assert payload["ok"] is True
@@ -346,12 +347,12 @@ def test_rehearsal_wal_without_shm_never_modifies_source(tmp_path: Path) -> None
     Path(str(src_db) + "-shm").unlink(missing_ok=True)
     src_hash = _sha256(src_db)
 
-    res = _run_script(MIGRATE_SCRIPT, str(src_db), str(dst_db))
+    res = run_in_process(MIGRATE_SCRIPT, str(src_db), str(dst_db))
     assert res.returncode == 0, res.stderr
     assert _sha256(src_db) == src_hash
     assert not Path(str(src_db) + "-shm").exists()
 
-    ver = _run_script(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
+    ver = run_in_process(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
     assert ver.returncode == 0, ver.stderr
     assert json.loads(ver.stdout)["ok"] is True
     assert _sha256(src_db) == src_hash
@@ -362,7 +363,7 @@ def test_verify_migration_detects_diffs_and_warnings(tmp_path: Path) -> None:
     src_db = tmp_path / "v5.sqlite3"
     dst_db = tmp_path / "v2.sqlite3"
     _create_legacy_db(src_db, 5)
-    assert _run_script(MIGRATE_SCRIPT, str(src_db), str(dst_db)).returncode == 0
+    assert run_in_process(MIGRATE_SCRIPT, str(src_db), str(dst_db)).returncode == 0
 
     # Progress cursor + add a new user after cutover -> WARN only, still ok=True (exit 0).
     conn = connect(str(dst_db))
@@ -370,7 +371,7 @@ def test_verify_migration_detects_diffs_and_warnings(tmp_path: Path) -> None:
         conn.execute("UPDATE cursor_state SET offset=600 WHERE id=1")
         conn.execute("INSERT INTO people(chat,state,profile) VALUES(9999,'active','{}')")
     conn.close()
-    res_warn = _run_script(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
+    res_warn = run_in_process(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
     assert res_warn.returncode == 0
     warn_data = json.loads(res_warn.stdout)
     assert warn_data["ok"] is True
@@ -389,7 +390,7 @@ def test_verify_migration_detects_diffs_and_warnings(tmp_path: Path) -> None:
         conn.execute("DELETE FROM posts WHERE key='775:300'")
     conn.close()
 
-    res_fail = _run_script(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
+    res_fail = run_in_process(VERIFY_SCRIPT, str(src_db), str(dst_db), "--json")
     assert res_fail.returncode == 1
     fail_data = json.loads(res_fail.stdout)
     assert fail_data["ok"] is False
@@ -403,29 +404,29 @@ def test_verify_migration_detects_diffs_and_warnings(tmp_path: Path) -> None:
 def test_migrate_and_verify_error_paths(tmp_path: Path) -> None:
     missing = tmp_path / "missing.sqlite3"
     out = tmp_path / "out.sqlite3"
-    assert _run_script(MIGRATE_SCRIPT, str(missing), str(out)).returncode == 1
+    assert run_in_process(MIGRATE_SCRIPT, str(missing), str(out)).returncode == 1
 
     src = tmp_path / "same.sqlite3"
     _create_legacy_db(src, 4)
-    assert _run_script(MIGRATE_SCRIPT, str(src), str(src)).returncode == 1
-    assert _run_script(VERIFY_SCRIPT, str(missing), str(src)).returncode == 1
+    assert run_in_process(MIGRATE_SCRIPT, str(src), str(src)).returncode == 1
+    assert run_in_process(VERIFY_SCRIPT, str(missing), str(src)).returncode == 1
 
 
 def test_same_count_record_changes_and_repeat_open(tmp_path: Path) -> None:
     source, target = tmp_path / "legacy.db", tmp_path / "new.db"
     _create_legacy_db(source, 5)
     for _ in range(2):
-        assert _run_script(MIGRATE_SCRIPT, str(source), str(target)).returncode == 0
+        assert run_in_process(MIGRATE_SCRIPT, str(source), str(target)).returncode == 0
         conn = connect(str(target))
         assert conn.execute("SELECT COUNT(*) FROM mail").fetchone()[0] == 1
         conn.close()
-        assert _run_script(VERIFY_SCRIPT, str(source), str(target)).returncode == 0
+        assert run_in_process(VERIFY_SCRIPT, str(source), str(target)).returncode == 0
     conn = connect(str(target))
     with conn:
         conn.execute("UPDATE deliveries SET sent_at=42 WHERE id=2")
         conn.execute("UPDATE mail SET payload='{}'")
         conn.execute("UPDATE cache SET etag='wrong'")
     conn.close()
-    result = _run_script(VERIFY_SCRIPT, str(source), str(target), "--json")
+    result = run_in_process(VERIFY_SCRIPT, str(source), str(target), "--json")
     assert result.returncode == 1
     assert json.loads(result.stdout)["summary"]["fail"] == 3
