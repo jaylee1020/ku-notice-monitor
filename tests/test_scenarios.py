@@ -272,7 +272,10 @@ class TestDelivery:
         phone.down = False
         assert len(phone.receive()) == 1
 
-    def test_daily_digest_contains_every_notice_once(self, phone, school):
+    def test_daily_digest_contains_every_notice_once(self, phone, school, monkeypatch):
+        # receive()는 1분 안에 보낼 것까지 꺼낸다. 요약이 나가는 21시 직전에 돌면 요약이 미리 나온다.
+        noon = datetime.combine(TODAY, datetime.min.time(), KST) + timedelta(hours=12)
+        monkeypatch.setattr("time.time", noon.timestamp)
         phone.join("컴퓨터공학부", "1학년", "재학", "장학")
         phone.tap("알림 방식 선택", "하루 요약")
         school.write(235, "이전 공지")
