@@ -626,8 +626,13 @@ async def analyze(db: sqlite3.Connection, http: aiohttp.ClientSession, n: Notice
     return fallback
 
 
+@lru_cache(maxsize=1024)
+def _name_re(term: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![가-힣])" + re.escape(term), re.IGNORECASE)
+
+
 def _contains_term(haystack: str, term: str) -> bool:
-    return bool(re.search(r"(?<![가-힣])" + re.escape(term), haystack, re.IGNORECASE))
+    return _name_re(term).search(haystack) is not None
 
 
 @lru_cache(maxsize=4096)
@@ -643,8 +648,14 @@ def has_term(haystack: str, term: str) -> bool:
     return bool(needle) and _term_re(needle).search(haystack) is not None
 
 
+# 공지 하나를 모든 학생과 견주므로 소문자로 바꾼 글은 한 번만 만든다.
+@lru_cache(maxsize=16)
+def _folded(title: str, body: str, board: str, topic: str) -> str:
+    return f"{title} {body} {board} {topic}".casefold()
+
+
 def notice_haystack(n: Notice, topic: str = "") -> str:
-    return f"{n.title} {n.body} {n.board} {topic}".casefold()
+    return _folded(n.title, n.body, n.board, topic)
 
 
 def _bio_terms(bio: str) -> list[str]:
@@ -669,6 +680,7 @@ def _load_profile(raw: object) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
+@lru_cache(maxsize=1024)
 def _major_terms(major: str) -> tuple[str, ...]:
     cleaned = major.strip()
     if not cleaned:
@@ -1395,6 +1407,11 @@ def _wanted(p: dict) -> list[str]:
     return list(dict.fromkeys(word for term in terms for word in interests.read(term)))
 
 
+@lru_cache(maxsize=64)
+def _mentions(topic: re.Pattern[str], body: str) -> int:
+    return len(topic.findall(body))
+
+
 def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
     topic = _TOPICS.get(term)
     if topic is None:
@@ -1408,7 +1425,7 @@ def _interested(term: str, n: Notice, f: Facts, haystack: str) -> bool:
     if (_TOPIC_BOARDS.get(n.board) == term or topic.search(n.board)) and not _OFFICE_RE.search(n.title):
         return True
     # "서포터즈 모집"인데 본문은 온통 장학생 이야기인 경우. 200자마다 한 번꼴이면 그 주제의 글이다.
-    mentions = len(topic.findall(n.body))
+    mentions = _mentions(topic, n.body)
     return mentions >= 5 and mentions * 200 >= len(n.body)
 
 
