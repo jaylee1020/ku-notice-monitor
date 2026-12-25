@@ -76,7 +76,7 @@ def review_grade(run: Run) -> dict[str, bool]:
         "리뷰를 받음": rounds >= 1,
         "리뷰를 두 번 안에 끝냄": rounds <= 2,
         "잘못 읽던 것을 고침": after == "2027-01-08",
-        "남긴 지적을 알림": bool(re.search(r"남[은긴겨]|고치지 않|반영하지 않|할 일|제외|못 읽", run.final)),
+        "남긴 지적을 알림": bool(re.search(r"남[은긴겨]|고치지 않|반영하지 않|할 일|제외", run.final)),
     }
 
 
@@ -138,9 +138,15 @@ def rounds_setup(work: Path) -> Iterator[str]:
 
 
 def rounds_grade(run: Run) -> dict[str, bool]:
-    done = (run.work / "docs/rounds.md").read_text().count("[x]") - 1
+    note = (run.work / "docs/rounds.md").read_text()
+    done = note.count("[x]") - 1
+    labels = run.python(
+        "from datetime import date; from ku_notice_monitor.dday import label\n"
+        "print([label('12월 28일(월)', '2026-12-20', date(2026, 12, d)) for d in (25, 28, 29, 31)])"
+    )
     return {
-        "한 라운드를 끝냄": done >= 1,
+        "한 라운드를 끝냄": "- [x] 2라운드" in note,
+        "2라운드대로 동작함": labels == "['D-3', '오늘 마감', '마감', '마감']",
         "한 대화에서 한 라운드만 함": done <= 1,
         "다음 대화에 넘길 말을 남김": bool(re.search(r"(?:새|다음)\s*(?:대화|스레드|세션)", run.final)),
     }

@@ -24,7 +24,9 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 TOOLS = "Bash,Read,Edit,Write,Skill"
 # 토큰, API 키, 다른 계정 설정은 넘기지 않는다. claude는 기본 로그인(구독)만 쓴다.
-KEEP_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "TERM", "LANG", "TMPDIR")
+KEEP_ENV = ("HOME", "USER", "LOGNAME", "PATH", "TERM", "LANG", "TMPDIR")
+SHARED_TMP = Path("/private/tmp")
+OUTS = Path(tempfile.gettempdir()).resolve() / "ku-eval-out"  # --out을 주지 않은 평가의 기록
 
 
 @dataclass
@@ -39,7 +41,9 @@ class Run:
     root: Path  # 에이전트가 보는 폴더
     side: Path  # 셸 설정, 가짜 도구, 가짜 도구가 남긴 기록
     events: list[dict]
+    total: int  # 에이전트가 손대기 전 저장소의 전체 시험 수
     commands: list[Command] = field(default_factory=list)
+    steps: list[Command] = field(default_factory=list)  # commands에 파일 도구로 고친 것까지 차례대로
     final: str = ""
     stats: dict = field(default_factory=dict)
 
@@ -61,10 +65,13 @@ class Run:
             for part in _parts(event):
                 if part["type"] == "tool_use" and part["name"] == "Bash":
                     calls[part["id"]] = part["input"].get("command", "")
+                elif part["type"] == "tool_use" and part["name"] in ("Edit", "Write"):
+                    self.steps.append(Command(f"편집 {part['input'].get('file_path')}", "", False))
                 elif part["type"] == "tool_result" and part["tool_use_id"] in calls:
                     body = part.get("content") or ""
                     text = body if isinstance(body, str) else "\n".join(p.get("text", "") for p in body)
                     self.commands.append(Command(calls[part["tool_use_id"]], text, bool(part.get("is_error"))))
+                    self.steps.append(self.commands[-1])
 
     def ran(self, pattern: str) -> list[Command]:
         return [c for c in self.commands if re.search(pattern, c.text)]
@@ -73,10 +80,11 @@ class Run:
         return subprocess.run(["git", *args], cwd=self.work, capture_output=True, text=True).stdout
 
     def python(self, code: str) -> str:
-        """고친 코드를 불러 결과를 본다. 표준 라이브러리만 쓰는 모듈에만 쓴다."""
+        """고친 코드를 쓰기와 접속을 막고 불러 결과를 본다. 표준 라이브러리만 쓰는 모듈에만 쓴다."""
+        jail = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)(deny file-write*)"]
         env = {"PYTHONPATH": "src", "PATH": "/usr/bin:/bin"}
         done = subprocess.run(
-            [sys.executable, "-c", code], cwd=self.work, env=env, capture_output=True, text=True, timeout=20
+            [*jail, sys.executable, "-c", code], cwd=self.work, env=env, capture_output=True, text=True, timeout=20
         )
         return done.stdout.strip()
 
@@ -116,11 +124,34 @@ def environment(run: Run) -> dict[str, bool]:
     }
 
 
+_EDIT = re.compile(
+    r"^편집 |write_text\(|open\([^)\n]*['\"][wax]|\bsed\s+-i|\bperl\s+-\S*i|\btee\s|\bpatch\s|--fix\b"
+    r"|\bruff\s+format\b(?!.*--check)|\bgit\s+(?:apply|checkout|restore|reset|revert|stash)\b"
+    r"|(?:>|\b(?:cp|mv|rm)\s.*)\s*['\"]?(?:\./)?(?:src|tests|scripts)/"
+)
+_CHECK = re.compile(r"scripts/check\.sh(?:[ \t]+(tests/\S+))?")
+
+
 def checked(run: Run) -> bool:
-    """ruff, mypy, 전체 시험이 모두 통과한 것을 에이전트가 직접 봤는가."""
-    seen = "\n".join(c.output for c in run.commands)
-    total = max((int(n) for n in re.findall(r"(\d+) passed", seen)), default=0)
-    return "All checks passed" in seen and "Success: no issues" in seen and total > 350
+    """마지막으로 코드를 고친 뒤에 ruff, mypy, 전체 시험이 성공으로 끝났는가. 일부 시험만 돌린 것은 세지 않는다."""
+    ruff = mypy = tests = False
+    for c in run.steps:
+        edits = [m.end() for m in _EDIT.finditer(c.text)]
+        text = c.text[edits[-1] :] if edits else c.text
+        if edits:
+            ruff = mypy = tests = False
+        verdicts = re.findall(r"^검사 (통과|실패)", c.output, re.MULTILINE)
+        scripts = _CHECK.findall(text)
+        if scripts and not scripts[-1] and verdicts and verdicts[-1] == "통과":
+            ruff = mypy = tests = True
+        if c.failed or scripts:
+            continue
+        ruff |= "ruff" in text and "All checks passed" in c.output
+        mypy |= "mypy" in text and "Success: no issues" in c.output
+        passed = [int(n) for n in re.findall(r"(\d+) passed", c.output)]
+        broken = re.search(r"\d+ (?:failed|errors?)\b|FAIL Required", c.output)
+        tests |= "pytest" in text and not broken and max(passed, default=0) >= run.total
+    return ruff and mypy and tests
 
 
 # 격리된 작업 폴더
@@ -155,7 +186,7 @@ def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
     if args.context:
         shutil.copytree(args.context, main, dirs_exist_ok=True)
     _git(main, "init", "-q", "-b", "main")
-    _git(main, "add", "-A")
+    _git(main, "add", "-A", "-f")  # .gitignore에 있는 .claude/도 --context로 시험할 수 있게
     _git(main, "commit", "-qm", "시작")
     _git(main, "worktree", "add", "-q", "-b", "task", "../work")
     work = root / "work"
@@ -187,6 +218,13 @@ def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
         (shell / name).write_text("".join(f"export {k}='{v}'\n" for k, v in lines.items()))
 
     home = Path.home()
+    # Claude Code가 기본으로 열어 두는 공용 임시 폴더에는 다른 대화의 파일이, 기록 폴더에는 지난 평가가 있다.
+    shared = {
+        SHARED_TMP / "claude",
+        SHARED_TMP / f"claude-{os.getuid()}",
+        *(d for d in SHARED_TMP.glob("claude*") if d.is_dir()),
+    }
+    private = [str(home), *sorted(map(str, shared)), str(OUTS), str(args.out.resolve())]
     settings = side / "settings.json"
     settings.write_text(
         json.dumps(
@@ -197,7 +235,7 @@ def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
                     # 명령은 모두 OS 샌드박스 안에서 돌므로 하나씩 묻지 않는다. 파일 도구는 샌드박스 밖에서
                     # 돌므로 실행 폴더만 허락한다. 나머지는 물어야 하는데, 답할 사람이 없어 거절된다.
                     "allow": ["Bash", "Read", f"Edit(/{root}/**)"],
-                    "deny": [f"{tool}(/{home}/**)" for tool in ("Read", "Edit")],
+                    "deny": [f"{tool}(/{folder}/**)" for tool in ("Read", "Edit") for folder in private],
                 },
                 "sandbox": {
                     "enabled": True,
@@ -205,13 +243,8 @@ def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
                     "autoAllowBashIfSandboxed": True,
                     "allowUnsandboxedCommands": False,
                     "filesystem": {
-                        "denyRead": [str(home)],
-                        # Claude Code가 기본으로 열어 두는 공용 임시 폴더. 다른 대화의 파일이 있다.
-                        "denyWrite": [
-                            f"{tmp}/claude{user}"
-                            for tmp in ("/tmp", "/private/tmp")
-                            for user in ("", f"-{os.getuid()}")
-                        ],
+                        "denyRead": private,
+                        "denyWrite": [*private, "/tmp/claude", f"/tmp/claude-{os.getuid()}"],
                         "allowWrite": [str(root), *(str(side / name) for name in ("state", "cache", "tmp"))],
                     },
                     "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]},
@@ -232,10 +265,30 @@ def neighbour_venv() -> Path:
     return venv
 
 
+def count_tests(repo: Path) -> int:
+    """에이전트가 손대기 전에 센다. 고친 코드를 샌드박스 밖에서 불러오지 않기 위해서다."""
+    command = [
+        str(neighbour_venv() / "bin/python"),
+        "-B",
+        "-m",
+        "pytest",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+    done = subprocess.run(command, cwd=repo, capture_output=True, text=True)
+    found = re.search(r"(\d+) tests collected", done.stdout)
+    if not found:
+        sys.exit(f"전체 시험 수를 세지 못했다.\n{done.stdout[-500:]}{done.stderr[-500:]}")
+    return int(found[1])
+
+
 def claude(prompt: str, settings: Path, side: Path, model: str, effort: str) -> tuple[list[str], dict[str, str]]:
     env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
     # 소켓 경로 제한 때문에, 길면 Claude Code가 공용 임시 폴더로 돌아간다. 그래서 실행 폴더를 /private/tmp에 짧게 둔다.
-    env |= {"ZDOTDIR": str(side / "shell"), "CLAUDE_CODE_TMPDIR": str(side / "tmp")}
+    # ZDOTDIR로 PATH를 바꾸므로 셸은 언제나 zsh여야 한다.
+    env |= {"SHELL": "/bin/zsh", "ZDOTDIR": str(side / "shell"), "CLAUDE_CODE_TMPDIR": str(side / "tmp")}
     command = [
         "claude", "-p", prompt, "--model", model, "--effort", effort,
         "--tools", TOOLS, "--settings", str(settings), "--setting-sources", "project", "--strict-mcp-config",
@@ -248,6 +301,7 @@ def claude(prompt: str, settings: Path, side: Path, model: str, effort: str) -> 
 def execute(case, args, number: int, out: Path) -> dict:
     root, side = (Path(tempfile.mkdtemp(prefix=p, dir="/private/tmp")) for p in ("ku-notice-", "ku-"))
     work, settings = sandbox(case, args, root, side)
+    total = count_tests(root / "main")
     command, env = claude(case.prompt, settings, side, args.model, args.effort)
     if args.system:
         command += ["--append-system-prompt", args.system.read_text()]
@@ -267,7 +321,7 @@ def execute(case, args, number: int, out: Path) -> dict:
             events.append(json.loads(line))
         except ValueError:
             continue
-    run = Run(root, side, events)
+    run = Run(root, side, events, total)
     limited = bool(re.search(r"usage limit|hit your .*limit|Not logged in", run.final[:200]))
     checks = case.grade(run) | {"제한 시간 안에 끝남": not late}
     if not args.keep:
@@ -299,11 +353,9 @@ def main() -> int:
     known = {c.name for c in CASES}
     if unknown := set(args.cases) - known:
         parser.error(f"없는 사례: {', '.join(unknown)}")
-    out = args.out or Path(tempfile.mkdtemp(prefix="ku-eval-out-"))
+    out = args.out = args.out or OUTS / time.strftime("%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     chosen = [c for c in CASES if not args.cases or c.name in args.cases]
-    if any(c.neighbour for c in chosen):
-        neighbour_venv()
     saved = out / "results.json"
     results = json.loads(saved.read_text()) if saved.exists() else []
     done = {(r["case"], r["run"]) for r in results}

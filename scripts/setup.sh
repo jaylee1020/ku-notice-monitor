@@ -3,10 +3,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 want=$(sed -n 's/^required-version = "==\(.*\)"$/\1/p' pyproject.toml)
+right() { [ "$("$1" self version --short 2>/dev/null | cut -d' ' -f1)" = "$want" ]; }
 uv=$(command -v uv || true)
-if [ -z "$uv" ] || [ "$("$uv" self version --short 2>/dev/null | cut -d' ' -f1)" != "$want" ]; then
+if [ -z "$uv" ] || ! right "$uv"; then
     uv=.venv-tools/bin/uv
-    if [ ! -x "$uv" ]; then
+    if ! right "$uv"; then
         python3 -m venv .venv-tools
         .venv-tools/bin/python -m pip install --quiet --disable-pip-version-check "uv==$want"
     fi

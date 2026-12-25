@@ -31,8 +31,11 @@ else
 fi
 wait
 if [ $# -eq 0 ] && [ ! -e "$log/bad" ]; then
-    $bin/coverage combine -q --data-file="$log/.coverage" "$log" &&
+    if $bin/coverage combine -q --data-file="$log/.coverage" "$log"; then
         run coverage $bin/coverage report --data-file="$log/.coverage" --skip-covered --format=total
+    else
+        echo "실패 coverage combine"; touch "$log/bad"
+    fi
 fi
 [ ! -e "$log/bad" ] && echo "검사 통과 ($($bin/python -V). CI의 다른 파이썬 버전은 push하면 CI가 확인하므로 여기서 받아 돌리지 않는다)" && exit 0
 echo "검사 실패"

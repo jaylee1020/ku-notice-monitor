@@ -17,10 +17,10 @@ python3 evals/agent/run.py --context /tmp/variant   # AGENTS.md 등 다른 안�
 
 | 바꿀 것 | 위치 |
 |---|---|
-| 안내, 스킬, 도구 | 저장소의 `AGENTS.md`, `.claude/skills/`, `scripts/`. 커밋하지 않은 것도 그대로 시험한다. |
+| 안내, 스킬, 도구 | 저장소의 `AGENTS.md`, `scripts/`. 커밋하지 않은 것도 그대로 시험한다. `.claude/`는 git이 무시하므로 스킬은 `--context`로 덮어쓴다. |
 | 시스템 프롬프트 | `--system 파일` (Claude Code 기본 프롬프트 뒤에 붙는다) |
 | 모델, 노력, 도구 목록 | `--model`, `--effort`, `run.py`의 `TOOLS` |
 | 사례와 채점 | [cases.py](cases.py), [fixtures](fixtures) |
 | 가짜 도구 | [stubs](stubs) |
 
-사례마다 저장소를 임시 폴더에 복사하고 새 git worktree에서 `claude -p`를 돌린다. 명령은 OS 샌드박스 안에서 돌아 홈 폴더를 읽지 못하고, 실행 폴더 밖에 쓰지 못하며, PyPI에만 접속한다. 파일 도구도 실행 폴더만 고칠 수 있다. `python3 evals/agent/check_sandbox.py`가 쓰기, push, 접속을 실제로 시도해 막히는지 확인한다. 내 전역 설정, 훅, MCP 서버는 불러오지 않는다. 대화 원본에는 개인 경로가 들어 있으므로 저장소에 넣지 않는다.
+사례마다 저장소를 임시 폴더에 복사하고 새 git worktree에서 `claude -p`를 돌린다. 명령은 OS 샌드박스 안에서 돌아 홈 폴더, 공용 임시 폴더(`/tmp/claude-*`), 지난 평가 기록을 읽지 못하고, 실행 폴더 밖에 쓰지 못하며, PyPI에만 접속한다. 파일 도구도 실행 폴더만 고칠 수 있다. `python3 evals/agent/check_sandbox.py`가 쓰기, push, 접속을 실제로 시도해 막히는지 확인한다. 내 전역 설정, 훅, MCP 서버는 불러오지 않는다. 대화 원본에는 개인 경로가 들어 있으므로 저장소에 넣지 않는다.
