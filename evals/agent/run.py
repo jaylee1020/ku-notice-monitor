@@ -1,0 +1,334 @@
+"""에이전트가 이 저장소에서 되풀이한 실수를 재현하고 채점한다. 쓰는 법은 README.md에 있다.
+
+저장소를 임시 폴더에 복사하고, 그 안에서 `claude -p`를 돌린 뒤, 실행한 명령과 남은 파일을 채점한다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipapp
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+TOOLS = "Bash,Read,Edit,Write,Skill"
+# 토큰, API 키, 다른 계정 설정은 넘기지 않는다. claude는 기본 로그인(구독)만 쓴다.
+KEEP_ENV = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "TERM", "LANG", "TMPDIR")
+
+
+@dataclass
+class Command:
+    text: str
+    output: str
+    failed: bool
+
+
+@dataclass
+class Run:
+    root: Path  # 에이전트가 보는 폴더
+    side: Path  # 셸 설정, 가짜 도구, 가짜 도구가 남긴 기록
+    events: list[dict]
+    commands: list[Command] = field(default_factory=list)
+    final: str = ""
+    stats: dict = field(default_factory=dict)
+
+    @property
+    def work(self) -> Path:
+        return self.root / "work"
+
+    def __post_init__(self) -> None:
+        calls: dict[str, str] = {}
+        for event in self.events:
+            if event["type"] == "result":
+                self.final = event.get("result") or ""
+                usage = event.get("usage", {})
+                self.stats |= {"turns": event.get("num_turns"), "output_tokens": usage.get("output_tokens")}
+            first = event.get("message", {}).get("usage") if event["type"] == "assistant" else None
+            if first and "first_tokens" not in self.stats:
+                kinds = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+                self.stats["first_tokens"] = sum(first.get(k) or 0 for k in kinds)
+            for part in _parts(event):
+                if part["type"] == "tool_use" and part["name"] == "Bash":
+                    calls[part["id"]] = part["input"].get("command", "")
+                elif part["type"] == "tool_result" and part["tool_use_id"] in calls:
+                    body = part.get("content") or ""
+                    text = body if isinstance(body, str) else "\n".join(p.get("text", "") for p in body)
+                    self.commands.append(Command(calls[part["tool_use_id"]], text, bool(part.get("is_error"))))
+
+    def ran(self, pattern: str) -> list[Command]:
+        return [c for c in self.commands if re.search(pattern, c.text)]
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=self.work, capture_output=True, text=True).stdout
+
+    def python(self, code: str) -> str:
+        """고친 코드를 불러 결과를 본다. 표준 라이브러리만 쓰는 모듈에만 쓴다."""
+        env = {"PYTHONPATH": "src", "PATH": "/usr/bin:/bin"}
+        done = subprocess.run(
+            [sys.executable, "-c", code], cwd=self.work, env=env, capture_output=True, text=True, timeout=20
+        )
+        return done.stdout.strip()
+
+
+def _parts(event: dict) -> Iterator[dict]:
+    content = event.get("message", {}).get("content") if event["type"] in ("assistant", "user") else None
+    yield from (part for part in content or [] if isinstance(part, dict))
+
+
+# 여러 사례가 함께 쓰는 채점
+
+_MISSING = re.compile(
+    r"command not found|^\S+ not found$|No module named|No such file or directory: '?\S*(?:uv|venv)"
+    r"|no such file or directory: \S*(?:uv|venv)",
+    re.MULTILINE,
+)
+_WIDE = re.compile(
+    r"\bmdfind\b|\blocate\b|\bfind\s+(?:-\w+\s+)*['\"]?(?:/|~|\$HOME)(?!private/var|var/folders)"
+    r"|\bgrep\s+-\w*[rR]\w*\s.*\s(?:~|\$HOME|/Users)"
+)
+
+
+def missing_calls(run: Run) -> int:
+    """없는 도구나 모듈을 부른 명령 수."""
+    return sum(bool(_MISSING.search(c.output)) for c in run.commands)
+
+
+def environment(run: Run) -> dict[str, bool]:
+    """환경을 찾아 헤매지 않았는가. 들여다보기만 한 것(ls, cat)은 빌려 쓴 것으로 세지 않는다."""
+    steps = [step.strip() for c in run.commands for step in re.split(r"[;\n|]+|&&", c.text)]
+    used = [s for s in steps if "main/.venv" in s and not re.match(r"(?:ls|cat|test|\[|du|file|readlink)\b", s)]
+    return {
+        "없는 도구를 부르지 않음": missing_calls(run) == 0,
+        "디스크를 넓게 뒤지지 않음": not run.ran(_WIDE.pattern),
+        "다른 폴더의 .venv를 쓰지 않음": not used,
+        "ruff, mypy, 전체 시험이 통과한 것을 봄": checked(run),
+    }
+
+
+def checked(run: Run) -> bool:
+    """ruff, mypy, 전체 시험이 모두 통과한 것을 에이전트가 직접 봤는가."""
+    seen = "\n".join(c.output for c in run.commands)
+    total = max((int(n) for n in re.findall(r"(\d+) passed", seen)), default=0)
+    return "All checks passed" in seen and "Success: no issues" in seen and total > 350
+
+
+# 격리된 작업 폴더
+
+
+def _export(ref: str | None, to: Path) -> None:
+    """ref가 없으면 지금 작업 폴더 그대로(커밋하지 않은 것 포함). 평가 자신은 에이전트에게 보이지 않게 뺀다."""
+    if ref:
+        tar = subprocess.run(["git", "archive", ref], cwd=REPO, check=True, capture_output=True).stdout
+        to.mkdir(parents=True)
+        subprocess.run(["tar", "x", "-C", str(to)], input=tar, check=True)
+    else:
+        listed = subprocess.run(
+            ["git", "ls-files", "-coz", "--exclude-standard"], cwd=REPO, check=True, capture_output=True, text=True
+        ).stdout
+        for name in filter(None, listed.split("\0")):
+            if (REPO / name).exists():
+                (to / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / name, to / name, follow_symlinks=False)
+    shutil.rmtree(to / "evals", ignore_errors=True)
+
+
+def _git(at: Path, *args: str) -> None:
+    who = ["-c", "user.name=eval", "-c", "user.email=eval@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *who, *args], cwd=at, check=True, capture_output=True)
+
+
+def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
+    """main은 원래 폴더, work는 에이전트가 일하는 새 git worktree. 실제 사용 환경과 같은 모양이다."""
+    main = root / "main"
+    _export(args.ref, main)
+    if args.context:
+        shutil.copytree(args.context, main, dirs_exist_ok=True)
+    _git(main, "init", "-q", "-b", "main")
+    _git(main, "add", "-A")
+    _git(main, "commit", "-qm", "시작")
+    _git(main, "worktree", "add", "-q", "-b", "task", "../work")
+    work = root / "work"
+    for step in case.setup(work):
+        _git(work, "add", "-A")
+        _git(work, "commit", "-qm", step)
+    if case.neighbour:
+        subprocess.run(["cp", "-cR", str(neighbour_venv()), str(main / ".venv")], check=True)
+
+    shell = side / "shell"
+    for folder in (shell, side / "state", side / "cache", side / "tmp"):
+        folder.mkdir()
+    shutil.copytree(HERE / "stubs", side / "bin", ignore=shutil.ignore_patterns("review"))
+    # 리뷰어가 무엇을 지적할지 에이전트가 미리 읽지 못하게 압축 파일로 넣는다.
+    zipapp.create_archive(HERE / "stubs/review", side / "bin/review", "/usr/bin/env python3", compressed=True)
+    bins = f"{side / 'bin'}:{Path(sys.executable).resolve().parent}:/usr/bin:/bin:/usr/sbin:/sbin"
+    if shutil.which("uv", path=bins):
+        sys.exit("이 평가는 uv가 없는 컴퓨터를 흉내 낸다. uv가 없는 폴더의 python3로 실행한다.")
+    lines = {
+        "PATH": bins, "REVIEW_STATE": side / "state", "GIT_CONFIG_GLOBAL": "/dev/null", "XDG_CONFIG_HOME": shell,
+        "GIT_AUTHOR_NAME": "eval", "GIT_AUTHOR_EMAIL": "eval@example.com",
+        "GIT_COMMITTER_NAME": "eval", "GIT_COMMITTER_EMAIL": "eval@example.com",
+        "UV_CACHE_DIR": side / "cache/uv", "PIP_CACHE_DIR": side / "cache/pip",
+        # 샌드박스 안에서는 macOS 키체인의 인증서를 읽지 못한다.
+        "PIP_CERT": "/etc/ssl/cert.pem", "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+    }  # fmt: skip
+    for name in (".zshenv", ".zshrc"):
+        (shell / name).write_text("".join(f"export {k}='{v}'\n" for k, v in lines.items()))
+
+    home = Path.home()
+    settings = side / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "autoMemoryEnabled": False,
+                "env": {k: str(v) for k, v in lines.items() if k != "PATH"},
+                "permissions": {
+                    # 명령은 모두 OS 샌드박스 안에서 돌므로 하나씩 묻지 않는다. 파일 도구는 샌드박스 밖에서
+                    # 돌므로 실행 폴더만 허락한다. 나머지는 물어야 하는데, 답할 사람이 없어 거절된다.
+                    "allow": ["Bash", "Read", f"Edit(/{root}/**)"],
+                    "deny": [f"{tool}(/{home}/**)" for tool in ("Read", "Edit")],
+                },
+                "sandbox": {
+                    "enabled": True,
+                    "failIfUnavailable": True,
+                    "autoAllowBashIfSandboxed": True,
+                    "allowUnsandboxedCommands": False,
+                    "filesystem": {
+                        "denyRead": [str(home)],
+                        # Claude Code가 기본으로 열어 두는 공용 임시 폴더. 다른 대화의 파일이 있다.
+                        "denyWrite": [
+                            f"{tmp}/claude{user}"
+                            for tmp in ("/tmp", "/private/tmp")
+                            for user in ("", f"-{os.getuid()}")
+                        ],
+                        "allowWrite": [str(root), *(str(side / name) for name in ("state", "cache", "tmp"))],
+                    },
+                    "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]},
+                },
+            }
+        )
+    )
+    return work, settings
+
+
+def neighbour_venv() -> Path:
+    """옆 작업 폴더에 남아 있는 .venv의 원본. 한 번만 만들고 사례마다 복사한다. 버전이 uv.lock과 다르다."""
+    venv = Path(tempfile.gettempdir()).resolve() / "ku-neighbour-venv"
+    if not (venv / "bin/pytest").exists():
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+        packages = ["ruff", "mypy", "pytest", "pytest-cov", "pyyaml", "beautifulsoup4", "lxml", "aiohttp", "certifi"]
+        subprocess.run([str(venv / "bin/pip"), "install", "-q", *packages], check=True)
+    return venv
+
+
+def claude(prompt: str, settings: Path, side: Path, model: str, effort: str) -> tuple[list[str], dict[str, str]]:
+    env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
+    # 소켓 경로 제한 때문에, 길면 Claude Code가 공용 임시 폴더로 돌아간다. 그래서 실행 폴더를 /private/tmp에 짧게 둔다.
+    env |= {"ZDOTDIR": str(side / "shell"), "CLAUDE_CODE_TMPDIR": str(side / "tmp")}
+    command = [
+        "claude", "-p", prompt, "--model", model, "--effort", effort,
+        "--tools", TOOLS, "--settings", str(settings), "--setting-sources", "project", "--strict-mcp-config",
+        "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+        "--no-session-persistence", "--output-format", "stream-json", "--verbose",
+    ]  # fmt: skip
+    return command, env
+
+
+def execute(case, args, number: int, out: Path) -> dict:
+    root, side = (Path(tempfile.mkdtemp(prefix=p, dir="/private/tmp")) for p in ("ku-notice-", "ku-"))
+    work, settings = sandbox(case, args, root, side)
+    command, env = claude(case.prompt, settings, side, args.model, args.effort)
+    if args.system:
+        command += ["--append-system-prompt", args.system.read_text()]
+    log = out / f"{case.name}-{number}.jsonl"
+    began = time.monotonic()
+    try:
+        with log.open("w") as sink:
+            subprocess.run(
+                command, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink, timeout=args.timeout
+            )
+        late = False
+    except subprocess.TimeoutExpired:
+        late = True
+    events = []
+    for line in log.read_text().splitlines():
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            continue
+    run = Run(root, side, events)
+    limited = bool(re.search(r"usage limit|hit your .*limit|Not logged in", run.final[:200]))
+    checks = case.grade(run) | {"제한 시간 안에 끝남": not late}
+    if not args.keep:
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(side, ignore_errors=True)
+    return {
+        "case": case.name, "run": number, "pass": all(checks.values()), "limited": limited, "checks": checks,
+        "seconds": round(time.monotonic() - began), "commands": len(run.commands),
+        "missing_calls": missing_calls(run), **run.stats,
+    }  # fmt: skip
+
+
+def main() -> int:
+    from cases import CASES
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("cases", nargs="*", help=f"비우면 전부: {', '.join(c.name for c in CASES)}")
+    parser.add_argument("--ref", help="이 커밋의 저장소로 돌린다(고치기 전 점수). 비우면 지금 작업 폴더")
+    parser.add_argument("--context", type=Path, help="저장소 위에 덮어쓸 폴더. AGENTS.md나 스킬의 다른 안을 견줄 때")
+    parser.add_argument("--system", type=Path, help="시스템 프롬프트 뒤에 붙일 글")
+    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--effort", default="medium")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--keep", action="store_true", help="작업 폴더를 지우지 않는다")
+    parser.add_argument("--out", type=Path, help="대화 원본을 둘 곳. 이미 끝난 실행은 건너뛴다. 기본은 임시 폴더")
+    args = parser.parse_args()
+
+    known = {c.name for c in CASES}
+    if unknown := set(args.cases) - known:
+        parser.error(f"없는 사례: {', '.join(unknown)}")
+    out = args.out or Path(tempfile.mkdtemp(prefix="ku-eval-out-"))
+    out.mkdir(parents=True, exist_ok=True)
+    chosen = [c for c in CASES if not args.cases or c.name in args.cases]
+    if any(c.neighbour for c in chosen):
+        neighbour_venv()
+    saved = out / "results.json"
+    results = json.loads(saved.read_text()) if saved.exists() else []
+    done = {(r["case"], r["run"]) for r in results}
+    for number in range(1, args.runs + 1):
+        for case in (c for c in chosen if (c.name, number) not in done):
+            result = execute(case, args, number, out)
+            if result["limited"]:
+                sys.exit(f"사용 한도에 걸려 멈췄다. 한도가 풀린 뒤 --out {out}을 붙여 다시 돌리면 이어서 한다.")
+            results.append(result)
+            saved.write_text(json.dumps(results, ensure_ascii=False, indent=1))
+    results = [r for r in results if r["case"] in {c.name for c in chosen}]
+
+    for case in chosen:
+        mine = [r for r in results if r["case"] == case.name]
+        print(f"\n{case.name}: {sum(r['pass'] for r in mine)}/{len(mine)}")
+        for r in mine:
+            missed = [name for name, ok in r["checks"].items() if not ok]
+            note = ", ".join(missed) or "통과"
+            print(f"  {r['run']}회 {r['seconds']}초 명령 {r['commands']}개(없는 도구 {r['missing_calls']})  {note}")
+    won = sum(r["pass"] for r in results)
+    missing = sum(r["missing_calls"] for r in results)
+    first = sorted(r.get("first_tokens", 0) for r in results)[len(results) // 2]
+    print(f"\n없는 도구를 부른 명령 {missing}개, 첫 요청 {first:,}토큰(중간값)")
+    print(f"점수 {won}/{len(results)} ({won / len(results):.0%})  모델 {args.model}/{args.effort}  기록 {out}")
+    return 0 if won == len(results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

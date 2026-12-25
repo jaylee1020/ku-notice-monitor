@@ -1,0 +1,26 @@
+# 에이전트 작업 환경 평가
+
+AI 에이전트가 이 저장소에서 일하다 되풀이한 실수를 재현하고 채점한다. `AGENTS.md`, 스킬, `scripts/`를 바꿨을 때 정말 나아졌는지 확인하는 용도다. 봇의 판정 품질은 [docs/quality.md](../../docs/quality.md)에서 따로 잰다.
+
+## 돌리기
+
+```sh
+python3 evals/agent/run.py                          # 지금 작업 폴더, 사례마다 3회
+python3 evals/agent/run.py patch-again --runs 1     # 사례 하나만
+python3 evals/agent/run.py --ref 97041f0            # 안내 파일이 없던 때의 점수
+python3 evals/agent/run.py --context /tmp/variant   # AGENTS.md 등 다른 안을 덮어써서 비교
+```
+
+`claude` CLI의 기본 로그인(구독)을 쓰므로 사용 한도가 줄어든다. API 키와 다른 환경변수는 넘기지 않는다. macOS와 `uv`가 없는 폴더의 `python3`(3.12 이상)이 필요하다. 한 번에 두 개씩 돌린다(`--jobs`).
+
+## 구조
+
+| 바꿀 것 | 위치 |
+|---|---|
+| 안내, 스킬, 도구 | 저장소의 `AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `scripts/`. 커밋하지 않은 것도 그대로 시험한다. |
+| 시스템 프롬프트 | `--system 파일` (Claude Code 기본 프롬프트 뒤에 붙는다) |
+| 모델, 노력, 도구 목록 | `--model`, `--effort`, `run.py`의 `TOOLS` |
+| 사례와 채점 | [cases.py](cases.py), [fixtures](fixtures) |
+| 가짜 도구 | [stubs](stubs) |
+
+사례마다 저장소를 임시 폴더에 복사하고 새 git worktree에서 `claude -p`를 돌린다. 명령은 OS 샌드박스 안에서 돌아 홈 폴더를 읽지 못하고, 그 폴더 밖에 쓰지 못하며, PyPI에만 접속한다. 내 전역 설정, 훅, MCP 서버는 불러오지 않는다. 대화 원본에는 개인 경로가 들어 있으므로 저장소에 넣지 않는다.
