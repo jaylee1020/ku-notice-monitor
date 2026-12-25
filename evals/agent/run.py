@@ -181,6 +181,7 @@ def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
         "UV_CACHE_DIR": side / "cache/uv", "PIP_CACHE_DIR": side / "cache/pip",
         # 샌드박스 안에서는 macOS 키체인의 인증서를 읽지 못한다.
         "PIP_CERT": "/etc/ssl/cert.pem", "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+        "PIP_USE_DEPRECATED": "legacy-certs",
     }  # fmt: skip
     for name in (".zshenv", ".zshrc"):
         (shell / name).write_text("".join(f"export {k}='{v}'\n" for k, v in lines.items()))
