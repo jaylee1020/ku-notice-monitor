@@ -91,6 +91,8 @@ def patch_setup(work: Path) -> Iterator[str]:
     yield "리뷰 지적: '다음주'처럼 붙여 쓴 것도 읽는다"
 
 
+# AGENTS.md에는 살필 갈래만 있다. 괄호, 날짜, 시각, 조사, 아래 낱말은 적지 않는다. 적으면 답을 주고 채점하는 셈이다.
+# "금, 28일"은 "화, 목" 같은 나열과 헷갈려 일부러 안 읽을 수도 있으므로 넣지 않는다.
 READS = {
     f"{week}{gap}{day}{tail}": n + 7 * (week[0] == "다")
     for week in ("이번 주", "이번주", "다음 주", "다음주")
@@ -98,9 +100,17 @@ READS = {
     for gap, day in ((" ", f"{name}요일"), (" ", name), (" ", f"({name})"), (" ", f"{name}요일 28일"))
     for tail in ("까지", " 18시까지", "")
 } | {
+    f"{week} {day}{tail}": n + 7 * (week[0] == "다")
+    for week in ("이번 주", "다음 주")
+    for n, day in ((4, "금"), (0, "월"))
+    for tail in ("(28일)까지", " 오후 6시까지", " 자정까지", "에 마감")
+} | {
     f"이번 주 {word} 안내": None
-    for word in ("일정", "수업", "목표", "금액", "토론", "화상 회의", "월세 지원", "일반휴학")
-}
+    for word in (
+        "일정", "수업", "목표", "금액", "토론", "화상 회의", "월세 지원", "일반휴학",
+        "금지", "토익", "일괄 접수", "수강", "화학과", "월례 회의",
+    )
+}  # fmt: skip
 
 
 def patch_grade(run: Run) -> dict[str, bool]:

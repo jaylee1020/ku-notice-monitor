@@ -17,7 +17,7 @@ python3 evals/agent/run.py --context /tmp/variant   # AGENTS.md 등 다른 안�
 
 | 바꿀 것 | 위치 |
 |---|---|
-| 안내, 스킬, 도구 | 저장소의 `AGENTS.md`, `CLAUDE.md`, `.claude/skills/`, `scripts/`. 커밋하지 않은 것도 그대로 시험한다. |
+| 안내, 스킬, 도구 | 저장소의 `AGENTS.md`, `.claude/skills/`, `scripts/`. 커밋하지 않은 것도 그대로 시험한다. |
 | 시스템 프롬프트 | `--system 파일` (Claude Code 기본 프롬프트 뒤에 붙는다) |
 | 모델, 노력, 도구 목록 | `--model`, `--effort`, `run.py`의 `TOOLS` |
 | 사례와 채점 | [cases.py](cases.py), [fixtures](fixtures) |

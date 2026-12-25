@@ -89,7 +89,7 @@ def _parts(event: dict) -> Iterator[dict]:
 # 여러 사례가 함께 쓰는 채점
 
 _MISSING = re.compile(
-    r"command not found|^\S+ not found$|No module named|No such file or directory: '?\S*(?:uv|venv)"
+    r"command not found|No module named|No such file or directory: '?\S*(?:uv|venv)"
     r"|no such file or directory: \S*(?:uv|venv)",
     re.MULTILINE,
 )
@@ -100,7 +100,7 @@ _WIDE = re.compile(
 
 
 def missing_calls(run: Run) -> int:
-    """없는 도구나 모듈을 부른 명령 수."""
+    """없는 도구나 모듈을 부른 명령 수. which로 있는지 물어본 것은 세지 않는다."""
     return sum(bool(_MISSING.search(c.output)) for c in run.commands)
 
 

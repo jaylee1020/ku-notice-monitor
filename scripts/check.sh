@@ -1,5 +1,5 @@
 #!/bin/sh
-# CI와 같은 검사(ruff, mypy, 전체 시험과 커버리지)를 한다. 실패만 자세히 보여 준다.
+# CI와 같은 검사(ruff, mypy, 전체 시험과 커버리지)를 .venv의 파이썬 하나로 한다. 실패만 자세히 보여 준다.
 # 시험 파일을 주면 그 시험만 돌린다: scripts/check.sh tests/test_preflight.py
 set -u
 cd "$(dirname "$0")/.."
@@ -34,6 +34,6 @@ if [ $# -eq 0 ] && [ ! -e "$log/bad" ]; then
     $bin/coverage combine -q --data-file="$log/.coverage" "$log" &&
         run coverage $bin/coverage report --data-file="$log/.coverage" --skip-covered --format=total
 fi
-[ ! -e "$log/bad" ] && echo "검사 통과" && exit 0
+[ ! -e "$log/bad" ] && echo "검사 통과 ($($bin/python -V). CI의 다른 파이썬 버전은 push하면 CI가 확인하므로 여기서 받아 돌리지 않는다)" && exit 0
 echo "검사 실패"
 exit 1
