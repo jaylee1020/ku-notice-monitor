@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# PR에 새로 push하면 앞 커밋의 검사는 그만둔다. main의 검사는 커밋마다 끝까지 돌린다.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -39,5 +44,11 @@ jobs:
       - name: Type check
         run: uv run --no-sync mypy src scripts
 
-      - name: Run tests
+      # 시험은 두 버전에서 모두 돌리고, 커버리지는 한 번만 잰다. 재는 데에 CPU가 더 든다.
+      - name: Run tests with coverage
+        if: matrix.python-version == '3.12'
         run: uv run --no-sync pytest --cov=ku_notice_monitor --cov-branch --cov-report=term-missing
+
+      - name: Run tests
+        if: matrix.python-version != '3.12'
+        run: uv run --no-sync pytest
