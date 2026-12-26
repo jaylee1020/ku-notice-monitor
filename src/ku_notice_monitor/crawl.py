@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import socket
 import sqlite3
 import time
 from dataclasses import replace
@@ -40,6 +41,13 @@ _BODY_RETRIES = 2
 _BOARD_WAITS = 4
 # A longer Crawl-delay would hold up every other board.
 _LONGEST_PAUSE_SEC = 60
+_ROBOTS_SEC = 24 * 3600  # The longest that RFC 9309 allows.
+# The name that a shared connection asks a certificate for. No such site exists, so only a certificate for
+# *.konkuk.ac.kr passes, and that one covers every host that shares the connection.
+_SHARED_NAME = "ku-notice-bot.konkuk.ac.kr"
+_ALONE_SEC = 3600  # How long a host keeps to its own connection after the shared one failed it.
+# Without a handshake before each host, requests would reach the server twice as fast as they used to.
+_SHARED_GAP_SEC = 0.25
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _CHARSET_RE = re.compile(
@@ -249,6 +257,20 @@ class Reader:
         self.blocked: dict[str, int] = {}
         self.body_waits: dict[str, int] = {}
         self.unread_pages: dict[str, int] = {}
+        self.addresses: dict[str, str] = {}
+        self.alone: dict[str, float] = {}
+
+    async def _shared_address(self, host: str) -> str:
+        """The address of this host if another host has the same one, so that both can use one connection."""
+        if host.count(".") != 3 or self.alone.get(host, 0) > time.monotonic():
+            return ""  # A wildcard certificate covers one label only.
+        try:
+            async with asyncio.timeout(5):
+                found = await asyncio.get_running_loop().getaddrinfo(host, 443, family=socket.AF_INET)
+        except OSError:
+            return ""
+        address = self.addresses[host] = min(str(entry[4][0]) for entry in found)
+        return address if list(self.addresses.values()).count(address) > 1 else ""
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -261,7 +283,9 @@ class Reader:
                 data, _, _ = await self.fetch("https://" + host + "/robots.txt", {}, True)
                 policy = RobotFileParser()
                 policy.parse(_decode(data or b"").splitlines())
-                self.rules[host] = (time.monotonic() + 3600, policy)
+                # An error or a maintenance page also allows everything. Ask again soon after one of those.
+                keep = _ROBOTS_SEC if b"user-agent" in (data or b"").lower() else 3600
+                self.rules[host] = (time.monotonic() + keep, policy)
             if not self.rules[host][1].can_fetch(AGENT, url):
                 raise PermissionError(f"robots.txt 수집 차단 ({safe_host}: {parsed.path})")
         wait = self.next.get(host, 0) - time.monotonic()
@@ -273,10 +297,18 @@ class Reader:
             raise TimeoutError(f"요청 간격이 너무 김 ({safe_host}: {wait:.1f}s)")
         if wait > 0:
             await asyncio.sleep(wait)
+        # Each host answers for its own rules, so robots.txt always takes its own connection.
+        shared = "" if robots else await self._shared_address(host)
+        if shared:
+            await asyncio.sleep(max(0, self.next.get(shared, 0) - time.monotonic()))
+            self.next[shared] = time.monotonic() + _SHARED_GAP_SEC
+        target = parsed._replace(netloc=shared).geturl() if shared else url
+        sent = {"User-Agent": AGENT, **headers, **({"Host": host} if shared else {})}
+        name = _SHARED_NAME if shared else None
         delay = 1 if robots else self.rules[host][1].crawl_delay(AGENT) or 1
         self.next[host] = time.monotonic() + int(delay)
         try:
-            async with self.http.get(url, headers={"User-Agent": AGENT, **headers}, allow_redirects=False) as r:
+            async with self.http.get(target, headers=sent, allow_redirects=False, server_hostname=name) as r:
                 if robots and 400 <= r.status < 500:
                     self.failures[host] = 0
                     return b"", "", ""
@@ -303,6 +335,8 @@ class Reader:
                         rest = _BLOCK_REST_SEC * 2 ** min(10, self.blocked[host] - _BLOCKS_BEFORE_REST)
                         self.next[host] = time.monotonic() + min(_BLOCK_REST_MAX_SEC, rest)
                     raise Blocked(f"학교 웹 방화벽이 봇을 막음 ({safe_host})")
+                if shared and "/".join(parsed.path.split("/")[:4]).encode() not in buf:
+                    raise OSError(f"다른 사이트의 응답 ({safe_host})")  # Every page names its own board.
                 self.failures[host] = 0
                 if not robots:
                     self.blocked[host] = 0  # The firewall may let robots.txt through and still block the boards.
@@ -312,6 +346,16 @@ class Reader:
                 self.blocked[host] = 0  # An outage is not the firewall. The operator must look elsewhere.
             self.failures[host] = min(10, self.failures.get(host, 0) + 1)
             self.next[host] = max(self.next[host], time.monotonic() + 2 ** self.failures[host])
+            if not shared:
+                raise
+            # The shared connection may be the reason, so this host goes back to its own one for a while.
+            self.alone[host] = time.monotonic() + _ALONE_SEC
+            if isinstance(error, (Blocked, TimeoutError)) or self.next[host] - time.monotonic() > 10:
+                raise  # The server wants fewer requests. The next visit is soon enough.
+        try:
+            return await self.fetch(url, headers)
+        except Missing:
+            self.alone.pop(host, None)  # The page is gone on its own connection too.
             raise
 
 
