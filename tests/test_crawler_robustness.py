@@ -183,7 +183,9 @@ def test_enrich_body_skips_when_body_present():
     assert n.body == "이미 있음"
 
 
-def test_reader_security_content_length_retry_after_and_robots():
+def test_reader_security_content_length_retry_after_and_robots(monkeypatch):
+    pause = AsyncMock()
+    monkeypatch.setattr(crawl.asyncio, "sleep", pause)
     http = MagicMock()
     reader = crawl.Reader(http)
     url = "https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do"
@@ -231,6 +233,8 @@ def test_reader_security_content_length_retry_after_and_robots():
     with pytest.raises(OSError, match="429"):
         asyncio.run(reader.fetch(url, {}))
     assert reader.next["www.konkuk.ac.kr"] > 0
+    # Both page requests waited about a second after robots.txt.
+    assert [round(call.args[0]) for call in pause.await_args_list] == [1, 1]
 
     # Streaming body exceeding 2MB without Content-Length raises ValueError
     reader.next.clear()
