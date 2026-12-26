@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -15,7 +14,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint-and-test:
+  # 버전마다 결과가 같으므로 한 번만 한다. mypy는 pyproject.toml에서 3.12를 기준으로 본다.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.11.29'
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev --python 3.12
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check .
+
+      - name: Type check
+        run: uv run --no-sync mypy src scripts
+
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -38,17 +63,14 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked --extra dev --python "${{ matrix.python-version }}"
 
-      - name: Lint with ruff
-        run: uv run --no-sync ruff check .
-
-      - name: Type check
-        run: uv run --no-sync mypy src scripts
-
-      # 시험은 두 버전에서 모두 돌리고, 커버리지는 한 번만 잰다. 재는 데에 CPU가 더 든다.
+      # 러너의 CPU 네 개를 모두 쓴다. 먼저 끝난 쪽이 남은 시험을 나눠 가져간다.
+      # 시험은 모든 버전에서 돌리고, 커버리지는 한 번만 잰다. 재는 데에 CPU가 더 든다.
       - name: Run tests with coverage
         if: matrix.python-version == '3.12'
-        run: uv run --no-sync pytest --cov=ku_notice_monitor --cov-branch --cov-report=term-missing
+        run: >-
+          uv run --no-sync pytest -n 4 --dist worksteal
+          --cov=ku_notice_monitor --cov-branch --cov-report=term-missing
 
       - name: Run tests
         if: matrix.python-version != '3.12'
-        run: uv run --no-sync pytest
+        run: uv run --no-sync pytest -n 4 --dist worksteal
