@@ -13,10 +13,11 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
+# 공개 저장소에서는 ARM 러너도 무료다. x86 러너보다 빠르고, 실행마다 속도가 고르다.
 jobs:
   # 버전마다 결과가 같으므로 한 번만 한다. mypy는 pyproject.toml에서 3.12를 기준으로 본다.
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -41,7 +42,7 @@ jobs:
         run: uv run --no-sync mypy src scripts
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     strategy:
       matrix:
