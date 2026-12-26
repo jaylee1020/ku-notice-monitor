@@ -396,6 +396,17 @@ def test_robots_answers_do_not_hide_that_the_boards_are_blocked(clock):
     assert len([at for at in asked if at >= 10_000 + 2 * 86400]) <= 8
 
 
+@pytest.mark.parametrize("robots,hours", [(b"User-agent: *\nDisallow:\n", 24), (b"<html>error</html>", 1)])
+def test_robots_rules_are_kept_for_a_day_but_an_error_page_only_for_an_hour(clock, robots, hours):
+    http = MagicMock()
+    http.get.side_effect = lambda url, **_: _resp(chunks=[robots if url.endswith("robots.txt") else b"<rss/>"])
+    reader = crawl.Reader(http)
+    for wait, asked in ((0, 1), (hours * 3600 - 60, 1), (120, 2)):
+        clock[0] += wait
+        asyncio.run(reader.fetch("https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do", {}))
+        assert sum(call.args[0].endswith("robots.txt") for call in http.get.call_args_list) == asked
+
+
 def test_a_slow_crawl_delay_is_waited_out(clock):
     """서버가 정한 간격이 10초를 넘어도 새 공지의 본문까지 읽는다."""
     http = MagicMock()

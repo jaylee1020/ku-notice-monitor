@@ -1,8 +1,10 @@
 """한 시간에 한 번만 목록을 통째로 읽고, 그 사이에는 새 글이 있는지만 묻는다."""
 
 import asyncio
+import contextlib
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from test_gap_and_reposts import db, phone  # noqa: F401
@@ -130,3 +132,40 @@ def test_a_list_without_a_second_regular_notice_is_always_read_fully(phone):  # 
     for _ in range(2):
         school.visit(phone.db, LIST)
     assert asked(school) == ["", ""]
+
+
+def test_a_list_whose_links_name_their_page_matches_its_probe():
+    page = (Path(__file__).parent / "fixtures/boards/k2web_list_ee.html").read_bytes()
+    assert b"artclView.do?page=1" in page
+    # The second page starts after the newest regular notice, and its links name page 2.
+    head, _, rest = page.partition(b"<tbody>")
+    second = head + b"<tbody>" + rest[rest.rindex(b"<tr") :].replace(b"?page=1", b"?page=2")
+    mark = crawl._mark(BOARDS[407], page, skip=1)
+    assert mark == crawl._mark(BOARDS[407], second) == "857 /bbs/ee/407/1214585/artclView.do"
+
+
+@pytest.mark.parametrize("board", [RSS, LIST])
+@pytest.mark.parametrize("answer", [b"<html>maintenance</html>", crawl.Missing(), OSError("HTTP 403")])
+def test_a_board_that_never_answers_a_probe_is_soon_read_fully_every_time(phone, board, answer):  # noqa: F811
+    school = opened(phone.db, board)
+    school.answers[PROBE[board]] = answer
+    for _ in range(6):
+        with contextlib.suppress(OSError):
+            asyncio.run(crawl.collect(phone.db, school, BOARDS[board]))  # type: ignore[arg-type]
+    assert asked(school).count(PROBE[board]) == 2
+    school.write(board, "새 장학생 모집", BODY)
+    for _ in range(3):
+        school.visit(phone.db, board)
+    assert asked(school) == ["", "", ""] and len(phone.receive()) == 1
+
+
+def test_probes_that_find_something_or_match_again_go_on(phone):  # noqa: F811
+    school = opened(phone.db, LIST)
+    for i in range(3):
+        school.write(LIST, f"새 장학생 모집 {i}", BODY)
+        school.visit(phone.db, LIST)
+        school.answers[PROBE[LIST]] = b""
+        school.visit(phone.db, LIST)
+        school.answers.clear()
+        school.visit(phone.db, LIST)
+    assert asked(school) == [PROBE[LIST], "", PROBE[LIST], "", PROBE[LIST]] * 3

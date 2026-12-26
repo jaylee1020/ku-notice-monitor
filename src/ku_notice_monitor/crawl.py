@@ -40,6 +40,7 @@ _BODY_RETRIES = 2
 _BOARD_WAITS = 4
 # A longer Crawl-delay would hold up every other board.
 _LONGEST_PAUSE_SEC = 60
+_ROBOTS_SEC = 24 * 3600  # The longest that RFC 9309 allows.
 _DATE_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?:\D|$)")
 _DATETIME_RE = re.compile(r"^(\d{4})[-./](\d{1,2})[-./](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?")
 _CHARSET_RE = re.compile(
@@ -61,6 +62,7 @@ _GAP_MARK = "#gap"
 _FULL_READ_SEC = 3300
 # The board server repeats every pinned notice on page 1, so a list is asked for its second newest regular one.
 _PROBES = {"k2web_rss": "?row=1", "k2web_list": "?row=1&page=2"}
+_PROBE_TRIES = 2  # A board that ignores or refuses probes is read fully from then on, until a restart.
 _DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
 
 
@@ -226,7 +228,7 @@ def parse(b: dict, data: bytes) -> list[Notice]:
 def _mark(b: dict, data: bytes, skip: int = 0) -> str:
     """The first notice after `skip` others, as a full page and a probe both show it. Empty if there is none.
 
-    On a list this is the running number and the link. The number is counted from the oldest notice, so it
+    On a list this is the running number and the path. The number is counted from the oldest notice, so it
     also changes when a notice appears or disappears further down.
     """
     if b["parser"] == "k2web_rss":
@@ -236,7 +238,9 @@ def _mark(b: dict, data: bytes, skip: int = 0) -> str:
         number, link = row.select_one(".td-num"), row.select_one('a[href*="artclView.do"]')
         # A pinned notice has a word in place of the number.
         if number and link and number.get_text(strip=True).isdigit():
-            marks.append(f"{number.get_text(strip=True)} {link['href']}")
+            # The query of a link can name the page that the link is on.
+            path = urlsplit(urljoin(listing(b), str(link["href"]))).path
+            marks.append(f"{number.get_text(strip=True)} {path}")
     return "".join(marks[skip : skip + 1])
 
 
@@ -264,8 +268,6 @@ def _is_block_page(data: bytes) -> bool:
 class Reader:
     def __init__(self, http: aiohttp.ClientSession):
         self.http = http
-        # When a board was last read fully and to the end, and what a probe shows as long as nothing is new.
-        self.full_reads: dict[int, tuple[float, str]] = {}
         self.rules: dict[str, tuple[float, RobotFileParser]] = {}
         self.next: dict[str, float] = {}
         self.failures: dict[str, int] = {}
@@ -273,6 +275,11 @@ class Reader:
         self.blocked: dict[str, int] = {}
         self.body_waits: dict[str, int] = {}
         self.unread_pages: dict[str, int] = {}
+        # When a board was last read fully and to the end, and what a probe shows as long as nothing is new.
+        # The time is 0 after a probe that asked for a full read.
+        self.full_reads: dict[int, tuple[float, str]] = {}
+        # Such probes in a row for which the full read then showed nothing new.
+        self.wasted_probes: dict[int, int] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -285,7 +292,9 @@ class Reader:
                 data, _, _ = await self.fetch("https://" + host + "/robots.txt", {}, True)
                 policy = RobotFileParser()
                 policy.parse(_decode(data or b"").splitlines())
-                self.rules[host] = (time.monotonic() + 3600, policy)
+                # An error or a maintenance page also allows everything. Ask again soon after one of those.
+                keep = _ROBOTS_SEC if b"user-agent" in (data or b"").lower() else 3600
+                self.rules[host] = (time.monotonic() + keep, policy)
             if not self.rules[host][1].can_fetch(AGENT, url):
                 raise PermissionError(f"robots.txt 수집 차단 ({safe_host}: {parsed.path})")
         wait = self.next.get(host, 0) - time.monotonic()
@@ -477,11 +486,14 @@ async def _nothing_new(reader: Reader, b: dict) -> bool:
 
     An outage raises, as it does for the full page. Asking a silent host twice would not help.
     """
-    # Forget the full read until the next visit has ended well.
-    read_at, mark = reader.full_reads.pop(b["id"], (0.0, ""))
-    # Not time.monotonic(): it can stand still while the computer sleeps.
-    if not mark or not 0 <= time.time() - read_at < _FULL_READ_SEC:
+    read_at, mark = reader.full_reads.get(b["id"], (0.0, ""))
+    if not mark or reader.wasted_probes.get(b["id"], 0) >= _PROBE_TRIES:
         return False
+    # Not time.monotonic(): it can stand still while the computer sleeps.
+    if not 0 <= time.time() - read_at < _FULL_READ_SEC:
+        return False
+    # Whatever happens now, probe again only after a full read has ended well.
+    reader.full_reads[b["id"]] = 0.0, mark
     try:
         data, _, _ = await reader.fetch(listing(b) + _PROBES[b["parser"]], {})
         if _mark(b, data or b"") != mark:
@@ -489,6 +501,7 @@ async def _nothing_new(reader: Reader, b: dict) -> bool:
     except (Missing, PermissionError, ValueError):
         return False
     reader.full_reads[b["id"]] = read_at, mark
+    reader.wasted_probes[b["id"]] = 0
     return True
 
 
@@ -631,4 +644,9 @@ async def collect(
         if complete:
             db.execute("delete from cache where url=?", (url + _GAP_MARK,))
     if complete:
-        reader.full_reads[b["id"]] = started, _mark(b, data, skip=int(b["parser"] == "k2web_list"))
+        shown = _mark(b, data, skip=int(b["parser"] == "k2web_list"))
+        read_at, expected = reader.full_reads.get(b["id"], (started, ""))
+        if not read_at:
+            wasted = reader.wasted_probes.get(b["id"], 0) + 1 if shown == expected else 0
+            reader.wasted_probes[b["id"]] = wasted
+        reader.full_reads[b["id"]] = started, shown

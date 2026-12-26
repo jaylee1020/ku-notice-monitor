@@ -112,6 +112,7 @@ class School:
         self.body_waits: dict[str, int] = {}
         self.unread_pages: dict[str, int] = {}
         self.full_reads: dict[int, tuple[float, str]] = {}
+        self.wasted_probes: dict[int, int] = {}
         self.calls: list[str] = []
 
     def write(self, board: int, title: str, body: str = "", days_ago: int = 0) -> None:
