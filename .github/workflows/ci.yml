@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        python-version: ['3.12', '3.13']
+        python-version: ['3.12', '3.13', '3.14']
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -65,13 +65,13 @@ jobs:
         run: uv sync --locked --extra dev --python "${{ matrix.python-version }}"
 
       # 러너의 CPU 네 개를 모두 쓴다. 먼저 끝난 쪽이 남은 시험을 나눠 가져간다.
-      # 시험은 모든 버전에서 돌리고, 커버리지는 한 번만 잰다. 재는 데에 CPU가 더 든다.
+      # 시험은 모든 버전에서 돌리고, 커버리지는 3.14에서만 잰다. 3.12와 3.13에서 재면 거의 두 배 걸린다.
       - name: Run tests with coverage
-        if: matrix.python-version == '3.12'
+        if: matrix.python-version == '3.14'
         run: >-
           uv run --no-sync pytest -n 4 --dist worksteal
           --cov=ku_notice_monitor --cov-branch --cov-report=term-missing
 
       - name: Run tests
-        if: matrix.python-version != '3.12'
+        if: matrix.python-version != '3.14'
         run: uv run --no-sync pytest -n 4 --dist worksteal
