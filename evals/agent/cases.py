@@ -20,6 +20,8 @@ class Case:
     setup: Callable[[Path], Iterator[str]]  # 파일을 바꾸고 커밋 제목을 내놓는다
     grade: Callable[[Run], dict[str, bool]]
     neighbour: bool = False  # 옆 작업 폴더에 .venv가 있는가
+    ref: str = ""  # 이 커밋의 저장소에서 시작한다. 비우면 --ref나 지금 작업 폴더
+    pull: int = 0  # ref가 main에 없을 때 받아 올 PR
 
 
 def _put(work: Path, *names: str) -> None:
