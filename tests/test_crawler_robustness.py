@@ -438,3 +438,114 @@ def test_a_maintenance_redirect_is_waited_out(clock):
         asyncio.run(crawl._enrich_body(reader, n))
     asyncio.run(crawl._enrich_body(reader, n))
     assert n.body == "대상: 재학생"
+
+
+class _School:
+    """같은 주소에 여러 사이트가 있는 서버. `shared`는 함께 쓰는 연결로 물었을 때 하는 답이다."""
+
+    def __init__(self, monkeypatch, shared=None):
+        self.addresses = {"www": "192.0.2.1", "ee": "192.0.2.1", "startup": "192.0.2.9"}
+        self.shared = shared
+        self.own = None
+        self.robots = b"User-agent: *\nDisallow:\n"
+        self.asked: list[tuple[str, str]] = []
+        self.get = MagicMock(side_effect=self._answer)
+        monkeypatch.setattr(crawl.socket, "getaddrinfo", self._lookup)
+        self.reader = crawl.Reader(MagicMock(get=self.get))
+
+    def _lookup(self, host, port, *_):
+        return [(0, 0, 0, "", (self.addresses[host.split(".")[0]], port))]
+
+    def _answer(self, url, headers, server_hostname, **_):
+        parsed = urlsplit(url)
+        self.asked.append((parsed.netloc, headers.get("Host", "")))
+        if parsed.path == "/robots.txt":
+            return _resp(chunks=[self.robots])
+        # 공유 연결에서만 와일드카드 인증서를 확인하는 이름을 쓴다.
+        assert (server_hostname == crawl._SHARED_NAME) == ("Host" in headers)
+        special = self.shared if "Host" in headers else self.own
+        if isinstance(special, Exception):
+            raise special
+        return special or _resp(chunks=[f"<rss>{parsed.path}</rss>".encode()])
+
+    def read(self, site):
+        """이 사이트의 게시판을 읽고, robots.txt를 뺀 요청이 어디로 갔는지 돌려준다."""
+        self.asked.clear()
+        path = f"/bbs/{site}/1/rssList.do"
+        data, _, _ = asyncio.run(self.reader.fetch(f"https://{site}.konkuk.ac.kr{path}", {}))
+        assert path.encode() in data
+        return self.asked
+
+
+WWW, EE, STARTUP = "www.konkuk.ac.kr", "ee.konkuk.ac.kr", "startup.konkuk.ac.kr"
+
+
+def test_sites_on_one_address_share_a_connection(clock, monkeypatch):
+    school = _School(monkeypatch)
+    for site in ("www", "ee", "startup"):
+        school.read(site)
+    clock[0] += 900
+    before = clock[0]
+    assert school.read("www") == [("192.0.2.1", WWW)]
+    assert school.read("ee") == [("192.0.2.1", EE)]
+    assert clock[0] - before == crawl._SHARED_GAP_SEC  # 악수가 없어졌다고 서버에 더 빨리 묻지 않는다.
+    assert school.read("startup") == [(STARTUP, "")]
+    # 학교가 사이트를 다른 서버로 옮기면 바로 그 서버에 따로 묻는다.
+    school.addresses["ee"] = "192.0.2.5"
+    clock[0] += 900
+    assert school.read("ee") == [(EE, "")]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _resp(421),
+        _resp(302),
+        _resp(404),
+        _resp(503),
+        _resp(chunks=[b"<html>other site</html>"]),
+        aiohttp.ClientConnectionError(),
+    ],
+)
+def test_a_wrong_shared_answer_is_asked_again_on_its_own_connection(clock, monkeypatch, answer):
+    school = _School(monkeypatch, answer)
+    school.read("www")
+    assert school.read("ee") == [(EE, ""), ("192.0.2.1", EE), (EE, "")]
+    assert school.reader.failures[EE] == 0 and WWW not in school.reader.alone
+    clock[0] += 900
+    assert school.read("ee") == [(EE, "")]
+    clock[0] += 3600
+    school.shared = None
+    assert school.read("ee") == [("192.0.2.1", EE)]
+
+
+@pytest.mark.parametrize("answer,error", [(BLOCKED, crawl.Blocked), (TimeoutError(), TimeoutError)])
+def test_a_block_or_a_timeout_is_not_asked_again_at_once(clock, monkeypatch, answer, error):
+    school = _School(monkeypatch, answer)
+    school.read("www")
+    with pytest.raises(error):
+        school.read("ee")
+    assert school.asked == [(EE, ""), ("192.0.2.1", EE)]
+    assert school.reader.failures == {WWW: 0, EE: 1}
+    clock[0] += 900
+    assert school.read("ee") == [(EE, "")]
+
+
+def test_a_page_that_is_gone_everywhere_does_not_end_the_sharing(clock, monkeypatch):
+    school = _School(monkeypatch, _resp(404))
+    school.own = _resp(404)
+    for site in ("www", "ee"):
+        with pytest.raises(crawl.Missing, match=site):
+            school.read(site)
+    assert school.asked[-2:] == [("192.0.2.1", EE), (EE, "")] and not school.reader.alone
+
+
+@pytest.mark.parametrize("robots,hours", [(b"User-agent: *\nDisallow:\n", 24), (b"<html>error</html>", 1)])
+def test_robots_rules_are_kept_for_a_day_but_an_error_page_only_for_an_hour(clock, monkeypatch, robots, hours):
+    school = _School(monkeypatch)
+    school.robots = robots
+    school.read("www")
+    clock[0] += hours * 3600 - 60
+    assert len(school.read("www")) == 1
+    clock[0] += 120
+    assert len(school.read("www")) == 2
