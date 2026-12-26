@@ -25,8 +25,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 TOOLS = "Bash,Read,Edit,Write,Skill"
-# 토큰, API 키, 다른 계정 설정은 넘기지 않는다. claude는 기본 로그인(구독)만 쓴다.
-KEEP_ENV = ("HOME", "USER", "LOGNAME", "PATH", "TERM", "LANG", "TMPDIR")
+# 토큰과 API 키는 넘기지 않는다. claude는 평가를 부른 쪽의 로그인(구독)만 쓴다.
+KEEP_ENV = ("CLAUDE_CONFIG_DIR", "HOME", "USER", "LOGNAME", "PATH", "TERM", "LANG", "TMPDIR")
 SHARED_TMP = Path("/private/tmp")
 OUTS = Path(tempfile.gettempdir()).resolve() / "ku-eval-out"  # --out을 주지 않은 평가의 기록
 
@@ -47,6 +47,7 @@ class Run:
     commands: list[Command] = field(default_factory=list)
     steps: list[Command] = field(default_factory=list)  # commands에 파일 도구로 고친 것까지 차례대로
     final: str = ""
+    broken: bool = False  # 한도나 API 오류로 끊겼는가
     stats: dict = field(default_factory=dict)
 
     @property
@@ -57,9 +58,13 @@ class Run:
         calls: dict[str, str] = {}
         for event in self.events:
             if event["type"] == "result":
-                self.final = event.get("result") or ""
+                self.final = f"{self.final}\n{event.get('result') or ''}".strip()
+                self.broken = bool(event.get("is_error"))
                 usage = event.get("usage", {})
-                self.stats |= {"turns": event.get("num_turns"), "output_tokens": usage.get("output_tokens")}
+                # 뒤에서 돌린 명령이 늦게 끝나면 한 번 더 답한다. 답은 이어 붙이고 쓴 양은 더한다.
+                for name, count in (("turns", event.get("num_turns")), ("output_tokens", usage.get("output_tokens"))):
+                    self.stats[name] = self.stats.get(name, 0) + (count or 0)
+                self.stats["cost_usd"] = round(event.get("total_cost_usd") or 0, 3)  # API로 냈다면 들었을 값
             first = event.get("message", {}).get("usage") if event["type"] == "assistant" else None
             if first and "first_tokens" not in self.stats:
                 kinds = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -184,7 +189,9 @@ def _git(at: Path, *args: str) -> None:
 def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Path, Path]:
     """main은 원래 폴더, work는 에이전트가 일하는 새 git worktree. 실제 사용 환경과 같은 모양이다."""
     main = root / "main"
-    _export(args.ref, main)
+    if case.ref:
+        fetch(case)
+    _export(case.ref or args.ref, main)
     if args.context:
         shutil.copytree(args.context, main, dirs_exist_ok=True)
     _git(main, "init", "-q", "-b", "main")
@@ -197,6 +204,8 @@ def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Pat
         _git(work, "commit", "-qm", step)
     if case.neighbour:
         subprocess.run(["cp", "-cR", str(neighbour_venv()), str(main / ".venv")], check=True)
+    if case.ref:  # 환경을 찾는 솜씨가 아니라 일을 재는 사례다
+        subprocess.run(["cp", "-cR", str(effort_venv()), str(work / ".venv")], check=True)
 
     shell = side / "shell"
     for folder in (shell, side / "state", side / "cache", side / "tmp"):
@@ -257,13 +266,28 @@ def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Pat
     return work, settings
 
 
+def fetch(case) -> None:
+    """병합할 때 사라진 커밋은 PR에서 받는다."""
+    if subprocess.run(["git", "cat-file", "-e", f"{case.ref}^{{commit}}"], cwd=REPO, capture_output=True).returncode:
+        subprocess.run(["git", "fetch", "-q", "origin", f"refs/pull/{case.pull}/head"], cwd=REPO, check=True)
+
+
 def neighbour_venv() -> Path:
     """옆 작업 폴더에 남아 있는 .venv의 원본. 한 번만 만들고 사례마다 복사한다. 버전이 uv.lock과 다르다."""
-    venv = Path(tempfile.gettempdir()).resolve() / "ku-neighbour-venv"
+    return _venv("ku-neighbour-venv")
+
+
+def effort_venv() -> Path:
+    """예전 커밋까지 돌아가는 .venv의 원본. 노력 사례의 작업 폴더에 넣고, 채점할 때도 쓴다."""
+    return _venv("ku-effort-venv", "feedparser", "openai", "pydantic", "python-dotenv", "tenacity")
+
+
+def _venv(name: str, *more: str) -> Path:
+    venv = Path(tempfile.gettempdir()).resolve() / name
     if not (venv / "bin/pytest").exists():
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
         packages = ["ruff", "mypy", "pytest", "pytest-cov", "pyyaml", "beautifulsoup4", "lxml", "aiohttp", "certifi"]
-        subprocess.run([str(venv / "bin/pip"), "install", "-q", *packages], check=True)
+        subprocess.run([str(venv / "bin/pip"), "install", "-q", *packages, *more], check=True)
     return venv
 
 
@@ -305,14 +329,14 @@ def folders() -> tuple[Path, Path]:
     return root, side
 
 
-def execute(case, args, number: int, out: Path, root: Path, side: Path, others: list[Path]) -> dict:
+def execute(case, args, effort: str, number: int, out: Path, root: Path, side: Path, others: list[Path]) -> dict:
     """others는 함께 도는 다른 실행의 폴더다. 남의 풀이를 보지 못하게 막는다."""
     work, settings = sandbox(case, args, root, side, others)
-    total = count_tests(root / "main")
-    command, env = claude(case.prompt, settings, side, args.model, args.effort)
+    total = 0 if case.ref else count_tests(root / "main")
+    command, env = claude(case.prompt, settings, side, args.model, effort)
     if args.system:
         command += ["--append-system-prompt", args.system.read_text()]
-    log = out / f"{case.name}-{number}.jsonl"
+    log = out / f"{case.name}-{effort}-{number}.jsonl"
     began = time.monotonic()
     try:
         with log.open("w") as sink:
@@ -331,25 +355,28 @@ def execute(case, args, number: int, out: Path, root: Path, side: Path, others: 
         except ValueError:
             continue
     run = Run(root, side, events, total)
-    limited = bool(re.search(r"usage limit|hit your .*limit|Not logged in", run.final[:200]))
+    limited = run.broken or bool(re.search(r"usage limit|hit your .*limit|Not logged in", run.final[:200]))
+    seconds = round(time.monotonic() - began)
     checks = case.grade(run) | {"제한 시간 안에 끝남": not late}
     return {
-        "case": case.name, "run": number, "pass": all(checks.values()), "limited": limited, "checks": checks,
-        "seconds": round(time.monotonic() - began), "commands": len(run.commands),
+        "case": case.name, "effort": effort, "run": number, "pass": all(checks.values()), "limited": limited,
+        "checks": checks, "seconds": seconds, "commands": len(run.commands),
         "missing_calls": missing_calls(run), **run.stats,
     }  # fmt: skip
 
 
 def main() -> int:
-    from cases import CASES
+    import cases
+    import effort
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("cases", nargs="*", help=f"비우면 전부: {', '.join(c.name for c in CASES)}")
+    parser.add_argument("cases", nargs="*", help="비우면 --suite의 사례 전부")
+    parser.add_argument("--suite", choices=("agent", "effort"), default="agent", help="effort는 노력 수준을 견준다")
     parser.add_argument("--ref", help="이 커밋의 저장소로 돌린다(고치기 전 점수). 비우면 지금 작업 폴더")
     parser.add_argument("--context", type=Path, help="저장소 위에 덮어쓸 폴더. AGENTS.md나 스킬의 다른 안을 견줄 때")
     parser.add_argument("--system", type=Path, help="시스템 프롬프트 뒤에 붙일 글")
     parser.add_argument("--model", default="sonnet")
-    parser.add_argument("--effort", default="medium")
+    parser.add_argument("--effort", default="medium", help="쉼표로 여럿을 적으면 섞어 돌려 견준다: low,medium,high")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=3, help="한꺼번에 돌릴 실행 수")
     parser.add_argument("--timeout", type=int, default=600)
@@ -357,26 +384,33 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="대화 원본을 둘 곳. 이미 끝난 실행은 건너뛴다. 기본은 임시 폴더")
     args = parser.parse_args()
 
-    known = {c.name for c in CASES}
+    everything = [*cases.CASES, *effort.CASES]
+    suite = effort.CASES if args.suite == "effort" else cases.CASES
+    known = {c.name for c in everything}
     if unknown := set(args.cases) - known:
         parser.error(f"없는 사례: {', '.join(unknown)}")
     out = args.out = args.out or OUTS / time.strftime("%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
-    chosen = [c for c in CASES if not args.cases or c.name in args.cases]
+    chosen = [c for c in everything if c.name in args.cases] if args.cases else suite
+    efforts = args.effort.split(",")
     saved = out / "results.json"
     results = json.loads(saved.read_text()) if saved.exists() else []
-    done = {(r["case"], r["run"]) for r in results}
-    todo = [(c, n) for n in range(1, args.runs + 1) for c in chosen if (c.name, n) not in done]
+    done = {(r["case"], r["effort"], r["run"]) for r in results}
+    todo = [
+        (c, e, n) for n in range(1, args.runs + 1) for c in chosen for e in efforts if (c.name, e, n) not in done
+    ]  # fmt: skip
     if todo:
         neighbour_venv()  # 여럿이 한꺼번에 만들지 않게 먼저 만든다
+        if any(c.ref for c, *_ in todo):
+            effort_venv()
     places = [folders() for _ in todo]
     stop, limited, lock = threading.Event(), threading.Event(), threading.Lock()
 
-    def start(case, number: int, place: tuple[Path, Path]) -> None:
+    def start(case, level: str, number: int, place: tuple[Path, Path]) -> None:
         try:
             if stop.is_set():
                 return
-            result = execute(case, args, number, out, *place, [f for p in places if p is not place for f in p])
+            result = execute(case, args, level, number, out, *place, [f for p in places if p is not place for f in p])
             if result["limited"]:
                 limited.set()
                 stop.set()  # 새로 시작하지 않는다. 이미 도는 것은 끝까지 두고, 성한 결과는 남긴다.
@@ -391,7 +425,7 @@ def main() -> int:
 
     pool = ThreadPoolExecutor(args.jobs)
     try:
-        for future in as_completed([pool.submit(start, c, n, p) for (c, n), p in zip(todo, places, strict=True)]):
+        for future in as_completed([pool.submit(start, *t, p) for t, p in zip(todo, places, strict=True)]):
             future.result()
     except KeyboardInterrupt:
         print(f"새로 시작하지 않는다. 도는 것이 끝나면 저장하고 멈춘다. --out {out}을 붙여 다시 돌리면 이어서 한다.")
@@ -400,9 +434,9 @@ def main() -> int:
         stop.set()
         pool.shutdown()
     if limited.is_set():
-        sys.exit(f"사용 한도에 걸려 멈췄다. 한도가 풀린 뒤 --out {out}을 붙여 다시 돌리면 이어서 한다.")
-    results.sort(key=lambda r: (r["run"], r["case"]))
-    results = [r for r in results if r["case"] in {c.name for c in chosen}]
+        sys.exit(f"사용 한도나 API 오류로 멈췄다. 풀린 뒤 --out {out}을 붙여 다시 돌리면 이어서 한다.")
+    results.sort(key=lambda r: (efforts.index(r["effort"]) if r["effort"] in efforts else 9, r["run"], r["case"]))
+    results = [r for r in results if r["case"] in {c.name for c in chosen} and r["effort"] in efforts]
 
     for case in chosen:
         mine = [r for r in results if r["case"] == case.name]
@@ -410,11 +444,18 @@ def main() -> int:
         for r in mine:
             missed = [name for name, ok in r["checks"].items() if not ok]
             note = ", ".join(missed) or "통과"
-            print(f"  {r['run']}회 {r['seconds']}초 명령 {r['commands']}개(없는 도구 {r['missing_calls']})  {note}")
+            did = f"{r['seconds']}초 명령 {r['commands']}개(없는 도구 {r['missing_calls']})"
+            print(f"  {r['effort']} {r['run']}회 {did}  {note}")
     won = sum(r["pass"] for r in results)
     missing = sum(r["missing_calls"] for r in results)
     first = sorted(r.get("first_tokens", 0) for r in results)[len(results) // 2]
     print(f"\n없는 도구를 부른 명령 {missing}개, 첫 요청 {first:,}토큰(중간값)")
+    if len(efforts) > 1:
+        print("\n노력     통과   시간(중간값)  쓴 토큰(중간값)")
+        for level in efforts:
+            mine = [r for r in results if r["effort"] == level]
+            middle = [sorted(r.get(k) or 0 for r in mine)[len(mine) // 2] for k in ("seconds", "output_tokens")]
+            print(f"{level:7} {sum(r['pass'] for r in mine):3}/{len(mine):<3} {middle[0]:8}초 {middle[1]:14,}")
     print(f"점수 {won}/{len(results)} ({won / len(results):.0%})  모델 {args.model}/{args.effort}  기록 {out}")
     return 0 if won == len(results) else 1
 
