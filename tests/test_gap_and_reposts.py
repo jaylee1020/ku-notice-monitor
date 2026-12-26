@@ -85,14 +85,14 @@ def test_no_extra_request_when_nothing_was_pushed_off(db):
     school.write(235, "새 공지")
     school.calls.clear()
     school.visit(db, 235)
-    assert not [url for url in school.calls if "?" in url]
+    assert not [url for url in school.calls if "?" in url and not url.endswith("?row=1")]
 
 
 class Unlucky(School):
     """둘째 쪽부터 응답하지 않는 학교 서버."""
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes, str, str]:
-        if "?" in url:
+        if "?" in url and not url.endswith("?row=1"):
             self.calls.append(url)
             raise TimeoutError
         return await super().fetch(url, headers, robots)

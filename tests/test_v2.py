@@ -390,7 +390,7 @@ def test_reader():
 
 def test_collect(db, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     data = (fixtures / "itsp_list_startup.html").read_bytes()
     detail = (fixtures / "itsp_detail_startup.html").read_bytes()
     reader.fetch.side_effect = [
@@ -514,6 +514,7 @@ def test_complex_eligibility_and_bio_stopwords():
 
 
 def test_edited_notice_resend(db, monkeypatch):
+    monkeypatch.setattr(crawl, "_FULL_READ_SEC", 0)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with db:
         db.execute(
@@ -526,7 +527,7 @@ def test_edited_notice_resend(db, monkeypatch):
         "2026학년도 동계 계절학기 본수강신청 안내".encode(),
         "2026학년도 동계 계절학기 본수강신청 일정 연장 안내".encode(),
     )
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.fetch.side_effect = [
         (rss_v1, "e1", ""),
         (rss_v2, "e2", ""),
@@ -643,6 +644,7 @@ def test_dialog_and_delivery_edge_cases(db, monkeypatch):
 
 
 def test_stale_pinned_notice_and_revision_cap(db, monkeypatch):
+    monkeypatch.setattr(crawl, "_FULL_READ_SEC", 0)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     me = json.dumps(profile | dict(interests=["수강신청"]))
     with db:
@@ -654,7 +656,7 @@ def test_stale_pinned_notice_and_revision_cap(db, monkeypatch):
     edits = [
         fresh.replace("본수강신청 안내".encode(), f"본수강신청 안내 {i}차 수정".encode()) for i in range(1, 5)
     ]
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.fetch.side_effect = [(rss, "e", ""), (stale, "e", ""), (fresh, "e", ""), *[(e, "e", "") for e in edits]]
     for _ in range(3):
         asyncio.run(crawl.collect(db, reader, boards[234]))

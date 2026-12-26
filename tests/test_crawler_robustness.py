@@ -144,7 +144,7 @@ def test_parse_whitespace_dedup_rfc2822_and_cp949():
     ],
 )
 def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     html = f"<html><body>{selector_html}</body></html>".encode("cp949")
     reader.fetch.return_value = (html, "", "")
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
@@ -164,7 +164,7 @@ def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
     ],
 )
 def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.fetch.side_effect = exc
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
     if not isinstance(exc, (PermissionError, ValueError)):
@@ -176,7 +176,7 @@ def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
 
 
 def test_enrich_body_skips_when_body_present():
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/1", body="이미 있음")
     asyncio.run(crawl._enrich_body(reader, n))
     reader.fetch.assert_not_awaited()
@@ -409,7 +409,7 @@ def test_a_slow_crawl_delay_is_waited_out(clock):
 
 
 def test_a_page_that_was_not_requested_does_not_use_up_a_wait():
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
     for error, raised in [(crawl.Unasked, True)] * 5 + [(TimeoutError, True)] * 2 + [(TimeoutError, False)]:
         reader.fetch.side_effect = error
