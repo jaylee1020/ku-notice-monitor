@@ -218,6 +218,22 @@ def test_telegram_failure_says_whether_the_message_may_have_arrived(monkeypatch,
     assert exc.value.code == 503 and exc.value.uncertain is uncertain
 
 
+@pytest.mark.parametrize("interval,wait", [("900", 50), ("60", 10)])
+def test_client_outlasts_a_poll_and_a_heartbeat_covers_several(db, monkeypatch, interval, wait):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy")
+    monkeypatch.setenv("CRAWL_INTERVAL_SEC", interval)
+    http = MagicMock()
+    http.post.return_value.__aenter__.return_value.json = AsyncMock(return_value={"ok": True, "result": []})
+    api = runtime.Telegram(http)
+    asyncio.run(runtime.poll(db, api))
+    asyncio.run(api.call("sendMessage", chat_id=1, text="x"))
+    asked, sent = (call.kwargs for call in http.post.call_args_list)
+    assert asked["json"]["timeout"] == wait
+    assert wait < asked["timeout"].total <= wait + 10
+    # A send in progress must end within the grace period of a shutdown.
+    assert sent["timeout"].total < runtime._SEND_GRACE_SEC
+
+
 def _run_until(db, monkeypatch, *, api_call, collect, boards, stop_when, **patches):
     monkeypatch.setenv("HEARTBEAT_PATH", "")
     monkeypatch.setenv("CRAWL_INTERVAL_SEC", "3600")

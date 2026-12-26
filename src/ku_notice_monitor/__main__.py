@@ -30,8 +30,10 @@ logger = logging.getLogger("ku_notice_monitor")
 _PRUNE_INTERVAL_SEC = 86400.0
 _DEFAULT_CRAWL_INTERVAL_SEC = 900
 _MIN_CRAWL_INTERVAL_SEC = 60
+# Telegram holds a poll for at most 50 seconds and answers at once when a message arrives.
+_MAX_POLL_SEC = 50
 MAX_ATTEMPTS = 8
-# Longer than one HTTP timeout, shorter than TimeoutStopSec in docs/self-hosting.md.
+# Longer than the HTTP timeout of a send, shorter than TimeoutStopSec in docs/self-hosting.md.
 _SEND_GRACE_SEC = 22.0
 
 
@@ -69,8 +71,10 @@ class Telegram:
                 await asyncio.sleep(max(0, self.after - time.monotonic()))
                 self.after = time.monotonic() + 0.06
         url = "https://api.telegram.org/bot" + token + "/" + method
+        # Outlast a long poll, but give up on a dead connection soon after. Other calls get 20 seconds.
+        limit = aiohttp.ClientTimeout(total=payload.get("timeout", 10) + 10, connect=10)
         try:
-            async with self.http.post(url, json=payload, allow_redirects=False) as response:
+            async with self.http.post(url, json=payload, allow_redirects=False, timeout=limit) as response:
                 data = await response.json()
                 if not isinstance(data, dict) or "ok" not in data:
                     raise Failure(503)
@@ -113,8 +117,10 @@ async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
 
 async def poll(db: sqlite3.Connection, api: Telegram) -> None:
     offset = db.execute("select offset from cursor_state").fetchone()[0]
+    # At least about six polls per heartbeat: one failure must not read as an outage in the health check.
+    wait = min(_MAX_POLL_SEC, _crawl_interval_sec() // 6)
     for update in await api.call(
-        "getUpdates", offset=offset, timeout=10, allowed_updates=["message", "callback_query"]
+        "getUpdates", offset=offset, timeout=wait, allowed_updates=["message", "callback_query"]
     ):
         if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
             continue
