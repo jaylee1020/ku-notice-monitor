@@ -316,9 +316,11 @@ def execute(case, args, number: int, out: Path, root: Path, side: Path, others: 
     began = time.monotonic()
     try:
         with log.open("w") as sink:
+            # 세션을 나눠 Ctrl-C가 닿지 않게 한다. claude는 끊겨도 0으로 끝나 다 한 실행과 가릴 수 없다.
             subprocess.run(
-                command, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink, timeout=args.timeout
-            )
+                command, cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink, timeout=args.timeout,
+                start_new_session=True,
+            )  # fmt: skip
         late = False
     except subprocess.TimeoutExpired:
         late = True
@@ -331,9 +333,6 @@ def execute(case, args, number: int, out: Path, root: Path, side: Path, others: 
     run = Run(root, side, events, total)
     limited = bool(re.search(r"usage limit|hit your .*limit|Not logged in", run.final[:200]))
     checks = case.grade(run) | {"제한 시간 안에 끝남": not late}
-    if not args.keep:
-        shutil.rmtree(root, ignore_errors=True)
-        shutil.rmtree(side, ignore_errors=True)
     return {
         "case": case.name, "run": number, "pass": all(checks.values()), "limited": limited, "checks": checks,
         "seconds": round(time.monotonic() - began), "commands": len(run.commands),
@@ -371,31 +370,36 @@ def main() -> int:
     if todo:
         neighbour_venv()  # 여럿이 한꺼번에 만들지 않게 먼저 만든다
     places = [folders() for _ in todo]
-    stop = threading.Event()
-    limited = False
+    stop, limited, lock = threading.Event(), threading.Event(), threading.Lock()
 
-    def start(case, number: int, place: tuple[Path, Path]) -> dict | None:
-        if stop.is_set():
-            return None
-        return execute(case, args, number, out, *place, [f for p in places if p is not place for f in p])
+    def start(case, number: int, place: tuple[Path, Path]) -> None:
+        try:
+            if stop.is_set():
+                return
+            result = execute(case, args, number, out, *place, [f for p in places if p is not place for f in p])
+            if result["limited"]:
+                limited.set()
+                stop.set()  # 새로 시작하지 않는다. 이미 도는 것은 끝까지 두고, 성한 결과는 남긴다.
+                return
+            with lock:
+                results.append(result)
+                saved.write_text(json.dumps(results, ensure_ascii=False, indent=1))
+        finally:
+            if not args.keep:
+                for folder in place:
+                    shutil.rmtree(folder, ignore_errors=True)
 
     pool = ThreadPoolExecutor(args.jobs)
     try:
         for future in as_completed([pool.submit(start, c, n, p) for (c, n), p in zip(todo, places, strict=True)]):
-            result = future.result()
-            if result and result["limited"]:
-                limited = True
-                stop.set()  # 새로 시작하지 않는다. 이미 도는 것은 끝까지 두고, 성한 결과는 남긴다.
-            elif result:
-                results.append(result)
-                saved.write_text(json.dumps(results, ensure_ascii=False, indent=1))
+            future.result()
+    except KeyboardInterrupt:
+        print(f"새로 시작하지 않는다. 도는 것이 끝나면 저장하고 멈춘다. --out {out}을 붙여 다시 돌리면 이어서 한다.")
+        raise
     finally:
         stop.set()
         pool.shutdown()
-        if not args.keep:
-            for folder in (f for place in places for f in place):
-                shutil.rmtree(folder, ignore_errors=True)
-    if limited:
+    if limited.is_set():
         sys.exit(f"사용 한도에 걸려 멈췄다. 한도가 풀린 뒤 --out {out}을 붙여 다시 돌리면 이어서 한다.")
     results.sort(key=lambda r: (r["run"], r["case"]))
     results = [r for r in results if r["case"] in {c.name for c in chosen}]
