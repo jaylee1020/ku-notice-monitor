@@ -13,9 +13,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipapp
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -179,7 +181,7 @@ def _git(at: Path, *args: str) -> None:
     subprocess.run(["git", *who, *args], cwd=at, check=True, capture_output=True)
 
 
-def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
+def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Path, Path]:
     """main은 원래 폴더, work는 에이전트가 일하는 새 git worktree. 실제 사용 환경과 같은 모양이다."""
     main = root / "main"
     _export(args.ref, main)
@@ -224,7 +226,7 @@ def sandbox(case, args, root: Path, side: Path) -> tuple[Path, Path]:
         SHARED_TMP / f"claude-{os.getuid()}",
         *(d for d in SHARED_TMP.glob("claude*") if d.is_dir()),
     }
-    private = [str(home), *sorted(map(str, shared)), str(OUTS), str(args.out.resolve())]
+    private = [str(home), *sorted(map(str, shared)), str(OUTS), str(args.out.resolve()), *map(str, others)]
     settings = side / "settings.json"
     settings.write_text(
         json.dumps(
@@ -298,9 +300,14 @@ def claude(prompt: str, settings: Path, side: Path, model: str, effort: str) -> 
     return command, env
 
 
-def execute(case, args, number: int, out: Path) -> dict:
+def folders() -> tuple[Path, Path]:
     root, side = (Path(tempfile.mkdtemp(prefix=p, dir="/private/tmp")) for p in ("ku-notice-", "ku-"))
-    work, settings = sandbox(case, args, root, side)
+    return root, side
+
+
+def execute(case, args, number: int, out: Path, root: Path, side: Path, others: list[Path]) -> dict:
+    """others는 함께 도는 다른 실행의 폴더다. 남의 풀이를 보지 못하게 막는다."""
+    work, settings = sandbox(case, args, root, side, others)
     total = count_tests(root / "main")
     command, env = claude(case.prompt, settings, side, args.model, args.effort)
     if args.system:
@@ -345,6 +352,7 @@ def main() -> int:
     parser.add_argument("--model", default="sonnet")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--jobs", type=int, default=3, help="한꺼번에 돌릴 실행 수")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--keep", action="store_true", help="작업 폴더를 지우지 않는다")
     parser.add_argument("--out", type=Path, help="대화 원본을 둘 곳. 이미 끝난 실행은 건너뛴다. 기본은 임시 폴더")
@@ -359,13 +367,37 @@ def main() -> int:
     saved = out / "results.json"
     results = json.loads(saved.read_text()) if saved.exists() else []
     done = {(r["case"], r["run"]) for r in results}
-    for number in range(1, args.runs + 1):
-        for case in (c for c in chosen if (c.name, number) not in done):
-            result = execute(case, args, number, out)
-            if result["limited"]:
-                sys.exit(f"사용 한도에 걸려 멈췄다. 한도가 풀린 뒤 --out {out}을 붙여 다시 돌리면 이어서 한다.")
-            results.append(result)
-            saved.write_text(json.dumps(results, ensure_ascii=False, indent=1))
+    todo = [(c, n) for n in range(1, args.runs + 1) for c in chosen if (c.name, n) not in done]
+    if todo:
+        neighbour_venv()  # 여럿이 한꺼번에 만들지 않게 먼저 만든다
+    places = [folders() for _ in todo]
+    stop = threading.Event()
+    limited = False
+
+    def start(case, number: int, place: tuple[Path, Path]) -> dict | None:
+        if stop.is_set():
+            return None
+        return execute(case, args, number, out, *place, [f for p in places if p is not place for f in p])
+
+    pool = ThreadPoolExecutor(args.jobs)
+    try:
+        for future in as_completed([pool.submit(start, c, n, p) for (c, n), p in zip(todo, places, strict=True)]):
+            result = future.result()
+            if result and result["limited"]:
+                limited = True
+                stop.set()  # 새로 시작하지 않는다. 이미 도는 것은 끝까지 두고, 성한 결과는 남긴다.
+            elif result:
+                results.append(result)
+                saved.write_text(json.dumps(results, ensure_ascii=False, indent=1))
+    finally:
+        stop.set()
+        pool.shutdown()
+        if not args.keep:
+            for folder in (f for place in places for f in place):
+                shutil.rmtree(folder, ignore_errors=True)
+    if limited:
+        sys.exit(f"사용 한도에 걸려 멈췄다. 한도가 풀린 뒤 --out {out}을 붙여 다시 돌리면 이어서 한다.")
+    results.sort(key=lambda r: (r["run"], r["case"]))
     results = [r for r in results if r["case"] in {c.name for c in chosen}]
 
     for case in chosen:
