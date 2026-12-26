@@ -582,6 +582,7 @@ def test_gemini_caps_and_malformed_env_and_json(db, monkeypatch):
 
 
 def test_dialog_and_delivery_edge_cases(db, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     from ku_notice_monitor.dialog import card
 
     # Empty or non-HTTPS URL must not emit an invalid callback_data button.
@@ -844,6 +845,7 @@ def test_budget_overflow_fails_closed(db, monkeypatch, budget):
 
 
 def test_api_timeouts_are_bounded(db, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     monkeypatch.setenv("GEMINI_API_KEY", "dummy")
     monkeypatch.setenv("GEMINI_DAILY_LIMIT", "1")
     monkeypatch.setenv("GEMINI_MONTHLY_USD", "5")
