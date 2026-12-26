@@ -56,6 +56,11 @@ _GAP_RETRIES = 3
 _GAP_LATER_RETRIES = 288
 # A cache row with this ending keeps the last notice before an unread gap and the later retries.
 _GAP_MARK = "#gap"
+# Between full reads of a page, ask only for its newest notice. A bit under an hour, so that the fourth
+# visit at the usual interval always reads fully.
+_FULL_READ_SEC = 3300
+# The board server repeats every pinned notice on page 1, so a list is asked for its second newest regular one.
+_PROBES = {"k2web_rss": "?row=1", "k2web_list": "?row=1&page=2"}
 _DETAIL_SELECTORS = ".artclView,.view-con,.board-view-content,.post_view_body,.board_view_con,.bbs_view"
 
 
@@ -218,6 +223,23 @@ def parse(b: dict, data: bytes) -> list[Notice]:
     return list(result.values())
 
 
+def _mark(b: dict, data: bytes, skip: int = 0) -> str:
+    """The first notice after `skip` others, as a full page and a probe both show it. Empty if there is none.
+
+    On a list this is the running number and the link. The number is counted from the oldest notice, so it
+    also changes when a notice appears or disappears further down.
+    """
+    if b["parser"] == "k2web_rss":
+        return "".join(f"{n.key} {fingerprint(n)}" for n in parse(b, data)[skip : skip + 1])
+    marks = []
+    for row in BeautifulSoup(_decode(data), "html.parser").select("tr"):
+        number, link = row.select_one(".td-num"), row.select_one('a[href*="artclView.do"]')
+        # A pinned notice has a word in place of the number.
+        if number and link and number.get_text(strip=True).isdigit():
+            marks.append(f"{number.get_text(strip=True)} {link['href']}")
+    return "".join(marks[skip : skip + 1])
+
+
 class Missing(OSError):
     """The page is gone. Asking again will not help."""
 
@@ -249,6 +271,8 @@ class Reader:
         self.blocked: dict[str, int] = {}
         self.body_waits: dict[str, int] = {}
         self.unread_pages: dict[str, int] = {}
+        # When a board was last read fully and to the end, and what a probe shows as long as nothing is new.
+        self.full_reads: dict[int, tuple[float, str]] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
@@ -448,6 +472,26 @@ async def _pushed_off(
     return found, complete
 
 
+async def _nothing_new(reader: Reader, b: dict) -> bool:
+    """Ask a board that was read fully within the hour for one notice only. When in doubt, say no.
+
+    An outage raises, as it does for the full page. Asking a silent host twice would not help.
+    """
+    # Forget the full read until the next visit has ended well.
+    read_at, mark = reader.full_reads.pop(b["id"], (0.0, ""))
+    # Not time.monotonic(): it can stand still while the computer sleeps.
+    if not mark or not 0 <= time.time() - read_at < _FULL_READ_SEC:
+        return False
+    try:
+        data, _, _ = await reader.fetch(listing(b) + _PROBES[b["parser"]], {})
+        if _mark(b, data or b"") != mark:
+            return False
+    except (Missing, PermissionError, ValueError):
+        return False
+    reader.full_reads[b["id"]] = read_at, mark
+    return True
+
+
 async def collect(
     db: sqlite3.Connection,
     reader: Reader,
@@ -455,7 +499,12 @@ async def collect(
     *,
     catchup: CatchupSession | None = None,
 ) -> None:
+    if catchup is not None:
+        reader.full_reads.pop(b["id"], None)
+    if await _nothing_new(reader, b):
+        return
     url = listing(b)
+    started = time.time()
     cache = db.execute("select etag,modified from cache where url=?", (url,)).fetchone()
     gap = db.execute("select etag,modified from cache where url=?", (url + _GAP_MARK,)).fetchone()
     headers = {k: v for k, v in zip(("If-None-Match", "If-Modified-Since"), cache or (), strict=False) if v}
@@ -581,3 +630,5 @@ async def collect(
         db.execute("insert or replace into cache values(?,?,?)", (url, etag, modified))
         if complete:
             db.execute("delete from cache where url=?", (url + _GAP_MARK,))
+    if complete:
+        reader.full_reads[b["id"]] = started, _mark(b, data, skip=int(b["parser"] == "k2web_list"))

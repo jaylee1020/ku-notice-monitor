@@ -111,6 +111,7 @@ class School:
         self.page_failures: dict[int, int] = {}
         self.body_waits: dict[str, int] = {}
         self.unread_pages: dict[str, int] = {}
+        self.full_reads: dict[int, tuple[float, str]] = {}
         self.calls: list[str] = []
 
     def write(self, board: int, title: str, body: str = "", days_ago: int = 0) -> None:
@@ -146,9 +147,10 @@ class School:
             )
             return f"<rss><channel><title>공지</title>{items}</channel></rss>".encode(), "", ""
         rows = "".join(
-            f'<tr><td><a href="{base}/{p["seq"]}/artclView.do"><strong>{escape(p["title"])}</strong></a></td>'
+            f'<tr><td class="td-num">{len(posts) - i}</td>'
+            f'<td><a href="{base}/{p["seq"]}/artclView.do"><strong>{escape(p["title"])}</strong></a></td>'
             f'<td class="td-date">{p["day"]:%Y.%m.%d}</td></tr>'
-            for p in shown
+            for i, p in enumerate(shown, start)
         )
         return f"<table>{rows}</table>".encode(), "", ""
 

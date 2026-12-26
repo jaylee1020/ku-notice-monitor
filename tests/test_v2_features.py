@@ -430,6 +430,7 @@ def test_stage1_candidate_and_profile_hash():
 
 
 def test_gemini_personalization_dedup_cache_and_end_to_end_collect(db, monkeypatch):
+    monkeypatch.setattr(crawl, "_FULL_READ_SEC", 0)
     monkeypatch.setenv("GEMINI_API_KEY", "dummy")
     monkeypatch.setenv("GEMINI_DAILY_LIMIT", "10")
     monkeypatch.setenv("GEMINI_DECISION_DAILY_LIMIT", "10")
@@ -497,7 +498,7 @@ def test_gemini_personalization_dedup_cache_and_end_to_end_collect(db, monkeypat
         "2026학년도 동계 계절학기 본수강신청 안내".encode(),
         "2026학년도 2학년 동계 비교과 및 장학 안내".encode(),
     )
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.http = http
     reader.fetch.side_effect = [(rss_base, "e1", ""), (rss_new, "e2", "")]
 
