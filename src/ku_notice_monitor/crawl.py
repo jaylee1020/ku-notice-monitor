@@ -264,6 +264,8 @@ def _is_block_page(data: bytes) -> bool:
 class Reader:
     def __init__(self, http: aiohttp.ClientSession):
         self.http = http
+        # When a board was last read fully and to the end, and what a probe shows as long as nothing is new.
+        self.full_reads: dict[int, tuple[float, str]] = {}
         self.rules: dict[str, tuple[float, RobotFileParser]] = {}
         self.next: dict[str, float] = {}
         self.failures: dict[str, int] = {}
@@ -271,8 +273,6 @@ class Reader:
         self.blocked: dict[str, int] = {}
         self.body_waits: dict[str, int] = {}
         self.unread_pages: dict[str, int] = {}
-        # When a board was last read fully and to the end, and what a probe shows as long as nothing is new.
-        self.full_reads: dict[int, tuple[float, str]] = {}
 
     async def fetch(self, url: str, headers: dict, robots: bool = False) -> tuple[bytes | None, str, str]:
         parsed = urlsplit(url)
