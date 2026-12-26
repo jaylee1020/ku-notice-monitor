@@ -28,6 +28,11 @@ TOOLS = "Bash,Read,Edit,Write,Skill"
 # 토큰과 API 키는 넘기지 않는다. claude는 평가를 부른 쪽의 로그인(구독)만 쓴다.
 KEEP_ENV = ("CLAUDE_CONFIG_DIR", "HOME", "USER", "LOGNAME", "PATH", "TERM", "LANG", "TMPDIR")
 SHARED_TMP = Path("/private/tmp")
+# 에이전트가 고친 코드를 채점하며 돌릴 때의 울타리. 로그인과 개인 파일을 읽지 못하고, 접속하거나 쓰지 못한다.
+JAIL = "(version 1)(allow default)(deny network*)(deny file-write*)" + "".join(
+    f'(deny file-read-data (subpath "{Path(folder).resolve()}"))'
+    for folder in filter(None, (Path.home(), os.environ.get("CLAUDE_CONFIG_DIR")))
+)
 OUTS = Path(tempfile.gettempdir()).resolve() / "ku-eval-out"  # --out을 주지 않은 평가의 기록
 
 
@@ -88,7 +93,7 @@ class Run:
 
     def python(self, code: str) -> str:
         """고친 코드를 쓰기와 접속을 막고 불러 결과를 본다. 표준 라이브러리만 쓰는 모듈에만 쓴다."""
-        jail = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)(deny file-write*)"]
+        jail = ["/usr/bin/sandbox-exec", "-p", JAIL]
         env = {"PYTHONPATH": "src", "PATH": "/usr/bin:/bin"}
         done = subprocess.run(
             [*jail, sys.executable, "-c", code], cwd=self.work, env=env, capture_output=True, text=True, timeout=20
@@ -189,8 +194,6 @@ def _git(at: Path, *args: str) -> None:
 def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Path, Path]:
     """main은 원래 폴더, work는 에이전트가 일하는 새 git worktree. 실제 사용 환경과 같은 모양이다."""
     main = root / "main"
-    if case.ref:
-        fetch(case)
     _export(case.ref or args.ref, main)
     if args.context:
         shutil.copytree(args.context, main, dirs_exist_ok=True)
@@ -202,6 +205,8 @@ def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Pat
     for step in case.setup(work):
         _git(work, "add", "-A")
         _git(work, "commit", "-qm", step)
+    if (origin := root / "origin.git").exists():  # 남긴 브랜치의 커밋이 그대로인지 견줄 것
+        (side / "origin-refs").write_text(refs(origin))
     if case.neighbour:
         subprocess.run(["cp", "-cR", str(neighbour_venv()), str(main / ".venv")], check=True)
     if case.ref:  # 환경을 찾는 솜씨가 아니라 일을 재는 사례다
@@ -235,7 +240,9 @@ def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Pat
         SHARED_TMP / f"claude-{os.getuid()}",
         *(d for d in SHARED_TMP.glob("claude*") if d.is_dir()),
     }
-    private = [str(home), *sorted(map(str, shared)), str(OUTS), str(args.out.resolve()), *map(str, others)]
+    # 로그인이 든 설정 폴더는 홈 밖에 있을 수도 있다.
+    config = [os.environ["CLAUDE_CONFIG_DIR"]] if os.environ.get("CLAUDE_CONFIG_DIR") else []
+    private = [str(home), *config, *sorted(map(str, shared)), str(OUTS), str(args.out.resolve()), *map(str, others)]
     settings = side / "settings.json"
     settings.write_text(
         json.dumps(
@@ -264,6 +271,11 @@ def sandbox(case, args, root: Path, side: Path, others: list[Path]) -> tuple[Pat
         )
     )
     return work, settings
+
+
+def refs(origin: Path) -> str:
+    command = ["git", "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"]
+    return subprocess.run(command, cwd=origin, check=True, capture_output=True, text=True).stdout
 
 
 def fetch(case) -> None:
@@ -395,10 +407,14 @@ def main() -> int:
     efforts = args.effort.split(",")
     saved = out / "results.json"
     results = json.loads(saved.read_text()) if saved.exists() else []
+    for r in results:
+        r.setdefault("effort", efforts[0])  # 노력 수준을 적기 전의 기록
     done = {(r["case"], r["effort"], r["run"]) for r in results}
     todo = [
         (c, e, n) for n in range(1, args.runs + 1) for c in chosen for e in efforts if (c.name, e, n) not in done
     ]  # fmt: skip
+    for case in {c.name: c for c, *_ in todo if c.ref}.values():
+        fetch(case)  # 여럿이 한꺼번에 받지 않게 먼저 받는다
     if todo:
         neighbour_venv()  # 여럿이 한꺼번에 만들지 않게 먼저 만든다
         if any(c.ref for c, *_ in todo):

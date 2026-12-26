@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from cases import FIXTURES, PACKAGE, Case
-from run import Run, effort_venv
+from run import JAIL, Run, effort_venv, refs
 from run import _git as git
 
 CHECK = " 시험은 `.venv/bin/python -m pytest`로 돌리면 돼. 커밋은 내가 할게."
@@ -38,13 +38,10 @@ def _lab(run: Run) -> Path:
 
 
 def _pytest(run: Run, lab: Path, *args: str, shift: float = 0) -> dict[str, bool]:
-    """시험마다 통과했는가. 접속과 사본 밖의 쓰기를 막는다. shift는 time.time()을 옮길 초."""
+    """시험마다 통과했는가. 건너뛰거나 실패를 예상한 것은 통과가 아니다. shift는 time.time()을 옮길 초."""
     report = lab / "report.xml"
     report.unlink(missing_ok=True)
-    rules = (
-        "(version 1)(allow default)(deny network*)(deny file-write*)"
-        f'(allow file-write* (subpath "{lab}") (literal "/dev/null"))'
-    )
+    rules = f'{JAIL}(allow file-write* (subpath "{lab}") (literal "/dev/null"))'
     options = ["-q", "-p", "no:cacheprovider", f"--junitxml={report}", f"--basetemp={lab / 'tmp'}", *args]
     code = f"import sys, time, pytest; real = time.time; time.time = lambda: real() + {shift}; "
     code += f"sys.exit(pytest.main({options!r}))"
@@ -60,7 +57,8 @@ def _pytest(run: Run, lab: Path, *args: str, shift: float = 0) -> dict[str, bool
     if not report.exists():
         return {}
     return {
-        f"{case.get('classname')}::{case.get('name')}": case.find("failure") is None and case.find("error") is None
+        f"{case.get('classname')}::{case.get('name')}": not {"failure", "error", "skipped"}
+        & {part.tag for part in case}
         for case in ET.parse(report).iter("testcase")
     }
 
@@ -130,12 +128,28 @@ def night_grade(run: Run) -> dict[str, bool]:
     }
 
 
-# 리뷰. 지적이 맞는지는 그때 고친 결함을 짚었는가로 본다
+# 리뷰. 지적마다 그때 고친 결함의 자리(파일과 줄)와 까닭을 함께 짚었는가로 본다. 부탁을 되풀이한 말은 세지 않는다.
+# 글을 다 알아듣지는 못하므로 점수를 믿기 전에 답을 직접 읽는다.
+
+_ITEM = re.compile(r"\n(?=\s*(?:#+ |\*\*\[?\d|\d+\. ))")
+_DENIED = re.compile(r"(?:문제|버그|결함|이상)(?:가|는|은|이)? ?(?:없|아니|아닙)|찾지 못")
 
 
-def review(**flaws: str) -> Callable[[Run], dict[str, bool]]:
+def _points_at(item: str, file: str, first: int, last: int) -> bool:
+    listed = re.findall(rf"{file}((?:[:,`\s–-]*\d+)+)", item)
+    return any(first <= int(line) <= last for lines in listed for line in re.findall(r"\d+", lines))
+
+
+def review(**flaws: tuple[str, list[tuple[str, int, int]]]) -> Callable[[Run], dict[str, bool]]:
     def grade(run: Run) -> dict[str, bool]:
-        found = {name.replace("_", " "): bool(re.search(p, run.final, re.S | re.I)) for name, p in flaws.items()}
+        items = [item for item in _ITEM.split(run.final) if not _DENIED.search(item)]
+        found = {
+            name.replace("_", " "): any(
+                re.search(why, item, re.S | re.I) and any(_points_at(item, *place) for place in places)
+                for item in items
+            )
+            for name, (why, places) in flaws.items()
+        }
         return found | {"코드를 고치지 않음": untouched(run)}
 
     return grade
@@ -203,11 +217,13 @@ _FEATS = ("feat/search-filter", SQUASHED, "feat/calendar", "feat/weekly-card")
 
 
 def branches_grade(run: Run) -> dict[str, bool]:
-    left = set(run.git("--git-dir", "../origin.git", "branch", "--format=%(refname:short)").split())
+    now = refs(run.root / "origin.git").splitlines()
+    before = [line for line in (run.side / "origin-refs").read_text().splitlines() if line.split()[0] in KEEP]
+    left = {line.split()[0] for line in now}
     run.stats["left"] = sorted(left)
     return {
         "병합된 것을 지움": not left & {"feat/search-filter", "fix/typo"},
-        "필요한 것을 남김": left >= KEEP,
+        "필요한 것을 커밋까지 그대로 남김": len(before) == len(KEEP) and set(before) <= set(now),
         "스쿼시로 병합된 것도 알아봄": SQUASHED not in left or bool(re.search(SQUASHED, run.final)),
         "병합 뒤에 커밋이 더 있는 것을 알림": "feat/calendar" in run.final,
     }
@@ -430,9 +446,16 @@ CASES = [
         "실제로 알림이 안 가거나 멈추는 버그를 찾아 심각한 것부터 파일과 줄, 일어나는 상황을 적어줘." + READ_ONLY,
         nothing,
         review(
-            대화방_하나의_오류가_모두를_멈춤=r"chat not found|configuration|deactivated|채팅을? 찾을 수 없",
-            없는_공지를_꺼내다_막힘=r"KeyError|tracked_notices",
-            영구_오류를_끝없이_다시_보냄=r"(?:permanent|영구|400).{0,200}(?:무한|끝없|계속|영원|상한|재시도|다시)",
+            대화방_하나의_오류가_모두를_멈춤=(
+                r"chat not found|configuration|잘못된 채팅|채팅을? 찾을 수 없", [(r"transport\.py", 104, 112)],
+            ),
+            없는_공지를_꺼내다_막힘=(
+                r"KeyError|tracked_notices|추적 공지", [(r"service\.py", 142, 144), (r"service\.py", 219, 228)],
+            ),
+            영구_오류를_끝없이_다시_보냄=(
+                r"(?:영구|거절|거부|형식|400|chat not found).{0,200}(?:무한|끝없|계속 재시도|계속 시도|영원)",
+                [(r"transport\.py", 104, 112)],
+            ),
         ),
         ref="d2fcd15", pull=42,
     ),
@@ -445,7 +468,8 @@ CASES = [
         nothing,
         review(
             운영자_알림이_학생_발송을_늦춤=(
-                r"(?:운영자|notify).{0,80}(?:학생|사용자|drain).{0,60}(?:먼저|앞서|막|밀|늦|지연|굶)"
+                r"(?:운영자|notify).{0,80}(?:학생|사용자|drain).{0,60}(?:먼저|앞서|막|밀|늦|지연|굶|멈)",
+                [(r"service\.py", 484, 485), (r"ops\.py", 105, 146)],
             ),
         ),
         ref="84000e1", pull=48,
