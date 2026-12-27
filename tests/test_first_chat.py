@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from ku_notice_monitor import __main__ as runtime
@@ -370,6 +371,57 @@ def test_already_edited_response_and_transient_telegram_failures(monkeypatch):
     with pytest.raises(runtime.Failure):
         asyncio.run(runtime._deliver_reply(api, 9, {"text": "hello"}))
     assert api.call.await_count == 1
+
+
+REFUSED = aiohttp.ClientConnectorError(MagicMock(), OSError("refused"))
+
+
+@pytest.mark.parametrize(
+    "answers,sends",
+    [
+        ([REFUSED, {"ok": True, "result": {}}], 2),
+        ([aiohttp.ConnectionTimeoutError(), {"ok": True, "result": {}}], 2),
+        ([REFUSED, REFUSED], 2),
+        # 텔레그램이 이미 받았을 수 있으면 같은 답을 두 번 보내지 않는다.
+        ([aiohttp.ServerDisconnectedError()], 1),
+        ([TimeoutError()], 1),
+        ([aiohttp.ContentTypeError(MagicMock(), (), status=502)], 1),
+        ([{"ok": False, "error_code": 500}], 1),
+        ([{}], 1),
+        ([REFUSED, aiohttp.ServerDisconnectedError()], 2),
+    ],
+)
+def test_an_answer_that_never_left_is_sent_once_more(chat, monkeypatch, answers, sends):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "local-test")
+    monkeypatch.setattr(runtime, "_RECONNECT_SEC", 0)
+    sent = []
+
+    def post(url, json, **_):
+        update = {
+            "update_id": 5,
+            "message": {"text": "/help", "from": {"id": 90}, "chat": {"id": 90, "type": "private"}},
+        }
+        answer = {"ok": True, "result": [update]}
+        if not url.endswith("/getUpdates"):
+            sent.append((url.rpartition("/")[2], json))
+            answer = answers[len(sent) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        response = MagicMock()
+        response.__aenter__.return_value.json = AsyncMock(return_value=answer)
+        return response
+
+    asyncio.run(runtime.poll(chat.db, runtime.Telegram(MagicMock(post=post))))
+    assert len(sent) == sends and sent[0][0] == "sendMessage"
+    assert all(again == sent[0] for again in sent)
+
+
+def test_a_refused_answer_after_a_failed_edit_is_sent_once_more(monkeypatch):
+    monkeypatch.setattr(runtime, "_RECONNECT_SEC", 0)
+    call = AsyncMock(side_effect=[runtime.Failure(400), runtime.Failure(503, unsent=True), {}])
+    asyncio.run(runtime._deliver_reply(MagicMock(call=call), 90, {"text": "답", "message_id": 7}))
+    assert [c.args[0] for c in call.await_args_list] == ["editMessageText", "sendMessage", "sendMessage"]
+    assert call.await_args.kwargs == {"chat_id": 90, "text": "답"}
 
 
 def test_notification_check_is_explicit_and_does_not_change_delivery_or_create_mail(chat):

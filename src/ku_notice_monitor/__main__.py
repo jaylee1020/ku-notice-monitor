@@ -33,15 +33,19 @@ _MIN_CRAWL_INTERVAL_SEC = 60
 # Telegram holds a poll for at most 50 seconds and answers at once when a message arrives.
 _MAX_POLL_SEC = 50
 MAX_ATTEMPTS = 8
+_RECONNECT_SEC = 1.0  # A connection refused just now is likely to be refused again at once.
 # Longer than the HTTP timeout of a send, shorter than TimeoutStopSec in docs/self-hosting.md.
 _SEND_GRACE_SEC = 22.0
 
 
 class Failure(Exception):
-    """uncertain means that Telegram may have accepted the request before the connection broke."""
+    """uncertain means that Telegram may have accepted the request before the connection broke.
 
-    def __init__(self, code: int, retry: int = 0, *, uncertain: bool = False):
-        self.code, self.retry, self.uncertain = code, retry, uncertain
+    unsent means that there was no connection at all, so Telegram cannot have seen the request.
+    """
+
+    def __init__(self, code: int, retry: int = 0, *, uncertain: bool = False, unsent: bool = False):
+        self.code, self.retry, self.uncertain, self.unsent = code, retry, uncertain, unsent
 
 
 def _next_attempts(error: Failure, attempts: int) -> int:
@@ -92,7 +96,7 @@ class Telegram:
                     raise Failure(int(data["error_code"]), int(retry or 0))
                 return data["result"]
         except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError):
-            raise Failure(503) from None
+            raise Failure(503, unsent=True) from None
         except aiohttp.ContentTypeError as error:
             # A gateway error page. Below 500 the outcome is unknown.
             raise Failure(503, uncertain=error.status < 500) from None
@@ -107,7 +111,11 @@ async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
     except Failure as error:
         if error.code == 400 and method == "editMessageText":
             # The original message may have been deleted or become uneditable.
-            await api.call("sendMessage", chat_id=chat, **{k: v for k, v in payload.items() if k != "message_id"})
+            await _deliver_reply(api, chat, {k: v for k, v in payload.items() if k != "message_id"})
+        elif error.unsent:
+            # The update is already marked as read, so nobody else would answer it.
+            await asyncio.sleep(_RECONNECT_SEC)
+            await api.call(method, chat_id=chat, **payload)
         elif error.code == 429 or (method == "editMessageText" and error.code >= 500):
             # Telegram.call enforces retry_after. Retrying an edit is idempotent.
             await api.call(method, chat_id=chat, **payload)
