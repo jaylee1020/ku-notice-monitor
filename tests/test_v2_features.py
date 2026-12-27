@@ -229,13 +229,13 @@ def test_poll_edits_message_and_skips_noop(db):
             {"update_id": 1, **msg("srch:q:1:30d", button=True, uid=5, mid=77)},
             {"update_id": 2, **msg("srch:noop", button=True, uid=5, mid=77)},
         ],
-        True,  # answerCallbackQuery #1
         True,  # editMessageText #1
+        True,  # answerCallbackQuery #1
         True,  # answerCallbackQuery #2 (no sendMessage/editMessageText for noop!)
     ]
     asyncio.run(service.poll(db, api))
     methods = [call.args[0] for call in api.call.await_args_list]
-    assert methods == ["getUpdates", "answerCallbackQuery", "editMessageText", "answerCallbackQuery"]
+    assert methods == ["getUpdates", "editMessageText", "answerCallbackQuery", "answerCallbackQuery"]
 
 
 # ---------------------------------------------------------------------------

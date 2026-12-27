@@ -139,12 +139,6 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
             with db:
                 db.execute("update cursor_state set offset=?", (offset,))
             answer = None
-        callback = update.get("callback_query")
-        if isinstance(callback, dict) and callback.get("id"):
-            try:
-                await api.call("answerCallbackQuery", callback_query_id=callback["id"])
-            except Failure:
-                pass
         if answer and answer[1]:
             try:
                 await _deliver_reply(api, *answer)
@@ -155,6 +149,13 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
                     with db:
                         db.execute("update people set state='blocked' where chat=?", (answer[0],))
                 logger.warning("응답 전송 오류", extra={"code": e.code})
+        # 한 번에 하나씩 보내므로, 기다리는 화면을 먼저 보내고 버튼의 로딩 표시는 그다음에 끈다.
+        callback = update.get("callback_query")
+        if isinstance(callback, dict) and callback.get("id"):
+            try:
+                await api.call("answerCallbackQuery", callback_query_id=callback["id"])
+            except Failure:
+                pass
 
 
 MAX_DIGEST_LEN = 4000

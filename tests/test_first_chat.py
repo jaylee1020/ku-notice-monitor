@@ -339,11 +339,11 @@ def test_duplicate_updates_and_uneditable_prompts(chat):
     }
     event = {"update_id": 17, "callback_query": cb}
     api = AsyncMock()
-    api.call.side_effect = [[event, event], True, runtime.Failure(400), True]
+    api.call.side_effect = [[event, event], runtime.Failure(400), True, True]
     asyncio.run(runtime.poll(chat.db, api))
     calls = api.call.await_args_list
-    assert [call.args[0] for call in calls] == ["getUpdates", "answerCallbackQuery", "editMessageText", "sendMessage"]
-    assert "message_id" not in calls[-1].kwargs
+    assert [call.args[0] for call in calls] == ["getUpdates", "editMessageText", "sendMessage", "answerCallbackQuery"]
+    assert "message_id" not in calls[2].kwargs
     assert json.loads(chat.row()["draft"])["_picked"] == ["장학"]
     assert chat.db.execute("select offset from cursor_state").fetchone()[0] == 18
 
