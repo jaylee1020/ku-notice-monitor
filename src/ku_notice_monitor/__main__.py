@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import fcntl
 import json
 import logging
@@ -34,6 +35,7 @@ _MIN_CRAWL_INTERVAL_SEC = 60
 _MAX_POLL_SEC = 50
 MAX_ATTEMPTS = 8
 _RECONNECT_SEC = 1.0  # A connection refused just now is likely to be refused again at once.
+_BUTTON_SEC = 2.0  # A tapped button shows a spinner until it is answered.
 # Longer than the HTTP timeout of a send, shorter than TimeoutStopSec in docs/self-hosting.md.
 _SEND_GRACE_SEC = 22.0
 
@@ -70,7 +72,8 @@ class Telegram:
         token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
         if not token:
             raise Failure(401)
-        if method != "getUpdates":
+        # A button must be answered even while a limited screen update waits for its turn.
+        if method not in ("getUpdates", "answerCallbackQuery"):
             async with self.lock:
                 await asyncio.sleep(max(0, self.after - time.monotonic()))
                 self.after = time.monotonic() + 0.06
@@ -123,6 +126,13 @@ async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
             raise
 
 
+async def _answer_button(api: Telegram, callback_id: str, shown: asyncio.Event) -> None:
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(shown.wait(), _BUTTON_SEC)
+    with contextlib.suppress(Failure):
+        await api.call("answerCallbackQuery", callback_query_id=callback_id)
+
+
 async def poll(db: sqlite3.Connection, api: Telegram) -> None:
     offset = db.execute("select offset from cursor_state").fetchone()[0]
     # At least about six polls per heartbeat: one failure must not read as an outage in the health check.
@@ -147,23 +157,29 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
             with db:
                 db.execute("update cursor_state set offset=?", (offset,))
             answer = None
-        if answer and answer[1]:
-            try:
-                await _deliver_reply(api, *answer)
-            except Failure as e:
-                if e.code == 401:
-                    raise
-                if e.code == 403:
-                    with db:
-                        db.execute("update people set state='blocked' where chat=?", (answer[0],))
-                logger.warning("응답 전송 오류", extra={"code": e.code})
-        # 한 번에 하나씩 보내므로, 기다리는 화면을 먼저 보내고 버튼의 로딩 표시는 그다음에 끈다.
+        # 기다리는 화면을 먼저 보내고 버튼의 로딩 표시는 그다음에 끈다. 화면이 늦으면 먼저 끈다.
         callback = update.get("callback_query")
+        shown = asyncio.Event()
+        button = None
         if isinstance(callback, dict) and callback.get("id"):
-            try:
-                await api.call("answerCallbackQuery", callback_query_id=callback["id"])
-            except Failure:
-                pass
+            button = asyncio.create_task(_answer_button(api, callback["id"], shown))
+        try:
+            if answer and answer[1]:
+                try:
+                    await _deliver_reply(api, *answer)
+                except Failure as e:
+                    if e.code == 401:
+                        raise
+                    if e.code == 403:
+                        with db:
+                            db.execute("update people set state='blocked' where chat=?", (answer[0],))
+                    logger.warning("응답 전송 오류", extra={"code": e.code})
+            shown.set()
+            if button:
+                await button
+        finally:
+            if button:
+                button.cancel()
 
 
 MAX_DIGEST_LEN = 4000

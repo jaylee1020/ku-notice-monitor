@@ -424,6 +424,35 @@ def test_a_refused_answer_after_a_failed_edit_is_sent_once_more(monkeypatch):
     assert call.await_args.kwargs == {"chat_id": 90, "text": "답"}
 
 
+@pytest.mark.parametrize("limited", [True, False])
+def test_a_slow_screen_does_not_keep_the_button_loading(chat, monkeypatch, limited):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "local-test")
+    monkeypatch.setattr(runtime, "_BUTTON_SEC", 0.02, raising=False)
+    monkeypatch.setattr(runtime, "handle", lambda *_: (90, {"text": "화면", "message_id": 7}))
+    done = []
+
+    def post(url, **_):
+        method = url.rpartition("/")[2]
+
+        async def answer():
+            if method == "getUpdates":
+                return {"ok": True, "result": [{"update_id": 5, "callback_query": {"id": "tap"}}]}
+            if method == "editMessageText" and not limited:
+                await asyncio.sleep(0.3)
+            done.append(method)
+            if limited and done == ["editMessageText"]:
+                return {"ok": False, "error_code": 429, "parameters": {"retry_after": 0.3}}
+            return {"ok": True, "result": True}
+
+        response = MagicMock()
+        response.__aenter__.return_value.json = answer
+        return response
+
+    asyncio.run(runtime.poll(chat.db, runtime.Telegram(MagicMock(post=post))))
+    edits = ["editMessageText"] if limited else []
+    assert done == [*edits, "answerCallbackQuery", "editMessageText"]
+
+
 def test_notification_check_is_explicit_and_does_not_change_delivery_or_create_mail(chat):
     assert "내 정보를 저장" in chat.send("/check")
     assert "지금 테스트 받기" not in chat.buttons()
