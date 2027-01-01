@@ -229,13 +229,13 @@ def test_poll_edits_message_and_skips_noop(db):
             {"update_id": 1, **msg("srch:q:1:30d", button=True, uid=5, mid=77)},
             {"update_id": 2, **msg("srch:noop", button=True, uid=5, mid=77)},
         ],
-        True,  # answerCallbackQuery #1
         True,  # editMessageText #1
+        True,  # answerCallbackQuery #1
         True,  # answerCallbackQuery #2 (no sendMessage/editMessageText for noop!)
     ]
     asyncio.run(service.poll(db, api))
     methods = [call.args[0] for call in api.call.await_args_list]
-    assert methods == ["getUpdates", "answerCallbackQuery", "editMessageText", "answerCallbackQuery"]
+    assert methods == ["getUpdates", "editMessageText", "answerCallbackQuery", "answerCallbackQuery"]
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +430,7 @@ def test_stage1_candidate_and_profile_hash():
 
 
 def test_gemini_personalization_dedup_cache_and_end_to_end_collect(db, monkeypatch):
+    monkeypatch.setattr(crawl, "_FULL_READ_SEC", 0)
     monkeypatch.setenv("GEMINI_API_KEY", "dummy")
     monkeypatch.setenv("GEMINI_DAILY_LIMIT", "10")
     monkeypatch.setenv("GEMINI_DECISION_DAILY_LIMIT", "10")
@@ -497,7 +498,7 @@ def test_gemini_personalization_dedup_cache_and_end_to_end_collect(db, monkeypat
         "2026학년도 동계 계절학기 본수강신청 안내".encode(),
         "2026학년도 2학년 동계 비교과 및 장학 안내".encode(),
     )
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={}, wasted_probes={})
     reader.http = http
     reader.fetch.side_effect = [(rss_base, "e1", ""), (rss_new, "e2", "")]
 

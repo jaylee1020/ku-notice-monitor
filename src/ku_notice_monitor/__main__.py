@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import fcntl
 import json
 import logging
@@ -30,16 +31,23 @@ logger = logging.getLogger("ku_notice_monitor")
 _PRUNE_INTERVAL_SEC = 86400.0
 _DEFAULT_CRAWL_INTERVAL_SEC = 900
 _MIN_CRAWL_INTERVAL_SEC = 60
+# Telegram holds a poll for at most 50 seconds and answers at once when a message arrives.
+_MAX_POLL_SEC = 50
 MAX_ATTEMPTS = 8
-# Longer than one HTTP timeout, shorter than TimeoutStopSec in docs/self-hosting.md.
+_RECONNECT_SEC = 1.0  # A connection refused just now is likely to be refused again at once.
+_BUTTON_SEC = 2.0  # A tapped button shows a spinner until it is answered.
+# Longer than the HTTP timeout of a send, shorter than TimeoutStopSec in docs/self-hosting.md.
 _SEND_GRACE_SEC = 22.0
 
 
 class Failure(Exception):
-    """uncertain means that Telegram may have accepted the request before the connection broke."""
+    """uncertain means that Telegram may have accepted the request before the connection broke.
 
-    def __init__(self, code: int, retry: int = 0, *, uncertain: bool = False):
-        self.code, self.retry, self.uncertain = code, retry, uncertain
+    unsent means that there was no connection at all, so Telegram cannot have seen the request.
+    """
+
+    def __init__(self, code: int, retry: int = 0, *, uncertain: bool = False, unsent: bool = False):
+        self.code, self.retry, self.uncertain, self.unsent = code, retry, uncertain, unsent
 
 
 def _next_attempts(error: Failure, attempts: int) -> int:
@@ -64,13 +72,16 @@ class Telegram:
         token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
         if not token:
             raise Failure(401)
-        if method != "getUpdates":
+        # A button must be answered even while a limited screen update waits for its turn.
+        if method not in ("getUpdates", "answerCallbackQuery"):
             async with self.lock:
                 await asyncio.sleep(max(0, self.after - time.monotonic()))
                 self.after = time.monotonic() + 0.06
         url = "https://api.telegram.org/bot" + token + "/" + method
+        # Outlast a long poll, but give up on a dead connection soon after. Other calls get 20 seconds.
+        limit = aiohttp.ClientTimeout(total=payload.get("timeout", 10) + 10, connect=10)
         try:
-            async with self.http.post(url, json=payload, allow_redirects=False) as response:
+            async with self.http.post(url, json=payload, allow_redirects=False, timeout=limit) as response:
                 data = await response.json()
                 if not isinstance(data, dict) or "ok" not in data:
                     raise Failure(503)
@@ -88,7 +99,7 @@ class Telegram:
                     raise Failure(int(data["error_code"]), int(retry or 0))
                 return data["result"]
         except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError):
-            raise Failure(503) from None
+            raise Failure(503, unsent=True) from None
         except aiohttp.ContentTypeError as error:
             # A gateway error page. Below 500 the outcome is unknown.
             raise Failure(503, uncertain=error.status < 500) from None
@@ -103,7 +114,11 @@ async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
     except Failure as error:
         if error.code == 400 and method == "editMessageText":
             # The original message may have been deleted or become uneditable.
-            await api.call("sendMessage", chat_id=chat, **{k: v for k, v in payload.items() if k != "message_id"})
+            await _deliver_reply(api, chat, {k: v for k, v in payload.items() if k != "message_id"})
+        elif error.unsent:
+            # The update is already marked as read, so nobody else would answer it.
+            await asyncio.sleep(_RECONNECT_SEC)
+            await api.call(method, chat_id=chat, **payload)
         elif error.code == 429 or (method == "editMessageText" and error.code >= 500):
             # Telegram.call enforces retry_after. Retrying an edit is idempotent.
             await api.call(method, chat_id=chat, **payload)
@@ -111,10 +126,19 @@ async def _deliver_reply(api: Telegram, chat: int, payload: dict) -> None:
             raise
 
 
+async def _answer_button(api: Telegram, callback_id: str, shown: asyncio.Event) -> None:
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(shown.wait(), _BUTTON_SEC)
+    with contextlib.suppress(Failure):
+        await api.call("answerCallbackQuery", callback_query_id=callback_id)
+
+
 async def poll(db: sqlite3.Connection, api: Telegram) -> None:
     offset = db.execute("select offset from cursor_state").fetchone()[0]
+    # At least about six polls per heartbeat: one failure must not read as an outage in the health check.
+    wait = min(_MAX_POLL_SEC, _crawl_interval_sec() // 6)
     for update in await api.call(
-        "getUpdates", offset=offset, timeout=10, allowed_updates=["message", "callback_query"]
+        "getUpdates", offset=offset, timeout=wait, allowed_updates=["message", "callback_query"]
     ):
         if not isinstance(update, dict) or not isinstance(update.get("update_id"), int):
             continue
@@ -133,22 +157,29 @@ async def poll(db: sqlite3.Connection, api: Telegram) -> None:
             with db:
                 db.execute("update cursor_state set offset=?", (offset,))
             answer = None
+        # 기다리는 화면을 먼저 보내고 버튼의 로딩 표시는 그다음에 끈다. 화면이 늦으면 먼저 끈다.
         callback = update.get("callback_query")
+        shown = asyncio.Event()
+        button = None
         if isinstance(callback, dict) and callback.get("id"):
-            try:
-                await api.call("answerCallbackQuery", callback_query_id=callback["id"])
-            except Failure:
-                pass
-        if answer and answer[1]:
-            try:
-                await _deliver_reply(api, *answer)
-            except Failure as e:
-                if e.code == 401:
-                    raise
-                if e.code == 403:
-                    with db:
-                        db.execute("update people set state='blocked' where chat=?", (answer[0],))
-                logger.warning("응답 전송 오류", extra={"code": e.code})
+            button = asyncio.create_task(_answer_button(api, callback["id"], shown))
+        try:
+            if answer and answer[1]:
+                try:
+                    await _deliver_reply(api, *answer)
+                except Failure as e:
+                    if e.code == 401:
+                        raise
+                    if e.code == 403:
+                        with db:
+                            db.execute("update people set state='blocked' where chat=?", (answer[0],))
+                    logger.warning("응답 전송 오류", extra={"code": e.code})
+            shown.set()
+            if button:
+                await button
+        finally:
+            if button:
+                button.cancel()
 
 
 MAX_DIGEST_LEN = 4000

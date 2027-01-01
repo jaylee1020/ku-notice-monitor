@@ -218,6 +218,22 @@ def test_telegram_failure_says_whether_the_message_may_have_arrived(monkeypatch,
     assert exc.value.code == 503 and exc.value.uncertain is uncertain
 
 
+@pytest.mark.parametrize("interval,wait", [("900", 50), ("60", 10)])
+def test_client_outlasts_a_poll_and_a_heartbeat_covers_several(db, monkeypatch, interval, wait):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "dummy")
+    monkeypatch.setenv("CRAWL_INTERVAL_SEC", interval)
+    http = MagicMock()
+    http.post.return_value.__aenter__.return_value.json = AsyncMock(return_value={"ok": True, "result": []})
+    api = runtime.Telegram(http)
+    asyncio.run(runtime.poll(db, api))
+    asyncio.run(api.call("sendMessage", chat_id=1, text="x"))
+    asked, sent = (call.kwargs for call in http.post.call_args_list)
+    assert asked["json"]["timeout"] == wait
+    assert wait < asked["timeout"].total <= wait + 10
+    # A send in progress must end within the grace period of a shutdown.
+    assert sent["timeout"].total < runtime._SEND_GRACE_SEC
+
+
 def _run_until(db, monkeypatch, *, api_call, collect, boards, stop_when, **patches):
     monkeypatch.setenv("HEARTBEAT_PATH", "")
     monkeypatch.setenv("CRAWL_INTERVAL_SEC", "3600")
@@ -320,7 +336,7 @@ def test_no_gemini_call_without_an_active_subscriber(db, monkeypatch):
     with db:
         db.execute("update people set state='paused'")
         db.execute("insert into cache values(?,'','')", (crawl.listing(board),))
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.http = MagicMock()
     reader.fetch.return_value = (_rss((1, "장학 안내", f"마감: {tomorrow.month}월 {tomorrow.day}일")), "", "")
     asyncio.run(crawl.collect(db, reader, board))
@@ -379,7 +395,7 @@ def test_first_crawl_after_migration_keeps_every_record(tmp_path, monkeypatch, v
     assert len(imported["people"]) == 3 and len(imported["receipts"]) == 3 and len(imported["mail"]) == 1
 
     # The baseline notice is still listed. It must gain its title without a second delivery.
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.http = MagicMock()
     reader.fetch.return_value = (_rss((100, "학사 안내", "본문")), "", "")
     asyncio.run(crawl.collect(db, reader, BOARDS[234]))
@@ -399,7 +415,7 @@ def test_key_only_baseline_row_becomes_searchable(db):
         db.execute("insert into posts(key,board) values('234:5','')")
         db.execute("insert into cache values(?,'','')", (crawl.listing(board),))
     _add(db)
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.fetch.return_value = (_rss((5, "장학 안내", "본문")), "", "")
     asyncio.run(crawl.collect(db, reader, board))
     assert db.execute("select count(*) from mail").fetchone()[0] == 0
@@ -464,7 +480,7 @@ def test_restore_replaces_a_damaged_database_and_keeps_its_bytes(tmp_path):
 
 
 def _enrich(body, html):
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.fetch.return_value = (f'<div class="artclView">{html}</div>'.encode(), "", "")
     n = _notice(body=body)
     n.cut = len(body) >= crawl._RSS_CUT_LEN  # parse() decides this from the raw description.

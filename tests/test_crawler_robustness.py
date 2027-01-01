@@ -144,7 +144,7 @@ def test_parse_whitespace_dedup_rfc2822_and_cp949():
     ],
 )
 def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     html = f"<html><body>{selector_html}</body></html>".encode("cp949")
     reader.fetch.return_value = (html, "", "")
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
@@ -164,7 +164,7 @@ def test_enrich_body_selectors_and_noise_stripping(selector_html: str):
     ],
 )
 def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     reader.fetch.side_effect = exc
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
     if not isinstance(exc, (PermissionError, ValueError)):
@@ -176,7 +176,7 @@ def test_enrich_body_resilient_to_fetch_errors(exc: Exception):
 
 
 def test_enrich_body_skips_when_body_present():
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/1", body="이미 있음")
     asyncio.run(crawl._enrich_body(reader, n))
     reader.fetch.assert_not_awaited()
@@ -396,6 +396,17 @@ def test_robots_answers_do_not_hide_that_the_boards_are_blocked(clock):
     assert len([at for at in asked if at >= 10_000 + 2 * 86400]) <= 8
 
 
+@pytest.mark.parametrize("robots,hours", [(b"User-agent: *\nDisallow:\n", 24), (b"<html>error</html>", 1)])
+def test_robots_rules_are_kept_for_a_day_but_an_error_page_only_for_an_hour(clock, robots, hours):
+    http = MagicMock()
+    http.get.side_effect = lambda url, **_: _resp(chunks=[robots if url.endswith("robots.txt") else b"<rss/>"])
+    reader = crawl.Reader(http)
+    for wait, asked in ((0, 1), (hours * 3600 - 60, 1), (120, 2)):
+        clock[0] += wait
+        asyncio.run(reader.fetch("https://www.konkuk.ac.kr/bbs/konkuk/234/rssList.do", {}))
+        assert sum(call.args[0].endswith("robots.txt") for call in http.get.call_args_list) == asked
+
+
 def test_a_slow_crawl_delay_is_waited_out(clock):
     """서버가 정한 간격이 10초를 넘어도 새 공지의 본문까지 읽는다."""
     http = MagicMock()
@@ -409,7 +420,7 @@ def test_a_slow_crawl_delay_is_waited_out(clock):
 
 
 def test_a_page_that_was_not_requested_does_not_use_up_a_wait():
-    reader = AsyncMock(body_waits={}, unread_pages={})
+    reader = AsyncMock(body_waits={}, unread_pages={}, full_reads={})
     n = Notice("234:1", "제목", "학사공지", "2026-12-15", "https://www.konkuk.ac.kr/bbs/konkuk/234/1/artclView.do")
     for error, raised in [(crawl.Unasked, True)] * 5 + [(TimeoutError, True)] * 2 + [(TimeoutError, False)]:
         reader.fetch.side_effect = error
